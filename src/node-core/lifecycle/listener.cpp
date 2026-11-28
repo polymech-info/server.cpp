@@ -404,7 +404,10 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
     auto server = std::make_shared<httplib::Server>();
     constexpr std::size_t k_payload_max = 9u * 1024u * 1024u;
     server->set_payload_max_length(k_payload_max);
-    server->new_task_queue = [] { return new httplib::ThreadPool(4); };
+    // Streaming `/v1/vfs/read` (cp + MPV Range) occupies a worker for the whole
+    // transfer. Four workers made view-while-copy and multi-pull flaky once the
+    // TransferGate was no longer the first bottleneck.
+    server->new_task_queue = [] { return new httplib::ThreadPool(16); };
 
     // Step 1. A network nobody was granted learns nothing, not even the name.
     // Reject oversized Content-Length before the body is buffered.

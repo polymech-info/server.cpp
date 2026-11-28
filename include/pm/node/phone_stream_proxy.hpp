@@ -20,6 +20,9 @@ struct StreamOpen {
 /// Register a phone file on the process-local loopback proxy and return a URL
 /// MPV can open. Videos and other seekable media should use this instead of
 /// caching the whole object first.
+///
+/// @p expected_size may be 0; the proxy then stats the phone file. Seeking
+/// requires a known size — open fails if size cannot be established.
 [[nodiscard]] StreamOpen open_stream(
     std::string_view device,
     std::string_view browse_path,

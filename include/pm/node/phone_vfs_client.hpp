@@ -139,6 +139,19 @@ struct Entry {
     /// Milliseconds since Unix epoch (same as `/v1/vfs` `node.mtime`).
     std::int64_t mtime_ms = 0;
     std::string mime;
+    /// False when the peer omitted size/mtime (basic listing / null JSON).
+    bool size_known = false;
+    bool mtime_known = false;
+};
+
+struct ListOptions {
+    /// `basic` or `details` (default). Forwarded as `detail=` when non-empty.
+    std::string detail = "details";
+    /// 0 = omit (server default page cap).
+    std::size_t limit = 0;
+    std::string after;
+    /// Leaf-name glob applied on the phone before paging (`glob=`).
+    std::string glob;
 };
 
 struct ListResult {
@@ -147,6 +160,12 @@ struct ListResult {
     std::vector<Entry> entries;
     /// The caller's operations on this mount, as in `Mount::can`.
     std::vector<std::string> can;
+    /// Opaque cursor for the next page (`after=<next>`). Empty when complete.
+    std::string next;
+    /// Phone directory snapshot id (stable across pages until TTL / mutate).
+    std::string snapshot;
+    /// Matching entry count before paging (`total` on `/v1/vfs/list`).
+    std::size_t total = 0;
 };
 
 struct StatResult {
@@ -810,7 +829,8 @@ struct GrantResult {
     return out;
 }
 
-[[nodiscard]] inline ListResult list(std::string_view device, std::string_view browse_path)
+[[nodiscard]] inline ListResult list(std::string_view device, std::string_view browse_path,
+                                     ListOptions options = {})
 {
     ListResult out;
     std::string mount;
@@ -822,6 +842,14 @@ struct GrantResult {
     std::string path = "/v1/vfs/list";
     path = detail::append_query_param(path, "mount", mount);
     path = detail::append_query_param(path, "path", rel);
+    if (!options.detail.empty())
+        path = detail::append_query_param(path, "detail", options.detail);
+    if (options.limit > 0)
+        path = detail::append_query_param(path, "limit", std::to_string(options.limit));
+    if (!options.after.empty())
+        path = detail::append_query_param(path, "after", options.after);
+    if (!options.glob.empty())
+        path = detail::append_query_param(path, "glob", options.glob);
     long http = 0;
     std::string body;
     if (!detail::get_path(device, path, http, body, out.err)) {
@@ -844,6 +872,12 @@ struct GrantResult {
             return out;
         }
         out.can = client_can(json.contains("can") ? json["can"] : nlohmann::json());
+        if (json.contains("next") && json["next"].is_string())
+            out.next = json["next"].get<std::string>();
+        if (json.contains("snapshot") && json["snapshot"].is_string())
+            out.snapshot = json["snapshot"].get<std::string>();
+        if (const auto total = detail::json_uint64(json, "total"))
+            out.total = static_cast<std::size_t>(*total);
         if (!json.contains("entries") || !json["entries"].is_array()) {
             out.err = "The phone sent no directory entries.";
             return out;
@@ -856,16 +890,25 @@ struct GrantResult {
             if (!detail::entry_name_ok(entry.name))
                 continue;
             entry.is_dir = detail::json_string(row, "type") == "dir";
-            if (const auto size = detail::json_uint64(row, "size"))
-                entry.size = *size;
-            if (const auto mtime = detail::json_int64(row, "mtime"))
-                entry.mtime_ms = *mtime;
+            if (row.contains("size") && !row["size"].is_null()) {
+                if (const auto size = detail::json_uint64(row, "size")) {
+                    entry.size = *size;
+                    entry.size_known = true;
+                }
+            }
+            if (row.contains("mtime") && !row["mtime"].is_null()) {
+                if (const auto mtime = detail::json_int64(row, "mtime")) {
+                    entry.mtime_ms = *mtime;
+                    entry.mtime_known = true;
+                }
+            }
             entry.mime = detail::json_string(row, "mime");
             out.entries.push_back(std::move(entry));
         }
         out.ok = true;
         logger::info(std::string("[phone-vfs] list ") + std::string(device) + "/"
-                     + std::string(browse_path) + " entries=" + std::to_string(out.entries.size()));
+                     + std::string(browse_path) + " entries=" + std::to_string(out.entries.size())
+                     + (out.next.empty() ? "" : " next=1"));
     } catch (const std::exception& ex) {
         out.err = ex.what();
     }

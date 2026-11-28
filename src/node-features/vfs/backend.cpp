@@ -43,11 +43,34 @@ struct TempNodeRead final : pm::vfs::OpenedRead {
     return out;
 }
 
+[[nodiscard]] bool stopped(const pm::vfs::OperationContext& ctx)
+{
+    return ctx.should_stop();
+}
+
+[[nodiscard]] pm::vfs::Error phone_error(std::string_view fallback, const std::string& err)
+{
+    // Phone client currently flattens HTTP into text; keep common codes when present.
+    if (err.find("EBUSY") != std::string::npos || err.find("too many transfers") != std::string::npos)
+        return pm::vfs::Error::make("EBUSY", err);
+    if (err.find("EFBIG") != std::string::npos || err.find("too large") != std::string::npos)
+        return pm::vfs::Error::make("EFBIG", err);
+    if (err.find("ENOENT") != std::string::npos || err.find("not found") != std::string::npos
+        || err.find("Not found") != std::string::npos)
+        return pm::vfs::Error::make("ENOENT", err);
+    if (err.find("EACCES") != std::string::npos || err.find("403") != std::string::npos
+        || err.find("401") != std::string::npos || err.find("refused") != std::string::npos)
+        return pm::vfs::Error::make("EACCES", err);
+    if (err.find("ECANCEL") != std::string::npos || err.find("cancel") != std::string::npos)
+        return pm::vfs::Error::make("ECANCELED", err);
+    return pm::vfs::Error::make("EIO", err.empty() ? std::string(fallback) : err);
+}
+
 [[nodiscard]] pm::vfs::OpResult from_phone_op(const pm::vfs::phone::OpResult& op)
 {
     pm::vfs::OpResult out;
     if (!op.ok)
-        out.error = pm::vfs::Error::make("EIO", op.err.empty() ? "phone operation failed" : op.err);
+        out.error = phone_error("phone operation failed", op.err);
     return out;
 }
 
@@ -60,12 +83,18 @@ public:
         return loc.scheme == "vfs" && pm::node::is_device_mount(loc.authority);
     }
 
-    [[nodiscard]] pm::vfs::Capabilities capabilities(const pm::vfs::Location&) override
+    [[nodiscard]] pm::vfs::Capabilities capabilities(const pm::vfs::Location& loc) override
     {
+        // Supported by this backend implementation. Effective mount grants come
+        // from list()/can — a peer may still be read-only.
         pm::vfs::Capabilities caps;
         caps.list = true;
         caps.stat = true;
         caps.read = true;
+        if (loc.path.empty()) {
+            // Device root is browse-only (mount names).
+            return caps;
+        }
         caps.write = true;
         caps.mkdir = true;
         caps.touch = true;
@@ -75,79 +104,127 @@ public:
     }
 
     [[nodiscard]] pm::vfs::ListResult list(const pm::vfs::Location& loc,
-                                           const pm::vfs::OperationContext&) override
+                                           const pm::vfs::OperationContext& ctx) override
     {
         pm::vfs::ListResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         const std::string& device = loc.authority;
         const std::string& browse_path = loc.path;
 
         if (browse_path.empty()) {
             const auto mounts = pm::vfs::phone::mounts(device);
             if (!mounts.ok) {
-                out.error = pm::vfs::Error::make(
-                    "EIO", mounts.err.empty() ? "Unable to list this phone." : mounts.err);
+                out.error = phone_error("Unable to list this phone.", mounts.err);
                 return out;
             }
-            // Device root is browse-only; mounts are listed, not written.
             out.can = {"list", "stat"};
             for (const auto& mount : mounts.mounts) {
+                if (stopped(ctx)) {
+                    out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+                    out.entries.clear();
+                    return out;
+                }
                 pm::vfs::Node node;
                 node.name = mount.name;
                 node.type = "dir";
+                node.metadata_valid = pm::vfs::META_TYPE;
                 out.entries.push_back(std::move(node));
             }
             return out;
         }
 
-        const auto listed = pm::vfs::phone::list(device, browse_path);
+        pm::vfs::phone::ListOptions opts;
+        // Runtime list has no ListOptions yet — request a full details page from
+        // the phone. Protocol paging/detail land with the client ListOptions work.
+        opts.detail = "details";
+        const auto listed = pm::vfs::phone::list(device, browse_path, opts);
         if (!listed.ok) {
-            out.error = pm::vfs::Error::make(
-                "EIO", listed.err.empty() ? "Unable to list this phone folder." : listed.err);
+            out.error = phone_error("Unable to list this phone folder.", listed.err);
             return out;
         }
         out.can = listed.can;
+        out.next = listed.next;
         for (const auto& entry : listed.entries) {
+            if (stopped(ctx)) {
+                out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+                out.entries.clear();
+                return out;
+            }
             pm::vfs::Node node;
             node.name = entry.name;
             node.path = join_child_path(browse_path, entry.name);
             node.type = entry.is_dir ? "dir" : "file";
-            node.size = entry.size;
-            node.mtime = entry.mtime_ms;
-            node.mime = entry.mime;
+            node.metadata_valid = pm::vfs::META_TYPE;
+            if (entry.size_known) {
+                node.size = entry.size;
+                node.metadata_valid |= pm::vfs::META_SIZE;
+            }
+            if (entry.mtime_known) {
+                node.mtime = entry.mtime_ms;
+                node.metadata_valid |= pm::vfs::META_MTIME;
+            }
+            if (!entry.mime.empty()) {
+                node.mime = entry.mime;
+                node.metadata_valid |= pm::vfs::META_MIME;
+            }
             out.entries.push_back(std::move(node));
         }
         return out;
     }
 
     [[nodiscard]] pm::vfs::NodeResult stat(const pm::vfs::Location& loc,
-                                           const pm::vfs::OperationContext&) override
+                                           const pm::vfs::OperationContext& ctx) override
     {
         pm::vfs::NodeResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         if (loc.path.empty()) {
+            // Virtual peer root: mount list only. Existence is "peer known".
+            const auto mounts = pm::vfs::phone::mounts(loc.authority);
+            if (!mounts.ok) {
+                out.error = phone_error("Unable to reach this phone.", mounts.err);
+                return out;
+            }
             out.node.type = "dir";
+            out.node.name = loc.authority;
+            out.node.path = {};
+            out.node.metadata_valid = pm::vfs::META_TYPE;
             return out;
         }
 
         const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
         if (!st.ok) {
-            out.error = pm::vfs::Error::make(
-                "EIO", st.err.empty() ? "Unable to stat this phone path." : st.err);
+            out.error = phone_error("Unable to stat this phone path.", st.err);
             return out;
         }
-        if (!st.exists)
+        if (!st.exists) {
+            out.error = pm::vfs::Error::make("ENOENT", "phone path does not exist");
             return out;
+        }
 
         out.node.type = st.is_dir ? "dir" : "file";
-        out.node.name = loc.path;
+        out.node.name = basename_of(loc.path);
         out.node.path = loc.path;
         out.node.size = st.size;
+        out.node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
         return out;
     }
 
     [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& loc,
                                                     const pm::vfs::OperationContext& ctx) override
     {
+        // Materialize semantics (full download then reopen). Streaming open_read
+        // is a follow-up; panel/CLI copy uses Client::read_to_file instead.
         pm::vfs::OpenReadResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         if (loc.path.empty()) {
             out.error = pm::vfs::Error::make("EISDIR", "cannot open a phone folder root for read");
             return out;
@@ -155,8 +232,7 @@ public:
 
         const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
         if (!st.ok) {
-            out.error = pm::vfs::Error::make(
-                "EIO", st.err.empty() ? "Unable to stat this phone path." : st.err);
+            out.error = phone_error("Unable to stat this phone path.", st.err);
             return out;
         }
         if (!st.exists) {
@@ -168,82 +244,132 @@ public:
             return out;
         }
 
-        const auto staging = pm::vfs::make_cache_temp(std::filesystem::temp_directory_path());
-        pm::vfs::phone::ReadOptions read_opts;
-        read_opts.expected_size = st.size;
-        if (ctx.cancelled)
-            read_opts.cancel = ctx.cancelled;
-        const auto dl = pm::vfs::phone::read_to_file(loc.authority, loc.path, staging, std::move(read_opts));
-        if (!dl.ok) {
-            std::error_code ec;
-            std::filesystem::remove(staging, ec);
-            out.error =
-                pm::vfs::Error::make("EIO", dl.err.empty() ? "Unable to read this phone file." : dl.err);
+        std::filesystem::path staging;
+        try {
+            staging = pm::vfs::make_cache_temp(std::filesystem::temp_directory_path());
+        } catch (const std::exception& ex) {
+            out.error = pm::vfs::Error::make("EIO", ex.what());
             return out;
         }
-
-        pm::vfs::Error nerr;
-        const auto parent = staging.parent_path();
-        const auto leaf = staging.filename().string();
-        auto native = pm::vfs::NativeFile::open_read(parent, leaf, nerr);
-        if (!native) {
-            std::error_code ec;
-            std::filesystem::remove(staging, ec);
-            out.error = nerr;
+        if (staging.empty()) {
+            out.error = pm::vfs::Error::make("EIO", "could not create staging path");
             return out;
         }
 
         auto opened = std::make_shared<TempNodeRead>();
         opened->staging = staging;
+
+        pm::vfs::phone::ReadOptions read_opts;
+        read_opts.expected_size = st.size;
+        if (ctx.cancelled)
+            read_opts.cancel = ctx.cancelled;
+        const auto dl =
+            pm::vfs::phone::read_to_file(loc.authority, loc.path, opened->staging, std::move(read_opts));
+        if (!dl.ok) {
+            out.error = phone_error("Unable to read this phone file.", dl.err);
+            return out;
+        }
+
+        pm::vfs::Error nerr;
+        const auto parent = opened->staging.parent_path();
+        const auto leaf = opened->staging.filename().string();
+        auto native = pm::vfs::NativeFile::open_read(parent, leaf, nerr);
+        if (!native) {
+            out.error = nerr;
+            return out;
+        }
+
         opened->file = std::move(native);
-        opened->size = st.size != 0 ? st.size : dl.bytes;
+        opened->size = opened->file.size();
+        if (opened->size == 0 && dl.bytes != 0)
+            opened->size = dl.bytes;
         opened->node.type = "file";
         opened->node.name = basename_of(loc.path);
         opened->node.path = loc.path;
         opened->node.size = opened->size;
+        opened->node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
         out.file = std::move(opened);
         return out;
     }
 
     [[nodiscard]] pm::vfs::OpResult open_write(const pm::vfs::Location& loc,
-                                               const pm::vfs::WriteOptions&,
+                                               const pm::vfs::WriteOptions& opts,
                                                std::string_view bytes,
-                                               const pm::vfs::OperationContext&) override
+                                               const pm::vfs::OperationContext& ctx) override
     {
+        pm::vfs::OpResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         if (bytes.size() > pm::vfs::phone::k_max_write) {
-            pm::vfs::OpResult out;
             out.error = pm::vfs::Error::make("EFBIG", "Phone write is larger than 8 MiB.");
             return out;
+        }
+        if (!opts.overwrite && !opts.exclusive) {
+            // Default: refuse clobber when the peer already has the path.
+            const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
+            if (st.ok && st.exists) {
+                out.error = pm::vfs::Error::make("EEXIST", "phone path already exists");
+                return out;
+            }
         }
         return from_phone_op(
             pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(), bytes.size()));
     }
 
     [[nodiscard]] pm::vfs::OpResult mkdir(const pm::vfs::Location& loc,
-                                          const pm::vfs::OperationContext&) override
+                                          const pm::vfs::OperationContext& ctx) override
     {
+        if (stopped(ctx)) {
+            pm::vfs::OpResult out;
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         return from_phone_op(pm::vfs::phone::mkdir(loc.authority, loc.path));
     }
 
     [[nodiscard]] pm::vfs::OpResult touch(const pm::vfs::Location& loc,
-                                          const pm::vfs::OperationContext&) override
+                                          const pm::vfs::OperationContext& ctx) override
     {
+        if (stopped(ctx)) {
+            pm::vfs::OpResult out;
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         return from_phone_op(pm::vfs::phone::touch(loc.authority, loc.path));
     }
 
     [[nodiscard]] pm::vfs::OpResult remove(const pm::vfs::Location& loc, bool recursive,
-                                           const pm::vfs::OperationContext&) override
+                                           const pm::vfs::OperationContext& ctx) override
     {
+        if (stopped(ctx)) {
+            pm::vfs::OpResult out;
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
         return from_phone_op(pm::vfs::phone::remove(loc.authority, loc.path, recursive));
     }
 
     [[nodiscard]] pm::vfs::OpResult relocate(const pm::vfs::Location& from,
                                              const pm::vfs::Location& to,
-                                             const pm::vfs::OperationContext&) override
+                                             const pm::vfs::OperationContext& ctx) override
     {
+        pm::vfs::OpResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
+        if (from.scheme != to.scheme || from.scheme != "vfs") {
+            out.error = pm::vfs::Error::make("EXDEV", "cross-scheme relocate not supported");
+            return out;
+        }
         if (from.authority != to.authority) {
-            pm::vfs::OpResult out;
             out.error = pm::vfs::Error::make("EXDEV", "cross-device relocate not supported");
+            return out;
+        }
+        if (!pm::node::is_device_mount(from.authority) || !pm::node::is_device_mount(to.authority)) {
+            out.error = pm::vfs::Error::make("EXDEV", "relocate requires phone authorities");
             return out;
         }
         return from_phone_op(pm::vfs::phone::move(from.authority, from.path, to.path));

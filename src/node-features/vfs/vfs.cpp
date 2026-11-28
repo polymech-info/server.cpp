@@ -31,9 +31,12 @@ constexpr std::size_t k_max_body = 8u * 1024u * 1024u;
 /// monopolizing an HTTP worker. Clients page with `after=<next>`.
 constexpr std::size_t k_list_default_limit = 5000;
 constexpr std::size_t k_store_cache_max = 16;
-constexpr int k_transfer_max = 2;
-constexpr int k_transfer_waiters = 2;
-constexpr int k_transfer_wait_ms = 8000;
+// Phone/desktop media: a full `cp` holds one slot for the whole download, and
+// FileViewer_Mpv Range GETs (via phone_stream_proxy) hold another per seek/
+// buffer. Two slots made view-while-copy and multi-file pulls flaky (503 EBUSY).
+constexpr int k_transfer_max = 8;
+constexpr int k_transfer_waiters = 8;
+constexpr int k_transfer_wait_ms = 30'000;
 
 using SharedRoot = VfsRoot;
 
@@ -190,15 +193,27 @@ pm::vfs::OperationContext op_ctx(const LlmVfsAccess& access)
 
 nlohmann::json node_json(const pm::vfs::Node& node)
 {
-    return {
+    nlohmann::json j{
         {"name", node.name},
         {"path", node.path},
-        {"size", node.size},
-        {"mtime", node.mtime},
-        {"mime", node.mime},
-        {"parent", node.parent},
         {"type", node.type},
+        {"parent", node.parent},
+        {"metadata_valid", node.metadata_valid},
     };
+    if (node.metadata_valid & pm::vfs::META_SIZE)
+        j["size"] = node.size;
+    if (node.metadata_valid & pm::vfs::META_MTIME)
+        j["mtime"] = node.mtime;
+    if (node.metadata_valid & pm::vfs::META_MIME)
+        j["mime"] = node.mime;
+    // Compat: older clients expect size/mtime/mime keys even when unknown.
+    if (!(node.metadata_valid & pm::vfs::META_SIZE))
+        j["size"] = nullptr;
+    if (!(node.metadata_valid & pm::vfs::META_MTIME))
+        j["mtime"] = nullptr;
+    if (!(node.metadata_valid & pm::vfs::META_MIME))
+        j["mime"] = node.mime.empty() ? nlohmann::json(nullptr) : nlohmann::json(node.mime);
+    return j;
 }
 
 void send_store_error(httplib::Response& res, const pm::vfs::Error& err)
@@ -580,11 +595,16 @@ void send_shared_bytes(
         static_cast<size_t>(session->size),
         mime,
         [session, still, buffer, slot](size_t offset, size_t length, httplib::DataSink& sink) {
+            // Absolute file offset from httplib's Range handling — do not
+            // re-parse Range here (double-slice → 416 / wrong bytes).
             if (still && !still())
                 return false;
             if (!session || !session->file)
                 return false;
-            if (offset > session->size)
+            if (length == 0)
+                return true;
+            if (offset >= session->size
+                || length > session->size - offset)
                 return false;
             if (!session->file.seek(offset))
                 return false;
@@ -749,13 +769,27 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             }
         }
         const std::string after = req.get_param_value("after");
+        const std::string glob = req.get_param_value("glob");
+        pm::vfs::ListDetail detail = pm::vfs::ListDetail::Details;
+        if (req.has_param("detail")) {
+            const auto d = req.get_param_value("detail");
+            if (d == "basic")
+                detail = pm::vfs::ListDetail::Basic;
+            else if (d == "details" || d == "full")
+                detail = pm::vfs::ListDetail::Details;
+            else {
+                send_json(res, 400, fail_body("EINVAL", "detail must be basic or details"));
+                return;
+            }
+        }
         pm::vfs::Error open_err;
         const auto store = registry->get(roots, open_err);
         if (open_err || !store) {
             send_store_error(res, open_err);
             return;
         }
-        const auto listed = store->list(pm::vfs::Caller{}, loc.mount, loc.path, {}, limit, after);
+        const auto listed =
+            store->list(pm::vfs::Caller{}, loc.mount, loc.path, glob, limit, after, detail);
         if (listed.error) {
             send_store_error(res, listed.error);
             return;
@@ -769,7 +803,10 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             {"uri", vfs_uri(authority, loc.mount, loc.path)},
             {"can", can_json(access)},
             {"entries", std::move(entries)},
+            {"total", listed.total},
         };
+        if (!listed.snapshot.empty())
+            body["snapshot"] = listed.snapshot;
         if (!listed.next.empty())
             body["next"] = listed.next;
         send_json(res, 200, body);

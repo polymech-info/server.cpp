@@ -9,9 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -63,46 +65,6 @@ std::string make_ticket_id()
     return buf;
 }
 
-bool parse_bytes_range(
-    const std::string& header,
-    std::uint64_t size,
-    std::uint64_t& start,
-    std::uint64_t& end)
-{
-    if (header.empty() || size == 0)
-        return false;
-    std::string_view text(header);
-    if (text.rfind("bytes=", 0) == 0)
-        text.remove_prefix(6);
-    const auto dash = text.find('-');
-    if (dash == std::string_view::npos)
-        return false;
-    try {
-        if (dash == 0) {
-            const auto suffix = std::stoull(std::string(text.substr(1)));
-            if (suffix == 0 || suffix > size)
-                return false;
-            start = size - suffix;
-            end = size - 1;
-            return true;
-        }
-        start = std::stoull(std::string(text.substr(0, dash)));
-        if (dash + 1 >= text.size())
-            end = size - 1;
-        else
-            end = std::stoull(std::string(text.substr(dash + 1)));
-        if (start >= size)
-            return false;
-        if (end >= size)
-            end = size - 1;
-        if (end < start)
-            return false;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 [[nodiscard]] bool path_char_unreserved(unsigned char c) noexcept
 {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
@@ -134,43 +96,140 @@ std::string read_path_for(const Ticket& ticket)
     return path;
 }
 
-std::string curl_range_value(std::string_view range)
+/// Parse `bytes START-END/TOTAL` or `bytes START-END/*`.
+[[nodiscard]] bool parse_content_range(
+    std::string_view text,
+    std::uint64_t& start,
+    std::uint64_t& end,
+    std::uint64_t& total,
+    bool& total_known)
 {
-    if (range.empty())
-        return {};
-    if (range.rfind("bytes=", 0) == 0)
-        return std::string(range);
-    return std::string("bytes=") + std::string(range);
+    total_known = false;
+    total = 0;
+    start = 0;
+    end = 0;
+    if (text.rfind("bytes ", 0) != 0)
+        return false;
+    text.remove_prefix(6);
+    const auto slash = text.find('/');
+    if (slash == std::string_view::npos)
+        return false;
+    const auto dash = text.find('-');
+    if (dash == std::string_view::npos || dash >= slash)
+        return false;
+    try {
+        start = std::stoull(std::string(text.substr(0, dash)));
+        end = std::stoull(std::string(text.substr(dash + 1, slash - dash - 1)));
+        const auto total_text = text.substr(slash + 1);
+        if (total_text == "*")
+            return end >= start;
+        total = std::stoull(std::string(total_text));
+        total_known = true;
+        return end >= start;
+    } catch (...) {
+        return false;
+    }
 }
 
-bool phone_get_stream(const Ticket& ticket, std::string range_value, httplib::DataSink& sink)
+bool phone_get_stream(
+    const Ticket& ticket,
+    std::uint64_t from,
+    std::uint64_t to,
+    httplib::DataSink& sink)
 {
+    if (to < from)
+        return false;
+    const std::string range =
+        "bytes=" + std::to_string(from) + "-" + std::to_string(to);
+    const std::uint64_t want = to - from + 1;
+
     pm::commons::net::Request req;
     req.method = "GET";
     req.url = detail::join_origin_path(ticket.base, read_path_for(ticket));
     req.bearer = ticket.bearer;
     req.spki_sha256_hex = ticket.pin;
     req.timeout_ms = 0;
+    // Cap so a phone that ignores Range cannot dump the whole file into MPV.
+    req.max_bytes = want;
 
     pm::commons::net::StreamOptions opts;
-    opts.range = std::move(range_value);
-    opts.on_body = [&sink](const char* data, std::size_t n) { return sink.write(data, n); };
+    opts.range = range;
+    opts.on_headers =
+        [from, to, want, expected = ticket.expected_size](
+            long status,
+            const std::string& /*content_type*/,
+            std::uint64_t content_length,
+            const std::string& content_range) -> bool {
+            const bool full_as_200 =
+                status == 200 && from == 0 && expected > 0 && to + 1 == expected;
+            if (status != 206 && !full_as_200) {
+                logger::warn(
+                    std::string("[phone-vfs] GET-STREAM expected 206 got ")
+                    + std::to_string(status)
+                    + " range=bytes=" + std::to_string(from) + "-"
+                    + std::to_string(to));
+                return false;
+            }
+            if (status == 206) {
+                std::uint64_t cr_start = 0;
+                std::uint64_t cr_end = 0;
+                std::uint64_t cr_total = 0;
+                bool total_known = false;
+                if (!parse_content_range(
+                        content_range, cr_start, cr_end, cr_total, total_known)) {
+                    logger::warn(
+                        std::string("[phone-vfs] GET-STREAM missing Content-Range: ")
+                        + content_range);
+                    return false;
+                }
+                if (cr_start != from || cr_end != to) {
+                    logger::warn(
+                        std::string("[phone-vfs] GET-STREAM Content-Range mismatch got ")
+                        + content_range + " want bytes=" + std::to_string(from) + "-"
+                        + std::to_string(to));
+                    return false;
+                }
+                if (total_known && expected > 0 && cr_total != expected) {
+                    logger::warn(
+                        std::string("[phone-vfs] GET-STREAM Content-Range total=")
+                        + std::to_string(cr_total)
+                        + " ticket=" + std::to_string(expected));
+                    return false;
+                }
+            }
+            if (content_length > 0 && content_length != want) {
+                logger::warn(
+                    std::string("[phone-vfs] GET-STREAM Content-Length=")
+                    + std::to_string(content_length)
+                    + " want=" + std::to_string(want));
+                return false;
+            }
+            return true;
+        };
+    opts.on_body = [&sink](const char* data, std::size_t n) {
+        return sink.write(data, n);
+    };
 
-    logger::info(std::string("[phone-vfs] GET-STREAM ") + req.url
-                 + (opts.range.empty() ? std::string{} : " range=" + opts.range));
+    logger::trace(std::string("[phone-vfs] GET-STREAM ") + req.url + " range=" + range);
     const auto resp = pm::commons::net::request_stream(req, std::move(opts));
-    return resp.ok;
-}
-
-bool stream_slice(
-    const Ticket& ticket,
-    std::uint64_t from,
-    std::uint64_t to,
-    httplib::DataSink& sink)
-{
-    const std::string range =
-        "bytes=" + std::to_string(from) + "-" + std::to_string(to);
-    return phone_get_stream(ticket, range, sink);
+    if (!resp.ok) {
+        // MPV closes the loopback socket on scrub; curl then reports abort.
+        const bool cancelled =
+            resp.code == "ECANCEL"
+            || resp.error.find("abort") != std::string::npos
+            || resp.error.find("cancel") != std::string::npos;
+        if (cancelled) {
+            logger::trace(
+                std::string("[phone-vfs] GET-STREAM cancelled range=") + range);
+        } else {
+            logger::warn(
+                std::string("[phone-vfs] GET-STREAM failed")
+                + (resp.error.empty() ? std::string{} : " err=" + resp.error)
+                + " http=" + std::to_string(resp.status));
+        }
+        return false;
+    }
+    return true;
 }
 
 bool ensure_proxy(std::string& err)
@@ -205,57 +264,42 @@ bool ensure_proxy(std::string& err)
             res.set_content("unknown stream", "text/plain");
             return;
         }
+        if (ticket.expected_size == 0) {
+            res.status = 500;
+            res.set_content("stream size unknown", "text/plain");
+            return;
+        }
+        if (ticket.expected_size
+            > static_cast<std::uint64_t>((std::numeric_limits<size_t>::max)())) {
+            res.status = 413;
+            res.set_content("file too large", "text/plain");
+            return;
+        }
+
         const std::string mime =
             ticket.mime.empty() ? "application/octet-stream" : ticket.mime;
         res.set_header("Accept-Ranges", "bytes");
         res.set_header("Cache-Control", "no-store");
-
-        const std::string range = req.get_header_value("Range");
-        std::uint64_t start = 0;
-        std::uint64_t end =
-            ticket.expected_size > 0 ? ticket.expected_size - 1 : 0;
-        const bool ranged =
-            ticket.expected_size > 0
-            && parse_bytes_range(range, ticket.expected_size, start, end);
-
-        if (ticket.expected_size == 0) {
-            // Size unknown: one chunked full GET (or phone Range if client sent one).
-            auto once = std::make_shared<bool>(false);
-            res.set_chunked_content_provider(
-                mime,
-                [ticket, range, once](size_t, httplib::DataSink& sink) {
-                    if (*once)
-                        return false;
-                    *once = true;
-                    (void)phone_get_stream(ticket, curl_range_value(range), sink);
-                    sink.done();
-                    return false;
-                });
-            res.status = range.empty() ? 200 : 206;
-            return;
-        }
-
-        if (ranged) {
-            res.status = 206;
-            res.set_header(
-                "Content-Range",
-                "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/"
-                    + std::to_string(ticket.expected_size));
-        } else {
-            res.status = 200;
-            start = 0;
-            end = ticket.expected_size - 1;
-        }
-        const std::uint64_t total = end - start + 1;
+        // Leave status unset (-1). httplib turns a Range header into 206 and
+        // passes absolute offsets into the provider — do not pre-slice here.
+        // Stream the provider window in one phone GET. 4K (~60 Mbps) starves
+        // if every few MiB pays a new TLS/Range RTT; sink.write failing on
+        // scrub still aborts curl promptly.
         res.set_content_provider(
-            total,
+            static_cast<size_t>(ticket.expected_size),
             mime,
-            [ticket, start](size_t offset, size_t length, httplib::DataSink& sink) {
+            [ticket](size_t offset, size_t length, httplib::DataSink& sink) {
                 if (length == 0)
                     return true;
-                const std::uint64_t from = start + offset;
-                const std::uint64_t to = from + length - 1;
-                return stream_slice(ticket, from, to, sink);
+                if (static_cast<std::uint64_t>(offset) >= ticket.expected_size)
+                    return false;
+                if (sink.is_writable && !sink.is_writable())
+                    return false;
+                const std::uint64_t from = offset;
+                std::uint64_t to = from + length - 1;
+                if (to >= ticket.expected_size)
+                    to = ticket.expected_size - 1;
+                return phone_get_stream(ticket, from, to, sink);
             });
     });
 
@@ -315,6 +359,18 @@ StreamOpen open_stream(
     if (!ensure_proxy(out.err))
         return out;
 
+    std::uint64_t size = expected_size;
+    if (size == 0) {
+        const auto st = stat(device, browse_path);
+        if (!st.ok || !st.exists || st.is_dir || st.size == 0) {
+            out.err = st.err.empty()
+                ? "Could not determine the remote file size for seeking."
+                : st.err;
+            return out;
+        }
+        size = st.size;
+    }
+
     std::string leaf = rel;
     const auto slash = leaf.find_last_of('/');
     if (slash != std::string::npos)
@@ -331,7 +387,7 @@ StreamOpen open_stream(
     ticket.pin = peer->tls_fp;
     ticket.mime = std::string(mime);
     ticket.leaf = leaf;
-    ticket.expected_size = expected_size;
+    ticket.expected_size = size;
 
     const std::string id = make_ticket_id();
     {
@@ -341,7 +397,8 @@ StreamOpen open_stream(
     out.ok = true;
     out.url = "http://127.0.0.1:" + std::to_string(state().port) + "/s/" + id + "/"
         + percent_encode_path_segment(leaf);
-    logger::info(std::string("[phone-vfs] stream open ") + out.url);
+    logger::info(
+        std::string("[phone-vfs] stream open ") + out.url + " size=" + std::to_string(size));
     return out;
 }
 
