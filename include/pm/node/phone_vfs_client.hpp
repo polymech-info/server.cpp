@@ -46,8 +46,10 @@ using Peer = pm::node::Peer;
 /// Cap for a single phone file download (Activate / cp). Streaming to disk;
 /// not held in RAM. Videos and large DCIM files need headroom.
 inline constexpr std::uint64_t k_max_read = 2ull * 1024ull * 1024ull * 1024ull;
-/// Matches the phone listener's `/v1/vfs/write` body cap.
-inline constexpr std::size_t k_max_write = 8u * 1024u * 1024u;
+/// Streamed `PUT /v1/vfs/write` ceiling (matches media_cli::k_vfs_write_max_bytes).
+inline constexpr std::uint64_t k_max_write = 8ull * 1024ull * 1024ull * 1024ull;
+/// In-memory @ref write_bytes / Runtime::open_write still stay small.
+inline constexpr std::size_t k_max_write_memory = 8u * 1024u * 1024u;
 
 /// True when every path component is a plain name (no `.` / `..` / separators).
 [[nodiscard]] inline bool path_components_ok(std::string_view path) noexcept
@@ -180,6 +182,13 @@ struct ReadResult {
     bool ok = false;
     std::uint64_t bytes = 0;
     std::string err;
+};
+
+struct ReadRangeResult {
+    bool ok = false;
+    std::string err;
+    long http = 0;
+    std::vector<char> body;
 };
 
 struct ReadOptions {
@@ -726,6 +735,49 @@ inline bool put_bytes(std::string_view device, const std::string& path, const vo
     return got;
 }
 
+inline bool put_file(std::string_view device, const std::string& path, const std::filesystem::path& src,
+                     std::uint64_t known_size, const pm::commons::net::Progress& on_progress,
+                     const pm::commons::net::CancelCheck& cancel, long& http, std::string& body,
+                     std::string& err)
+{
+    const auto peer = find_peer(device);
+    if (!peer) {
+        err = "This phone is not sharing its folders with this computer.";
+        return false;
+    }
+    if (peer->token.empty()) {
+        err = "This phone has not sent this computer a key yet. Open Tanit on the phone.";
+        return false;
+    }
+    const std::string token = peer->token;
+    std::string base;
+    if (!route_for(*peer, base, err))
+        return false;
+    pm::commons::net::Request req;
+    req.method = "PUT";
+    req.url = join_origin_path(base, path);
+    req.bearer = token;
+    req.spki_sha256_hex = peer->tls_fp;
+    req.timeout_ms = 0;
+    req.connect_timeout_ms = 5'000L;
+    req.cancel = cancel;
+    pm::commons::net::UploadOptions up;
+    up.on_progress = on_progress;
+    up.known_size = known_size;
+    const auto resp = pm::commons::net::request_from_file(req, src, std::move(up));
+    const bool got = resp.ok;
+    http = resp.status;
+    body = resp.body;
+    err = resp.error;
+    logger::debug(std::string("[phone-vfs] PUT-FILE ") + base + path + " http=" + std::to_string(http)
+                  + (err.empty() ? std::string{} : " err=" + err));
+    if (transport_failed(got, http, err))
+        forget_route_if(peer->id, base);
+    else if (http == 401)
+        drop_token_if_matches(peer->id, token);
+    return got;
+}
+
 } // namespace detail
 
 /// What the phone currently allows this computer. `vfs` is off, read, or write.
@@ -963,6 +1015,99 @@ struct GrantResult {
     return out;
 }
 
+/// Positioned phone read via HTTP Range. @p end is inclusive. Used by streaming
+/// `open_read` windows — prefer @ref read_to_file for full sequential downloads.
+[[nodiscard]] inline ReadRangeResult read_range(
+    std::string_view device,
+    std::string_view browse_path,
+    std::uint64_t start,
+    std::uint64_t end,
+    std::function<bool()> cancel = {})
+{
+    ReadRangeResult out;
+    if (end < start) {
+        out.err = "invalid byte range";
+        return out;
+    }
+    std::string mount;
+    std::string rel;
+    if (!split(device, browse_path, mount, rel) || rel.empty()) {
+        out.err = "Phone read needs a file inside a shared folder.";
+        return out;
+    }
+    const auto peer = detail::find_peer(device);
+    if (!peer) {
+        out.err = "This phone is not sharing its folders with this computer.";
+        return out;
+    }
+    if (peer->token.empty()) {
+        out.err = "This phone has not sent this computer a key yet. Open Tanit on the phone.";
+        return out;
+    }
+    std::string base;
+    if (!detail::route_for(*peer, base, out.err))
+        return out;
+    const std::uint64_t want = end - start + 1;
+    std::string path = "/v1/vfs/read";
+    path = detail::append_query_param(path, "mount", mount);
+    path = detail::append_query_param(path, "path", rel);
+    pm::commons::net::Request req;
+    req.method = "GET";
+    req.url = detail::join_origin_path(base, path);
+    req.bearer = peer->token;
+    req.spki_sha256_hex = peer->tls_fp;
+    req.timeout_ms = 0;
+    req.connect_timeout_ms = 5'000L;
+    req.max_bytes = want;
+    req.cancel = std::move(cancel);
+
+    pm::commons::net::StreamOptions opts;
+    opts.range = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
+    opts.on_headers = [start, end, want](
+                          long status,
+                          const std::string& /*ctype*/,
+                          std::uint64_t content_length,
+                          const std::string& content_range) -> bool {
+        if (status != 206 && !(status == 200 && start == 0))
+            return false;
+        if (status == 206) {
+            // Minimal Content-Range check: "bytes START-..."
+            if (content_range.rfind("bytes ", 0) != 0)
+                return false;
+            const auto dash = content_range.find('-');
+            if (dash == std::string::npos)
+                return false;
+            try {
+                const auto got_start =
+                    std::stoull(content_range.substr(6, dash - 6));
+                if (got_start != start)
+                    return false;
+            } catch (...) {
+                return false;
+            }
+            (void)end;
+        }
+        if (content_length > 0 && content_length != want)
+            return false;
+        return true;
+    };
+    opts.on_body = [&out, want](const char* data, std::size_t n) {
+        if (out.body.size() + n > want)
+            return false;
+        out.body.insert(out.body.end(), data, data + n);
+        return true;
+    };
+    const auto resp = pm::commons::net::request_stream(req, std::move(opts));
+    out.http = resp.status;
+    if (!resp.ok || (resp.status != 206 && !(resp.status == 200 && start == 0))) {
+        out.err = resp.error.empty() ? "phone range read failed" : resp.error;
+        out.body.clear();
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
 [[nodiscard]] inline ReadResult read_to_file(
     std::string_view device,
     std::string_view browse_path,
@@ -1075,8 +1220,8 @@ struct GrantResult {
         out.err = "Invalid write buffer.";
         return out;
     }
-    if (size > k_max_write) {
-        out.err = "Phone write is larger than 8 MiB.";
+    if (size > k_max_write_memory) {
+        out.err = "Phone in-memory write is larger than 8 MiB; use write_file.";
         return out;
     }
     std::string path = "/v1/vfs/write";
@@ -1085,6 +1230,43 @@ struct GrantResult {
     long http = 0;
     std::string response;
     if (!detail::put_bytes(device, path, data, size, http, response, out.err))
+        return out;
+    if (http < 200 || http >= 300) {
+        out.err = detail::refusal_text(std::string(device), response, http);
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
+/// Stream a local file to the phone (no full-file RAM buffer). Cap @ref k_max_write.
+[[nodiscard]] inline OpResult write_file(
+    std::string_view device, std::string_view browse_path, const std::filesystem::path& local_path,
+    pm::commons::net::Progress on_progress = {}, pm::commons::net::CancelCheck cancel = {})
+{
+    OpResult out;
+    std::string mount;
+    std::string rel;
+    if (!split(device, browse_path, mount, rel) || rel.empty()) {
+        out.err = "Phone write needs a file inside a shared folder.";
+        return out;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(local_path, ec);
+    if (ec) {
+        out.err = "Could not open the local file.";
+        return out;
+    }
+    if (size > k_max_write) {
+        out.err = "Phone write is larger than 8 GiB.";
+        return out;
+    }
+    std::string path = "/v1/vfs/write";
+    path = detail::append_query_param(path, "mount", mount);
+    path = detail::append_query_param(path, "path", rel);
+    long http = 0;
+    std::string response;
+    if (!detail::put_file(device, path, local_path, size, on_progress, cancel, http, response, out.err))
         return out;
     if (http < 200 || http >= 300) {
         out.err = detail::refusal_text(std::string(device), response, http);

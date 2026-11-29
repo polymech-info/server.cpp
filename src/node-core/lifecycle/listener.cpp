@@ -403,7 +403,9 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
 
     auto server = std::make_shared<httplib::Server>();
     constexpr std::size_t k_payload_max = 9u * 1024u * 1024u;
-    server->set_payload_max_length(k_payload_max);
+    // Streamed VFS writes use ContentReader (not req.body). Cap matches
+    // media_cli::k_vfs_write_max_bytes; other routes stay at 9 MiB via pre_routing.
+    server->set_payload_max_length(static_cast<size_t>(media_cli::k_vfs_write_max_bytes));
     // Streaming `/v1/vfs/read` (cp + MPV Range) occupies a worker for the whole
     // transfer. Four workers made view-while-copy and multi-pull flaky once the
     // TransferGate was no longer the first bottleneck.
@@ -416,7 +418,11 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             shared->host.enter();
         if (req.has_header("Content-Length")) {
             const auto len = req.get_header_value_u64("Content-Length");
-            if (len > 9u * 1024u * 1024u) {
+            const bool vfs_write =
+                req.method == "PUT" && req.path.rfind("/v1/vfs/write", 0) == 0;
+            const auto max =
+                vfs_write ? media_cli::k_vfs_write_max_bytes : static_cast<std::uint64_t>(k_payload_max);
+            if (len > max) {
                 send(res, 413, refusal("EBODY", "The request body is too large."));
                 return httplib::Server::HandlerResponse::Handled;
             }

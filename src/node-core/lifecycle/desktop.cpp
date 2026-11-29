@@ -1,6 +1,7 @@
 #include "pm/node/desktop_run.hpp"
 
 #include "pm/node/lan_gate.hpp"
+#include "pm/server/vfs.hpp"
 
 #include "core/cli_cancel.hpp"
 #include "fs/path_sanitizer.hpp"
@@ -9,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -89,12 +91,20 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
     const int http_workers = options.http_workers;
     auto svr = std::make_shared<httplib::Server>();
     const std::size_t payload_max = options.payload_max;
-    svr->set_payload_max_length(payload_max);
+    // Allow streamed `PUT /v1/vfs/write` up to the VFS write cap; other routes
+    // keep the normal JSON payload ceiling.
+    const auto payload_ceiling =
+        (std::max)(static_cast<std::uint64_t>(payload_max), media_cli::k_vfs_write_max_bytes);
+    svr->set_payload_max_length(static_cast<size_t>(payload_ceiling));
     svr->set_pre_routing_handler([payload_max](const httplib::Request& req, httplib::Response& res) {
         if (!req.has_header("Content-Length"))
             return httplib::Server::HandlerResponse::Unhandled;
         const auto len = req.get_header_value_u64("Content-Length");
-        if (len <= payload_max)
+        const bool vfs_write =
+            req.method == "PUT" && req.path.rfind("/v1/vfs/write", 0) == 0;
+        const auto max =
+            vfs_write ? media_cli::k_vfs_write_max_bytes : static_cast<std::uint64_t>(payload_max);
+        if (len <= max)
             return httplib::Server::HandlerResponse::Unhandled;
         res.status = 413;
         res.set_content(payload_error(payload_max).dump(), "application/json");

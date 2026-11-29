@@ -4,24 +4,36 @@
 
 #include <pm/vfs/store.hpp>
 
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
-struct TempNodeRead final : pm::vfs::OpenedRead {
-    std::filesystem::path staging;
-
-    ~TempNodeRead()
-    {
-        file.close();
-        std::error_code ec;
-        std::filesystem::remove(staging, ec);
+[[nodiscard]] std::filesystem::path make_staging(pm::vfs::Error& err)
+{
+    try {
+        const auto dir = std::filesystem::temp_directory_path();
+        const auto staging = pm::vfs::make_cache_temp(dir);
+        if (staging.empty()) {
+            err = pm::vfs::Error::make("EIO", "could not create a staging path");
+            return {};
+        }
+        return staging;
+    } catch (const std::exception& ex) {
+        err = pm::vfs::Error::make("EIO", ex.what());
+        return {};
+    } catch (...) {
+        err = pm::vfs::Error::make("EIO", "could not create a staging path");
+        return {};
     }
-};
+}
 
 [[nodiscard]] std::string basename_of(std::string_view path)
 {
@@ -73,6 +85,67 @@ struct TempNodeRead final : pm::vfs::OpenedRead {
         out.error = phone_error("phone operation failed", op.err);
     return out;
 }
+
+/// Seekable phone reader: windowed HTTP Range fills, no full-file stage.
+struct StreamingNodeRead final : pm::vfs::OpenedRead {
+    std::string device;
+    std::string browse_path;
+    std::function<bool()> cancel;
+    std::uint64_t pos = 0;
+    std::vector<char> window;
+    std::uint64_t window_base = 0;
+    static constexpr std::uint64_t k_window = 1u * 1024u * 1024u;
+
+    bool do_seek(std::uint64_t offset)
+    {
+        if (offset > size)
+            return false;
+        if (offset < window_base || offset >= window_base + window.size())
+            window.clear();
+        pos = offset;
+        return true;
+    }
+
+    std::size_t do_read(void* buf, std::size_t n, pm::vfs::Error& err)
+    {
+        err = pm::vfs::Error::ok();
+        if (!buf || n == 0)
+            return 0;
+        if (pos >= size)
+            return 0;
+        const std::uint64_t remain = size - pos;
+        if (static_cast<std::uint64_t>(n) > remain)
+            n = static_cast<std::size_t>(remain);
+
+        std::size_t written = 0;
+        auto* out = static_cast<char*>(buf);
+        while (written < n) {
+            if (pos < window_base || pos >= window_base + window.size()) {
+                const std::uint64_t want = (std::min)(k_window, size - pos);
+                if (want == 0)
+                    break;
+                const auto got = pm::vfs::phone::read_range(
+                    device, browse_path, pos, pos + want - 1, cancel);
+                if (!got.ok) {
+                    err = phone_error("phone range read failed", got.err);
+                    return written;
+                }
+                window = std::move(got.body);
+                window_base = pos;
+                if (window.empty())
+                    break;
+            }
+            const std::size_t win_off =
+                static_cast<std::size_t>(pos - window_base);
+            const std::size_t avail = window.size() - win_off;
+            const std::size_t take = (std::min)(n - written, avail);
+            std::memcpy(out + written, window.data() + win_off, take);
+            written += take;
+            pos += take;
+        }
+        return written;
+    }
+};
 
 class NodeVfsBackend final : public pm::vfs::Backend {
 public:
@@ -215,11 +288,77 @@ public:
         return out;
     }
 
+    [[nodiscard]] pm::vfs::MaterializeResult materialize(const pm::vfs::Location& loc,
+                                                         const pm::vfs::OperationContext& ctx) override
+    {
+        // Full sequential GET into a cache file. Prefer open_read for streaming.
+        pm::vfs::MaterializeResult out;
+        if (stopped(ctx)) {
+            out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
+            return out;
+        }
+        if (loc.path.empty()) {
+            out.error = pm::vfs::Error::make("EISDIR", "cannot materialize a phone folder root");
+            return out;
+        }
+
+        const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
+        if (!st.ok) {
+            out.error = phone_error("Unable to stat this phone path.", st.err);
+            return out;
+        }
+        if (!st.exists) {
+            out.error = pm::vfs::Error::make("ENOENT", "phone path does not exist");
+            return out;
+        }
+        if (st.is_dir) {
+            out.error = pm::vfs::Error::make("EISDIR", "cannot materialize a phone directory");
+            return out;
+        }
+
+        pm::vfs::Error stage_err;
+        const auto staging = make_staging(stage_err);
+        if (staging.empty() || stage_err) {
+            out.error = stage_err ? stage_err
+                                  : pm::vfs::Error::make("EIO", "could not create a staging path");
+            return out;
+        }
+
+        pm::vfs::phone::ReadOptions read_opts;
+        read_opts.expected_size = st.size;
+        if (ctx.cancelled)
+            read_opts.cancel = ctx.cancelled;
+        if (ctx.on_progress)
+            read_opts.on_progress = ctx.on_progress;
+        const auto dl =
+            pm::vfs::phone::read_to_file(loc.authority, loc.path, staging, std::move(read_opts));
+        if (!dl.ok) {
+            std::error_code ec;
+            std::filesystem::remove(staging, ec);
+            out.error = phone_error("Unable to download this phone file.", dl.err);
+            return out;
+        }
+
+        std::error_code ec;
+        const auto on_disk = std::filesystem::file_size(staging, ec);
+        auto staged = std::make_shared<pm::vfs::MaterializedFile>();
+        staged->path = staging;
+        staged->ephemeral = true;
+        staged->size = ec ? st.size : on_disk;
+        staged->node.type = "file";
+        staged->node.name = basename_of(loc.path);
+        staged->node.path = loc.path;
+        staged->node.size = staged->size;
+        staged->node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
+        out.file = std::move(staged);
+        return out;
+    }
+
     [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& loc,
                                                     const pm::vfs::OperationContext& ctx) override
     {
-        // Materialize semantics (full download then reopen). Streaming open_read
-        // is a follow-up; panel/CLI copy uses Client::read_to_file instead.
+        // Streaming Range windows — first byte without staging the whole object.
+        // Callers that need a filesystem path use materialize() / read_to_file.
         pm::vfs::OpenReadResult out;
         if (stopped(ctx)) {
             out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
@@ -244,50 +383,22 @@ public:
             return out;
         }
 
-        std::filesystem::path staging;
-        try {
-            staging = pm::vfs::make_cache_temp(std::filesystem::temp_directory_path());
-        } catch (const std::exception& ex) {
-            out.error = pm::vfs::Error::make("EIO", ex.what());
-            return out;
-        }
-        if (staging.empty()) {
-            out.error = pm::vfs::Error::make("EIO", "could not create staging path");
-            return out;
-        }
-
-        auto opened = std::make_shared<TempNodeRead>();
-        opened->staging = staging;
-
-        pm::vfs::phone::ReadOptions read_opts;
-        read_opts.expected_size = st.size;
+        auto opened = std::make_shared<StreamingNodeRead>();
+        opened->device = loc.authority;
+        opened->browse_path = loc.path;
         if (ctx.cancelled)
-            read_opts.cancel = ctx.cancelled;
-        const auto dl =
-            pm::vfs::phone::read_to_file(loc.authority, loc.path, opened->staging, std::move(read_opts));
-        if (!dl.ok) {
-            out.error = phone_error("Unable to read this phone file.", dl.err);
-            return out;
-        }
-
-        pm::vfs::Error nerr;
-        const auto parent = opened->staging.parent_path();
-        const auto leaf = opened->staging.filename().string();
-        auto native = pm::vfs::NativeFile::open_read(parent, leaf, nerr);
-        if (!native) {
-            out.error = nerr;
-            return out;
-        }
-
-        opened->file = std::move(native);
-        opened->size = opened->file.size();
-        if (opened->size == 0 && dl.bytes != 0)
-            opened->size = dl.bytes;
+            opened->cancel = ctx.cancelled;
+        opened->size = st.size;
         opened->node.type = "file";
         opened->node.name = basename_of(loc.path);
         opened->node.path = loc.path;
-        opened->node.size = opened->size;
+        opened->node.size = st.size;
         opened->node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
+        StreamingNodeRead* raw = opened.get();
+        opened->on_seek = [raw](std::uint64_t offset) { return raw->do_seek(offset); };
+        opened->on_read = [raw](void* buf, std::size_t n, pm::vfs::Error& err) {
+            return raw->do_read(buf, n, err);
+        };
         out.file = std::move(opened);
         return out;
     }
@@ -302,8 +413,8 @@ public:
             out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
             return out;
         }
-        if (bytes.size() > pm::vfs::phone::k_max_write) {
-            out.error = pm::vfs::Error::make("EFBIG", "Phone write is larger than 8 MiB.");
+        if (bytes.size() > pm::vfs::phone::k_max_write_memory) {
+            out.error = pm::vfs::Error::make("EFBIG", "Phone in-memory write is larger than 8 MiB.");
             return out;
         }
         if (!opts.overwrite && !opts.exclusive) {

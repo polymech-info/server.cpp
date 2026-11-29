@@ -12,6 +12,10 @@
 
 namespace media_cli {
 
+/// Cap for streamed `PUT /v1/vfs/write` (Content-Length). Buffered small writes
+/// stay far below this; the limit exists so a peer cannot fill the phone disk.
+inline constexpr std::uint64_t k_vfs_write_max_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+
 /// Who is calling `/v1/vfs`. `full` is the serve key or open loopback.
 /// A paired peer has `device_id` and `files`.
 struct LlmVfsAccess {

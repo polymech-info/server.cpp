@@ -235,6 +235,7 @@ Read this when you need the order of calls and which class owns each step. Table
 | Dial book (`urls`, `tls_fp`, wrapped `dial_token`) | Phone announce → desktop `devices.json` (+ `peers.json` fallback) | How the desktop reaches the phone listener. |
 | Phone listener TLS pin | Phone `listener.key` / SPKI | Checked before bearer is sent (`phone_client` / `http_*` pin). |
 | Shared folder publish | Phone Shared folders + `phone_vfs_*` | Second action after `vfs` ≥ read. Jail is the mount. |
+| Library search | `library_search` on the host that owns the profile | Recordings, readings, and dated pictures or videos. Not a VFS list. A peer is included only when `host::library_peers()` already allows that profile. |
 | Places snapshot | `FilePanelSourceCatalog` / Android `FileBrowseModel` | UI cache of mounts + `can` + availability. |
 
 Direction reminder used by every diagram below:

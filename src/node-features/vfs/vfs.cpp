@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,7 +27,6 @@
 namespace media_cli {
 namespace {
 
-constexpr std::size_t k_max_body = 8u * 1024u * 1024u;
 /// Hard page cap when the caller omits `limit` — keeps huge folders from
 /// monopolizing an HTTP worker. Clients page with `after=<next>`.
 constexpr std::size_t k_list_default_limit = 5000;
@@ -606,7 +606,7 @@ void send_shared_bytes(
             if (offset >= session->size
                 || length > session->size - offset)
                 return false;
-            if (!session->file.seek(offset))
+            if (!session->seek(offset))
                 return false;
             size_t left = length;
             while (left > 0) {
@@ -614,7 +614,7 @@ void send_shared_bytes(
                     return false;
                 const size_t chunk = (std::min)(left, buffer->size());
                 pm::vfs::Error read_err;
-                const size_t got = session->file.read(buffer->data(), chunk, read_err);
+                const size_t got = session->read(buffer->data(), chunk, read_err);
                 if (read_err || got == 0)
                     return false;
                 if (!sink.write(buffer->data(), got))
@@ -933,42 +933,72 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
                           loc.mount, loc.path, access);
     });
 
-    svr.Put("/v1/vfs/write", [guard, shared_roots, registry, transfers](const httplib::Request& req, httplib::Response& res) {
+    svr.Put("/v1/vfs/write",
+            [guard, shared_roots, registry, transfers](const httplib::Request& req, httplib::Response& res,
+                                                      const httplib::ContentReader& content_reader) {
+        auto drain = [&]() {
+            content_reader([](const char*, size_t) { return false; });
+        };
         LlmVfsAccess access;
-        if (!guard(req, res, access) || !write_allowed(access, res))
+        if (!guard(req, res, access) || !write_allowed(access, res)) {
+            drain();
             return;
-        if (req.body.size() > k_max_body) {
-            send_json(res, 413, fail_body("EFBIG", "write is larger than 8MB"));
+        }
+        std::uint64_t size = 0;
+        if (req.has_header("Content-Length")) {
+            size = req.get_header_value_u64("Content-Length");
+        } else if (!req.body.empty()) {
+            // Buffered fallback (tests / old clients); prefer Content-Length.
+            size = req.body.size();
+        }
+        if (size > k_vfs_write_max_bytes) {
+            send_json(res, 413, fail_body("EFBIG", "write is larger than 8 GiB"));
+            drain();
             return;
         }
         Located loc;
         std::string err;
         if (!query_location(req, loc, err)) {
             send_json(res, 400, fail_body("EINVAL", err));
+            drain();
             return;
         }
         if (loc.path.empty()) {
             send_json(res, 400, fail_body("EINVAL", "path is required"));
+            drain();
             return;
         }
         const auto roots = visible_roots(shared_roots(), access);
         if (!find_root(roots, loc.mount)) {
             send_json(res, 404, fail_body("ENOENT", "unknown mount"));
+            drain();
             return;
         }
         TransferGate::Slot slot(*transfers, k_transfer_wait_ms);
         if (!slot) {
             send_json(res, 503, fail_body("EBUSY", "too many transfers in progress"));
+            drain();
             return;
         }
         pm::vfs::Error open_err;
         const auto store = registry->get(roots, open_err);
         if (open_err || !store) {
             send_store_error(res, open_err);
+            drain();
             return;
         }
-        const auto written =
-            store->write(pm::vfs::Caller{}, loc.mount, loc.path, req.body, op_ctx(access));
+        const auto written = store->write_stream(
+            pm::vfs::Caller{}, loc.mount, loc.path, size,
+            [&](const std::function<bool(const char*, std::size_t)>& accept) {
+                if (size == 0)
+                    return true;
+                if (!req.body.empty()) {
+                    // Rare buffered path: body already in memory.
+                    return accept(req.body.data(), req.body.size());
+                }
+                return content_reader([&](const char* data, size_t n) { return accept(data, n); });
+            },
+            op_ctx(access));
         if (written.error) {
             send_store_error(res, written.error);
             return;
