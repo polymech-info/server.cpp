@@ -38,7 +38,7 @@ namespace {
 
 inline std::filesystem::path pair_file()
 {
-    return media::settings::get_config_dir() / "lan" / "devices.json";
+    return pm::lan::devices_file(media::settings::get_config_dir());
 }
 
 inline std::string lower_hex(std::string text)

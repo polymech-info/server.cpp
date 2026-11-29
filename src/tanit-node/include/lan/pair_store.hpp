@@ -285,4 +285,17 @@ private:
     std::size_t max_peers_;
 };
 
+/// `profile/lan/devices.json`. Every host reads and writes the pair rows here.
+[[nodiscard]] inline std::filesystem::path devices_file(const std::filesystem::path& profile)
+{
+    return profile / "lan" / "devices.json";
+}
+
+/// A missing file is an empty list. Version 1 and 2 files are refused.
+inline bool load_devices(const std::filesystem::path& profile, std::vector<Peer>& out, std::string& err,
+                         std::size_t max_peers = 16)
+{
+    return PairStore(devices_file(profile), max_peers).load(out, err);
+}
+
 } // namespace pm::lan

@@ -89,6 +89,9 @@ nlohmann::json wire_hit(const nlohmann::json& hit, const SearchCaller& caller,
     const bool text = caller.content && hit.value("has_text", false);
     if (media || text)
         remember(id, path);
+    const std::string get = (media || text)
+        ? std::string("/v1/search/artifacts/") + id + (media ? "/media" : "/text")
+        : std::string{};
     const char* via = "none";
     if (on_vfs)
         via = "vfs";
@@ -108,6 +111,8 @@ nlohmann::json wire_hit(const nlohmann::json& hit, const SearchCaller& caller,
         {"text_source", hit.value("text_source", std::string{})},
         {"access", {{"media", media}, {"text", text}, {"via", via}}},
     };
+    if (!get.empty())
+        row["get"] = get;
     return row;
 }
 

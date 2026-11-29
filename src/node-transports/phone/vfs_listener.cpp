@@ -56,7 +56,7 @@ bool profile_ok(const std::string& profile_dir)
 
 std::filesystem::path pair_file(const std::string& profile_dir)
 {
-    return std::filesystem::path(profile_dir) / "lan" / "devices.json";
+    return pm::lan::devices_file(profile_dir);
 }
 
 std::string network_kind(const std::string& name, const std::string& address)

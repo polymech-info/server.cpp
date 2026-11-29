@@ -1,5 +1,7 @@
 #include "pm/node/peer_book.hpp"
 
+#include "lan/pair_store.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -109,7 +111,7 @@ std::filesystem::path PeerBook::devices_file() const
 {
     if (!hooks_.config_dir)
         return {};
-    return hooks_.config_dir() / "lan" / "devices.json";
+    return pm::lan::devices_file(hooks_.config_dir());
 }
 
 std::filesystem::path PeerBook::mounts_cache_file() const

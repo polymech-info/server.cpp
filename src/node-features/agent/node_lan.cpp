@@ -344,7 +344,7 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
             // A pair token writes the caller's row. The serve key writes the
             // phone's row, and only when that phone is already paired.
             const std::string dial_id = owner == "serve-key" ? authority : owner;
-            const auto devices = media::settings::get_config_dir() / "lan" / "devices.json";
+            const auto devices = pm::lan::devices_file(media::settings::get_config_dir());
             bool write_dial = true;
             if (owner == "serve-key") {
                 pm::lan::Peer existing;
