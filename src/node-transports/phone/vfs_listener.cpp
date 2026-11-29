@@ -164,6 +164,9 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"name", peer.name},
         {"trust", pm::lan::trust_name(peer.trust)},
         {"vfs", pm::lan::vfs_grant_name(peer.allow_peer.vfs)},
+        {"audio", peer.allow_peer.audio.empty() ? "off" : peer.allow_peer.audio},
+        {"video", peer.allow_peer.video.empty() ? "off" : peer.allow_peer.video},
+        {"search", peer.allow_peer.search.empty() ? "off" : peer.allow_peer.search},
         {"revision", peer.allow_peer.revision},
         {"vfs_revision", peer.allow_peer.vfs_revision},
         {"networks", peer.allow_peer.networks},
@@ -322,6 +325,28 @@ bool phone_lan_set_grant(const std::string& profile_dir, const std::string& id, 
     note(false, "[phone-vfs] grant peer=" + peer.id + " vfs=" + pm::lan::vfs_grant_name(peer.allow_peer.vfs)
                     + " networks=" + std::to_string(peer.allow_peer.networks.size())
                     + " revision=" + std::to_string(peer.allow_peer.revision));
+    json = peer_json(peer).dump();
+    return true;
+}
+
+bool phone_lan_set_access(const std::string& profile_dir, const std::string& id, const std::string& vfs,
+                          const std::string& networks_json, const std::string& audio,
+                          const std::string& video, const std::string& search, std::string& json,
+                          std::string& err)
+{
+    if (!phone_lan_set_grant(profile_dir, id, vfs, networks_json, json, err))
+        return false;
+    pm::lan::PairStore store(pair_file(profile_dir));
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err))
+        return false;
+    if (!store.set_caps(id, peer.allow_peer.vfs, audio, video, peer.allow_peer.chat, peer.allow_peer.tools,
+                        peer, err))
+        return false;
+    if (!store.set_search(id, search, peer, err))
+        return false;
+    note(false, "[phone-vfs] access peer=" + peer.id + " audio=" + peer.allow_peer.audio
+                    + " video=" + peer.allow_peer.video + " search=" + peer.allow_peer.search);
     json = peer_json(peer).dump();
     return true;
 }

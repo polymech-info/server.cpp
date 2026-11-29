@@ -2,6 +2,7 @@
 // host both start this file. It does not read the environment.
 
 #include "pm/node/peer_listener.hpp"
+#include "pm/node/library_search.hpp"
 #include "pm/node/listener_tls.hpp"
 
 #include "lan/mesh_consent.hpp"
@@ -711,6 +712,60 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                                 + pm::lan::vfs_grant_name(peer.allow_peer.vfs) + " peer=" + peer.id);
         return true;
     };
+    pm::node::register_library_search_routes(
+        *server,
+        [shared](const httplib::Request& req, httplib::Response& res, pm::node::SearchCaller& caller) {
+            pm::lan::Peer peer;
+            if (!shared->admit(req, res, peer))
+                return false;
+            const auto query = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "query", "");
+            const auto read = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "read", "");
+            const auto vfs = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "");
+            caller.device_id = peer.id;
+            caller.metadata = query == pm::lan::Decision::Allow;
+            caller.content = read == pm::lan::Decision::Allow;
+            caller.vfs_read = vfs == pm::lan::Decision::Allow;
+            const bool artifact = req.path.rfind("/v1/search/artifacts/", 0) == 0;
+            if (artifact) {
+                if (!caller.content && !caller.vfs_read) {
+                    send(res, 403, refusal("ESEARCH", "Library content is off for this device."));
+                    return false;
+                }
+            } else if (!caller.metadata && !caller.content) {
+                send(res, 403, refusal("ESEARCH", "Search is off for this device."));
+                return false;
+            }
+            return true;
+        },
+        [shared](const std::filesystem::path& file) {
+            if (!shared->host.roots)
+                return false;
+            std::error_code ec;
+            const auto full = std::filesystem::weakly_canonical(file, ec);
+            if (ec)
+                return false;
+            for (const auto& root : shared->host.roots()) {
+                if (root.path.empty())
+                    continue;
+                std::error_code root_ec;
+                const auto base = std::filesystem::weakly_canonical(std::filesystem::path(root.path), root_ec);
+                if (root_ec)
+                    continue;
+                const auto rel = full.lexically_relative(base);
+                if (rel.empty())
+                    continue;
+                bool outside = false;
+                for (const auto& part : rel) {
+                    if (part == "..") {
+                        outside = true;
+                        break;
+                    }
+                }
+                if (!outside)
+                    return true;
+            }
+            return false;
+        });
     media_cli::register_llm_vfs_routes(*server, std::move(vfs));
 
     int backend = 0;

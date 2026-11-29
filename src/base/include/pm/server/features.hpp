@@ -20,6 +20,8 @@ struct ServerFeatures {
     bool llm = true;
     bool tools = true;
     bool host = true;
+    /// Library search. Independent of llm. A phone listener keeps this on.
+    bool search = true;
 };
 
 inline ServerFeatures phone_features()
@@ -45,6 +47,8 @@ inline bool route_enabled(const ServerFeatures& features, std::string_view path)
         return features.lan;
     if (path.rfind("/v1/vfs", 0) == 0)
         return features.vfs;
+    if (path.rfind("/v1/search", 0) == 0)
+        return features.search;
     if (path == "/v1/video/control")
         return features.video_control;
     if (path.rfind("/v1/video", 0) == 0)
@@ -83,6 +87,9 @@ enum class RouteGrant {
     Tools,
     FilesOrTools,
     ChatAndTools,
+    Search,
+    /// Artifact bytes: explicit library content, or a file the vfs grant already covers.
+    SearchContentOrFiles,
     LocalAdmin,
     Closed,
 };
@@ -101,7 +108,8 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Open;
     if (path == "/v1/lan/pair/begin" || path == "/v1/lan/devices"
         || path == "/v1/lan/devices/revoke" || path == "/v1/host-tool-providers"
-        || path == "/v1/browser/page-model/rank")
+        || path == "/v1/browser/page-model/rank"
+        || path == "/v1/chat/typeahead-presets" || path == "/v1/chat/search-names")
         return RouteGrant::LocalAdmin;
     if (path == "/v1/models" || path == "/v1/lan/info" || path == "/v1/lan/grant")
         return RouteGrant::AnyPaired;
@@ -113,6 +121,10 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Audio;
     if (path.rfind("/v1/vfs", 0) == 0 || path == "/v1/lan/phone-vfs")
         return RouteGrant::Files;
+    if (path.rfind("/v1/search/artifacts/", 0) == 0)
+        return RouteGrant::SearchContentOrFiles;
+    if (path.rfind("/v1/search", 0) == 0)
+        return RouteGrant::Search;
     if (path == "/v1/ui/open-file")
         return RouteGrant::FilesOrTools;
     if (path == "/v1/realtime/start")
@@ -126,8 +138,7 @@ inline RouteGrant route_grant(std::string_view path)
         || path == "/v1/chat/completions" || path == "/v1/chat/commands"
         || path == "/v1/chat/events" || path == "/v1/chat/consent"
         || path == "/v1/chat/ask" || path == "/v1/chat/skills"
-        || path == "/v1/chat/recent-paths" || path == "/v1/chat/typeahead-presets"
-        || path == "/v1/chat/search-names" || path == "/v1/chat/xblox-artifacts"
+        || path == "/v1/chat/recent-paths" || path == "/v1/chat/xblox-artifacts"
         || path == "/v1/chat/sessions" || path == "/v1/chat/session"
         || path == "/v1/realtime/stop" || path == "/v1/realtime/ptt"
         || path == "/v1/realtime/speaker" || path == "/v1/realtime/events")
@@ -168,6 +179,10 @@ inline bool route_grant_allows(RouteGrant grant, const std::vector<std::string>&
         return capability_named(capabilities, "files") || capability_named(capabilities, "tools");
     case RouteGrant::ChatAndTools:
         return capability_named(capabilities, "chat") && capability_named(capabilities, "tools");
+    case RouteGrant::Search:
+        return capability_named(capabilities, "search") || capability_named(capabilities, "search.content");
+    case RouteGrant::SearchContentOrFiles:
+        return capability_named(capabilities, "search.content") || capability_named(capabilities, "files");
     case RouteGrant::LocalAdmin:
     case RouteGrant::Closed:
         return false;
@@ -188,6 +203,8 @@ inline bool scope_enabled(const ServerFeatures& features, std::string_view scope
         return features.llm;
     if (scope == "tools")
         return features.tools;
+    if (scope == "search")
+        return features.search;
     return false;
 }
 

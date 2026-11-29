@@ -577,7 +577,7 @@ bool peer_id_valid(std::string_view id) noexcept
 bool grant_scope_known(std::string_view scope) noexcept
 {
     return scope == "files" || scope == "audio" || scope == "video" || scope == "chat" ||
-           scope == "tools";
+           scope == "tools" || scope == "search";
 }
 
 bool grant_set_scope(Grant& grant, std::string_view scope)
@@ -602,6 +602,11 @@ bool grant_set_scope(Grant& grant, std::string_view scope)
         grant.tools = "on";
         return true;
     }
+    if (scope == "search") {
+        // A ticket that names search may query. Opening stays off until content.
+        grant.search = "metadata";
+        return true;
+    }
     return false;
 }
 
@@ -620,6 +625,8 @@ std::vector<std::string> grant_scopes(const Grant& grant)
         {"video", k_cap_video_capture, "start"},
         {"chat", k_cap_chat_turn, "turn"},
         {"tools", k_cap_tools_call, "call"},
+        {"search", k_cap_search, "query"},
+        {"search.content", k_cap_search, "read"},
     };
     std::vector<std::string> scopes;
     for (const Scope& scope : table) {
@@ -632,7 +639,7 @@ std::vector<std::string> grant_scopes(const Grant& grant)
 bool capability_known(std::string_view id) noexcept
 {
     return id == k_cap_vfs || id == k_cap_audio_capture || id == k_cap_video_capture ||
-           id == k_cap_chat_turn || id == k_cap_tools_call;
+           id == k_cap_chat_turn || id == k_cap_tools_call || id == k_cap_search;
 }
 
 bool capability_reserved(std::string_view id) noexcept
@@ -703,7 +710,16 @@ Decision grant_authorize(const Grant& grant, std::string_view capability, std::s
             level = &grant.chat;
         else
             level = &grant.tools;
-        if (*level == "on")
+        if (capability == k_cap_search) {
+            const bool query = operation == "query";
+            const bool read = operation == "read";
+            if (grant.search == "ask" && (query || read))
+                decision = Decision::Ask;
+            else if (query && (grant.search == "metadata" || grant.search == "content"))
+                decision = Decision::Allow;
+            else if (read && grant.search == "content")
+                decision = Decision::Allow;
+        } else if (*level == "on")
             decision = Decision::Allow;
         else if (*level == "ask")
             decision = Decision::Ask;
@@ -725,6 +741,8 @@ int grant_capability_revision(const Grant& grant, std::string_view name) noexcep
         return grant.chat_revision;
     if (name == k_cap_tools_call || name == "tools")
         return grant.tools_revision;
+    if (name == k_cap_search || name == "search" || name == "search.content")
+        return grant.search_revision;
     return 0;
 }
 
@@ -744,6 +762,10 @@ nlohmann::json allow_peer_json(const Grant& grant)
         capability_json(grant, k_cap_chat_turn, grant.chat_revision, switch_level(grant.chat));
     doc[k_cap_tools_call] =
         capability_json(grant, k_cap_tools_call, grant.tools_revision, switch_level(grant.tools));
+    const char* search_level = grant.search == "metadata" || grant.search == "content" || grant.search == "ask"
+                                   ? grant.search.c_str()
+                                   : "off";
+    doc[k_cap_search] = capability_json(grant, k_cap_search, grant.search_revision, search_level);
     for (const auto& entry : grant.unknown_capabilities) {
         // A known id is always written from the fields above.
         if (!capability_known(entry.first))
@@ -819,6 +841,18 @@ bool allow_peer_from_json(const nlohmann::json& node, Grant& grant, std::string&
         } else if (id == k_cap_chat_turn) {
             slot = &grant.chat;
             rev = &grant.chat_revision;
+        } else if (id == k_cap_search) {
+            if (level.empty() || level == "off")
+                grant.search = "off";
+            else if (level == "metadata" || level == "content" || level == "ask")
+                grant.search = level;
+            else {
+                err = "the pair file is not valid";
+                return false;
+            }
+            grant.search_revision = revision;
+            keep_extra(grant, k_cap_search, std::move(extra));
+            continue;
         } else {
             slot = &grant.tools;
             rev = &grant.tools_revision;
@@ -839,6 +873,7 @@ void grant_clear(Grant& grant)
     grant.video = "off";
     grant.chat = "off";
     grant.tools = "off";
+    grant.search = "off";
     grant.networks.clear();
     grant.capability_extra.clear();
     grant.unknown_capabilities.clear();
@@ -847,6 +882,7 @@ void grant_clear(Grant& grant)
     ++grant.video_revision;
     ++grant.chat_revision;
     ++grant.tools_revision;
+    ++grant.search_revision;
     ++grant.revision;
 }
 
@@ -858,6 +894,7 @@ void grant_succeed(Grant& next, const Grant& prev)
     next.video_revision = prev.video_revision + 1;
     next.chat_revision = prev.chat_revision + 1;
     next.tools_revision = prev.tools_revision + 1;
+    next.search_revision = prev.search_revision + 1;
 }
 
 PairStore::PairStore(std::filesystem::path file, std::size_t max_peers)
@@ -1193,6 +1230,43 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
         return false;
     for (const auto& capability : dropped)
         pm::node::sessions_cancel(id, capability);
+    out = *row;
+    return true;
+}
+
+bool PairStore::set_search(std::string_view id, std::string_view level, Peer& out, std::string& err) const
+{
+    std::string flag;
+    if (level.empty() || level == "off")
+        flag = "off";
+    else if (level == "metadata" || level == "content" || level == "ask")
+        flag = std::string(level);
+    else {
+        err = "search level is off, metadata, content, or ask";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(store_mutex());
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_doc(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row || row->trust != Trust::Paired) {
+        err = "this device is not paired";
+        return false;
+    }
+    if (row->allow_peer.search == flag) {
+        out = *row;
+        return true;
+    }
+    const bool turning_off = flag == "off" && row->allow_peer.search != "off";
+    row->allow_peer.search = flag;
+    ++row->allow_peer.search_revision;
+    ++row->allow_peer.revision;
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    if (turning_off)
+        pm::node::sessions_cancel(id, "search");
     out = *row;
     return true;
 }

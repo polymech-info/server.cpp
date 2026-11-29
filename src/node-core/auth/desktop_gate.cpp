@@ -82,6 +82,12 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
         case pm::server::RouteGrant::Tools:
             need = "tools";
             break;
+        case pm::server::RouteGrant::Search:
+            need = "search";
+            break;
+        case pm::server::RouteGrant::SearchContentOrFiles:
+            need = "search.content";
+            break;
         default:
             break;
         }
@@ -97,6 +103,11 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
             if (!pm::server::route_grant_allows(grant, dev.scopes)
                 && grant == pm::server::RouteGrant::ChatAndTools
                 && g_lan->authorize(secret, dev, "tools")
+                && pm::server::route_grant_allows(grant, dev.scopes))
+                return true;
+            if (!pm::server::route_grant_allows(grant, dev.scopes)
+                && grant == pm::server::RouteGrant::SearchContentOrFiles
+                && g_lan->authorize(secret, dev, "files")
                 && pm::server::route_grant_allows(grant, dev.scopes))
                 return true;
             if (!pm::server::route_grant_allows(grant, dev.scopes)) {

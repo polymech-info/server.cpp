@@ -1949,6 +1949,12 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
         } else if (scope == "tools") {
             capability = pm::lan::k_cap_tools_call;
             operation = "call";
+        } else if (scope == "search") {
+            capability = pm::lan::k_cap_search;
+            operation = "query";
+        } else if (scope == "search.content") {
+            capability = pm::lan::k_cap_search;
+            operation = "read";
         }
         if (capability && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end()) {
             pm::lan::PairStore store(impl_->devices_path, static_cast<std::size_t>(k_max_devices));
@@ -2004,6 +2010,7 @@ std::vector<DeviceInfo> Service::devices()
         info.video = d.allow_peer.video.empty() ? "off" : d.allow_peer.video;
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
+        info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
@@ -2047,6 +2054,7 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
         info.video = d.allow_peer.video.empty() ? "off" : d.allow_peer.video;
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
+        info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
@@ -2315,6 +2323,26 @@ bool set_paired_device_grant(const std::string& id, const std::string& vfs, cons
     }
     logger::info(std::string("lan pair: grant ") + id + " vfs=" + pm::lan::vfs_grant_name(grant)
                  + " audio=" + audio);
+    return true;
+}
+
+bool set_paired_device_search(const std::string& id, const std::string& level, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    pm::lan::PairStore store(dir / "devices.json", static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer peer;
+    if (!store.set_search(id, level, peer, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    logger::info(std::string("lan pair: search ") + id + "=" + peer.allow_peer.search);
     return true;
 }
 

@@ -48,6 +48,13 @@ bool phone_lan_ensure_peer(const std::string& profile_dir, const std::string& ke
 bool phone_lan_set_grant(const std::string& profile_dir, const std::string& id, const std::string& vfs,
                          const std::string& networks_json, std::string& json, std::string& err);
 
+/// Folder access plus microphone, video, and library search.
+/// `audio` and `video` are `off`, `ask`, or `on`. `search` is `off`, `metadata`, `content`, or `ask`.
+bool phone_lan_set_access(const std::string& profile_dir, const std::string& id, const std::string& vfs,
+                          const std::string& networks_json, const std::string& audio,
+                          const std::string& video, const std::string& search, std::string& json,
+                          std::string& err);
+
 bool phone_lan_revoke(const std::string& profile_dir, const std::string& id, std::string& err);
 
 /// Deletes the pair row. A missing id succeeds so the card can go away.

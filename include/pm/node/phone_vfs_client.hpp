@@ -1442,4 +1442,11 @@ inline bool forget_peer(std::string_view authority, std::string& err)
     return pm::node::forget_peer(authority, err);
 }
 
+/// One local library query on a paired phone. The body must not name roots or peers.
+inline bool post_library_search(std::string_view device, const std::string& json_body,
+                                long& http, std::string& body, std::string& err)
+{
+    return detail::post_json(device, "/v1/search/library", json_body, http, body, err);
+}
+
 } // namespace pm::vfs::phone

@@ -45,6 +45,9 @@ inline constexpr const char* k_cap_audio_capture = "audio.capture";
 inline constexpr const char* k_cap_video_capture = "video.capture";
 inline constexpr const char* k_cap_chat_turn = "chat.turn";
 inline constexpr const char* k_cap_tools_call = "tools.call";
+/// `search`. Levels are `off`, `metadata` (titles and excerpts), and `content`
+/// (also open a library artifact). VFS read stays a separate capability.
+inline constexpr const char* k_cap_search = "search";
 
 /// Registered ids with no route behind them yet. They are stored and returned
 /// unchanged (in `Grant::unknown_capabilities`), and `grant_authorize` answers
@@ -83,6 +86,9 @@ struct Grant {
     std::string video = "off";
     std::string chat = "off";
     std::string tools = "off";
+    /// `off`, `metadata`, `content`, or `ask`. `ask` is stored and never use.
+    /// `metadata` answers a library query. `content` also opens a library artifact.
+    std::string search = "off";
     /// IPv4 networks (`192.168.1.0/24`) this peer may reach this device on.
     /// Empty means none. A network that appears later is not added.
     /// Stored under `vfs.conditions.networks`.
@@ -95,6 +101,7 @@ struct Grant {
     int video_revision = 1;
     int chat_revision = 1;
     int tools_revision = 1;
+    int search_revision = 1;
 
     /// Members of a known capability this build does not model (`resources`,
     /// extra `conditions`), keyed by capability id. Written back unchanged.
@@ -199,7 +206,7 @@ struct Access {
 /// Stable row id for a peer known by a fingerprint or an address: 16 hex of its SHA-256.
 [[nodiscard]] std::string derive_peer_id(std::string_view key);
 [[nodiscard]] bool peer_id_valid(std::string_view id) noexcept;
-/// `files`, `audio`, `video`, `chat`, or `tools`.
+/// `files`, `audio`, `video`, `chat`, `tools`, or `search`.
 [[nodiscard]] bool grant_scope_known(std::string_view scope) noexcept;
 /// `files` becomes vfs write. The others become `on`.
 bool grant_set_scope(Grant& grant, std::string_view scope);
@@ -254,6 +261,10 @@ public:
     /// Bool form: true → `on`, false → `off`. Prefer the string overload for `ask`.
     bool set_caps(std::string_view id, VfsGrant vfs, bool audio, bool video, bool chat, bool tools,
                   Peer& out, std::string& err) const;
+
+    /// `off`, `metadata`, `content`, or `ask`. Other words fail. Networks and the
+    /// other capabilities stay. The search revision moves only when the level changes.
+    bool set_search(std::string_view id, std::string_view level, Peer& out, std::string& err) const;
 
     /// The token stops working. The row stays so the UI can name the peer.
     bool revoke(std::string_view id, std::string& err) const;

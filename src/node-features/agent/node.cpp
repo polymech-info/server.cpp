@@ -7,7 +7,11 @@
 
 #include "pm/node/desktop_gate.hpp"
 #include "pm/node/desktop_run.hpp"
+#include "pm/node/lan_gate.hpp"
+#include "pm/node/library_search.hpp"
 #include "pm/server/shared_folder.hpp"
+
+#include <filesystem>
 
 namespace media_cli {
 namespace node_detail {
@@ -19,7 +23,7 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
         pm::server::ListenOptions gate;
         gate.serve_api_key = opt.serve_api_key;
         gate.features = opt.features;
-        gate.serve_capabilities = {"files", "audio", "video", "chat", "tools"};
+        gate.serve_capabilities = {"files", "audio", "video", "chat", "tools", "search", "search.content"};
         return desktop_authorize(gate, req, res);
     };
 
@@ -110,6 +114,56 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
     register_audio_routes(svr, require_v1_auth);
     register_log_routes(svr, require_v1_auth);
     register_lan_routes(svr, require_v1_auth, opt.features);
+    auto search_auth = require_v1_auth;
+    pm::node::register_library_search_routes(
+        svr,
+        [search_auth](const httplib::Request& req, httplib::Response& res, pm::node::SearchCaller& caller) {
+            if (!search_auth(req, res))
+                return false;
+            caller.metadata = true;
+            caller.content = true;
+            caller.vfs_read = true;
+            if (!g_lan)
+                return true;
+            for (const auto& secret : request_secrets(req)) {
+                lan::DeviceAuth dev;
+                if (!g_lan->authorize(secret, dev))
+                    continue;
+                caller.device_id = dev.id;
+                caller.metadata = dev.has("search") || dev.has("search.content");
+                caller.content = dev.has("search.content");
+                caller.vfs_read = dev.has("files");
+                return true;
+            }
+            return true;
+        },
+        [](const std::filesystem::path& file) {
+            std::error_code ec;
+            const auto full = std::filesystem::weakly_canonical(file, ec);
+            if (ec)
+                return false;
+            for (const auto& root : pm::server::shared_folder_roots()) {
+                if (root.path.empty())
+                    continue;
+                std::error_code root_ec;
+                const auto base = std::filesystem::weakly_canonical(std::filesystem::path(root.path), root_ec);
+                if (root_ec)
+                    continue;
+                const auto rel = full.lexically_relative(base);
+                if (rel.empty())
+                    continue;
+                bool outside = false;
+                for (const auto& part : rel) {
+                    if (part == "..") {
+                        outside = true;
+                        break;
+                    }
+                }
+                if (!outside)
+                    return true;
+            }
+            return false;
+        });
 }
 
 } // namespace node_detail
