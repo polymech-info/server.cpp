@@ -52,6 +52,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../vfs.cpp"
                      "${CMAKE_CURRENT_BINARY_DIR}/pm-vfs-lib" EXCLUDE_FROM_ALL)
   endif()
+  if(NOT picosha2_SOURCE_DIR)
+    FetchContent_Declare(picosha2
+      GIT_REPOSITORY https://github.com/okdshin/PicoSHA2.git
+      GIT_TAG master
+      GIT_SHALLOW TRUE)
+    FetchContent_GetProperties(picosha2)
+    if(NOT picosha2_POPULATED)
+      FetchContent_Populate(picosha2)
+    endif()
+  endif()
 endif()
 
 # Portable on every image that serves /v1/vfs. One copy. Host targets link
@@ -97,8 +107,19 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/host.cmake")
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  add_executable(pm-server cli/main.cpp)
-  target_link_libraries(pm-server PRIVATE pm-server-lib CLI11::CLI11)
+  set(FEATURE_AUDIO_SOURCES ON CACHE BOOL "" FORCE)
+  if(NOT TARGET pm-audio-lib)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../audio.cpp"
+                     "${CMAKE_CURRENT_BINARY_DIR}/pm-audio-lib" EXCLUDE_FROM_ALL)
+  endif()
+  add_executable(pm-server
+    cli/main.cpp
+    cli/audio.cpp
+    src/node-features/audio/node_audio.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../audio.cpp/src/miniaudio_impl.cpp")
+  target_compile_definitions(pm-server PRIVATE FEATURE_AUDIO_SOURCES=1 PM_SERVER_AUDIO_CLI=1)
+  target_include_directories(pm-server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(pm-server PRIVATE pm-server-lib pm-audio-lib CLI11::CLI11)
   target_compile_features(pm-server PRIVATE cxx_std_20)
   if(MSVC)
     target_compile_definitions(pm-server PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
