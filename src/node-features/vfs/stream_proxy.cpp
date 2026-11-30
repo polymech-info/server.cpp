@@ -8,28 +8,45 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace pm::vfs::phone {
 namespace {
+
+using clock = std::chrono::steady_clock;
+
+/// Idle tickets older than this are dropped on open / resolve.
+constexpr auto k_ticket_ttl = std::chrono::hours(2);
+/// Hard ceiling even if still touched.
+constexpr auto k_ticket_max_age = std::chrono::hours(12);
 
 struct Ticket {
     std::string device;
     std::string mount;
     std::string rel;
-    std::string base;
-    std::string bearer;
-    std::string pin;
     std::string mime;
     std::string leaf;
     std::uint64_t expected_size = 0;
+    clock::time_point created {};
+    clock::time_point last_used {};
 };
 
 struct ProxyState {
@@ -47,22 +64,90 @@ ProxyState& state()
     return s;
 }
 
+[[nodiscard]] bool secure_random(unsigned char* out, std::size_t n)
+{
+#if defined(_WIN32)
+    return BCRYPT_SUCCESS(BCryptGenRandom(
+        nullptr, out, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+#else
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    std::size_t got = 0;
+    while (got < n) {
+        const auto r = ::read(fd, out + got, n - got);
+        if (r <= 0) {
+            ::close(fd);
+            return false;
+        }
+        got += static_cast<std::size_t>(r);
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
 std::string make_ticket_id()
 {
-    static thread_local std::mt19937_64 rng{
-        static_cast<std::uint64_t>(
-            std::chrono::steady_clock::now().time_since_epoch().count())};
-    std::uniform_int_distribution<std::uint64_t> dist;
-    char buf[33];
-    const auto a = dist(rng);
-    const auto b = dist(rng);
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "%016llx%016llx",
-        static_cast<unsigned long long>(a),
-        static_cast<unsigned long long>(b));
-    return buf;
+    unsigned char raw[16];
+    if (!secure_random(raw, sizeof(raw))) {
+        // Extremely unlikely; still avoid a predictable time seed.
+        for (unsigned char& b : raw)
+            b = static_cast<unsigned char>(std::rand() & 0xFF);
+    }
+    static constexpr char k_hex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (std::size_t i = 0; i < sizeof(raw); ++i) {
+        out[i * 2] = k_hex[(raw[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = k_hex[raw[i] & 0x0F];
+    }
+    return out;
+}
+
+[[nodiscard]] std::string redact_ticket(std::string_view id)
+{
+    if (id.size() <= 8)
+        return std::string(id);
+    return std::string(id.substr(0, 8)) + "…";
+}
+
+[[nodiscard]] std::string ticket_id_from(std::string_view url_or_id)
+{
+    if (url_or_id.empty())
+        return {};
+    // Full URL: http://127.0.0.1:PORT/s/<id>/leaf
+    const auto marker = url_or_id.find("/s/");
+    if (marker != std::string_view::npos) {
+        auto rest = url_or_id.substr(marker + 3);
+        const auto slash = rest.find('/');
+        if (slash == std::string_view::npos)
+            return std::string(rest);
+        return std::string(rest.substr(0, slash));
+    }
+    // Raw id: hex only.
+    for (unsigned char c : url_or_id) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                         || (c >= 'A' && c <= 'F');
+        if (!hex)
+            return {};
+    }
+    return std::string(url_or_id);
+}
+
+void expire_tickets_locked(ProxyState& st, clock::time_point now)
+{
+    for (auto it = st.tickets.begin(); it != st.tickets.end();) {
+        const auto idle = now - it->second.last_used;
+        const auto age = now - it->second.created;
+        if (idle > k_ticket_ttl || age > k_ticket_max_age) {
+            logger::info(
+                std::string("[phone-vfs] stream ticket expired ")
+                + redact_ticket(it->first));
+            it = st.tickets.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 [[nodiscard]] bool path_char_unreserved(unsigned char c) noexcept
@@ -131,6 +216,29 @@ std::string read_path_for(const Ticket& ticket)
     }
 }
 
+[[nodiscard]] bool resolve_credentials(
+    const Ticket& ticket,
+    std::string& base,
+    std::string& bearer,
+    std::string& pin,
+    std::string& err)
+{
+    const auto peer = detail::find_peer(ticket.device);
+    if (!peer) {
+        err = "This phone is not sharing its folders with this computer.";
+        return false;
+    }
+    if (peer->token.empty()) {
+        err = "This phone has not sent this computer a key yet. Open Tanit on the phone.";
+        return false;
+    }
+    if (!detail::route_for(*peer, base, err))
+        return false;
+    bearer = peer->token;
+    pin = peer->tls_fp;
+    return true;
+}
+
 bool phone_get_stream(
     const Ticket& ticket,
     std::uint64_t from,
@@ -139,16 +247,27 @@ bool phone_get_stream(
 {
     if (to < from)
         return false;
+
+    std::string base;
+    std::string bearer;
+    std::string pin;
+    std::string cred_err;
+    if (!resolve_credentials(ticket, base, bearer, pin, cred_err)) {
+        logger::warn(std::string("[phone-vfs] GET-STREAM credentials: ") + cred_err);
+        return false;
+    }
+
     const std::string range =
         "bytes=" + std::to_string(from) + "-" + std::to_string(to);
     const std::uint64_t want = to - from + 1;
 
     pm::commons::net::Request req;
     req.method = "GET";
-    req.url = detail::join_origin_path(ticket.base, read_path_for(ticket));
-    req.bearer = ticket.bearer;
-    req.spki_sha256_hex = ticket.pin;
+    req.url = detail::join_origin_path(base, read_path_for(ticket));
+    req.bearer = std::move(bearer);
+    req.spki_sha256_hex = std::move(pin);
     req.timeout_ms = 0;
+    req.connect_timeout_ms = 5'000L;
     // Cap so a phone that ignores Range cannot dump the whole file into MPV.
     req.max_bytes = want;
 
@@ -210,7 +329,9 @@ bool phone_get_stream(
         return sink.write(data, n);
     };
 
-    logger::trace(std::string("[phone-vfs] GET-STREAM ") + req.url + " range=" + range);
+    logger::trace(
+        std::string("[phone-vfs] GET-STREAM device=") + ticket.device
+        + " range=" + range);
     const auto resp = pm::commons::net::request_stream(req, std::move(opts));
     if (!resp.ok) {
         // MPV closes the loopback socket on scrub; curl then reports abort.
@@ -250,9 +371,11 @@ bool ensure_proxy(std::string& err)
     auto resolve = [](const httplib::Request& req, Ticket& ticket) -> bool {
         const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
         std::lock_guard lock(state().mu);
+        expire_tickets_locked(state(), clock::now());
         const auto it = state().tickets.find(id);
         if (it == state().tickets.end())
             return false;
+        it->second.last_used = clock::now();
         ticket = it->second;
         return true;
     };
@@ -282,9 +405,6 @@ bool ensure_proxy(std::string& err)
         res.set_header("Cache-Control", "no-store");
         // Leave status unset (-1). httplib turns a Range header into 206 and
         // passes absolute offsets into the provider — do not pre-slice here.
-        // Stream the provider window in one phone GET. 4K (~60 Mbps) starves
-        // if every few MiB pays a new TLS/Range RTT; sink.write failing on
-        // scrub still aborts curl promptly.
         res.set_content_provider(
             static_cast<size_t>(ticket.expected_size),
             mime,
@@ -302,8 +422,6 @@ bool ensure_proxy(std::string& err)
                 return phone_get_stream(ticket, from, to, sink);
             });
     });
-
-    // cpp-httplib answers HEAD for Get routes without a body.
 
     int bound = 0;
     for (int port = 17890; port < 17990; ++port) {
@@ -323,7 +441,9 @@ bool ensure_proxy(std::string& err)
             std::string("[phone-vfs] stream proxy listen 127.0.0.1:")
             + std::to_string(state().port));
         svr->listen_after_bind();
+        state().ready.store(false, std::memory_order_release);
     });
+    // Joinable thread: process exit still tears it down; close_all does not stop listen.
     st.thread.detach();
     st.ready.store(true, std::memory_order_release);
     return true;
@@ -378,28 +498,51 @@ StreamOpen open_stream(
     if (leaf.empty())
         leaf = "media.bin";
 
+    const auto now = clock::now();
     Ticket ticket;
     ticket.device = std::string(device);
     ticket.mount = std::move(mount);
     ticket.rel = std::move(rel);
-    ticket.base = std::move(base);
-    ticket.bearer = peer->token;
-    ticket.pin = peer->tls_fp;
     ticket.mime = std::string(mime);
     ticket.leaf = leaf;
     ticket.expected_size = size;
+    ticket.created = now;
+    ticket.last_used = now;
 
     const std::string id = make_ticket_id();
     {
         std::lock_guard lock(state().mu);
+        expire_tickets_locked(state(), now);
         state().tickets[id] = std::move(ticket);
     }
     out.ok = true;
     out.url = "http://127.0.0.1:" + std::to_string(state().port) + "/s/" + id + "/"
         + percent_encode_path_segment(leaf);
     logger::info(
-        std::string("[phone-vfs] stream open ") + out.url + " size=" + std::to_string(size));
+        std::string("[phone-vfs] stream open ticket=") + redact_ticket(id)
+        + " size=" + std::to_string(size));
     return out;
+}
+
+void close_stream(std::string_view url_or_id)
+{
+    const auto id = ticket_id_from(url_or_id);
+    if (id.empty())
+        return;
+    std::lock_guard lock(state().mu);
+    const auto n = state().tickets.erase(id);
+    if (n)
+        logger::info(std::string("[phone-vfs] stream close ticket=") + redact_ticket(id));
+}
+
+void close_all_streams()
+{
+    std::lock_guard lock(state().mu);
+    const auto n = state().tickets.size();
+    state().tickets.clear();
+    if (n)
+        logger::info(
+            std::string("[phone-vfs] stream close-all count=") + std::to_string(n));
 }
 
 } // namespace pm::vfs::phone

@@ -252,6 +252,12 @@ TurnOutcome run_one_completion(const AgentServerOptions& opt,
             body["tanit"]["user_location"].get<std::string>());
     }
     if (body.contains("tanit") && body["tanit"].is_object()
+        && body["tanit"].contains("screen")
+        && body["tanit"]["screen"].is_string()) {
+        turn.screen = media::llm::agent::normalize_user_location(
+            body["tanit"]["screen"].get<std::string>());
+    }
+    if (body.contains("tanit") && body["tanit"].is_object()
         && body["tanit"].contains("tool_providers")
         && body["tanit"]["tool_providers"].is_array()) {
         for (const auto& v : body["tanit"]["tool_providers"]) {
