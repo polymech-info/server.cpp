@@ -78,12 +78,13 @@ std::string artifact_path(const std::string& id)
 }
 
 nlohmann::json wire_hit(const nlohmann::json& hit, const SearchCaller& caller,
-                        const std::function<bool(const std::filesystem::path&)>& shared_file)
+                        const std::function<bool(const SearchCaller&, const std::filesystem::path&)>& shared_file)
 {
     const std::string path = hit.value("path", std::string{});
     const std::string id = "a" + fnv_hex(path.empty() ? hit.value("artifact_id", std::string{}) : path);
     const bool file = !path.empty() && path.find("://") == std::string::npos;
-    const bool on_vfs = file && caller.vfs_read && shared_file && shared_file(std::filesystem::path(path));
+    const bool on_vfs = file && caller.vfs_read && shared_file
+                        && shared_file(caller, std::filesystem::path(path));
     const bool library = file && caller.content;
     const bool media = on_vfs || library;
     const bool text = caller.content && hit.value("has_text", false);
@@ -151,7 +152,7 @@ void set_library_scan(LibraryScanFn fn)
 void register_library_search_routes(
     httplib::Server& server,
     const std::function<bool(const httplib::Request&, httplib::Response&, SearchCaller&)>& admit,
-    const std::function<bool(const std::filesystem::path&)>& shared_file)
+    const std::function<bool(const SearchCaller&, const std::filesystem::path&)>& shared_file)
 {
     server.Post("/v1/search/library", [admit, shared_file](const httplib::Request& req, httplib::Response& res) {
         SearchCaller caller;

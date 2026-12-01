@@ -15,9 +15,12 @@
 #include <fstream>
 #include <mutex>
 #include <system_error>
+#include <unordered_map>
 #if defined(_WIN32)
 #    include <io.h>
 #else
+#    include <fcntl.h>
+#    include <sys/file.h>
 #    include <unistd.h>
 #endif
 
@@ -44,6 +47,26 @@ std::mutex& store_mutex()
     static std::mutex mu;
     return mu;
 }
+
+struct DocCache {
+    bool present = false;
+    std::filesystem::file_time_type mtime{};
+    std::string identity;
+    std::vector<Peer> rows;
+};
+
+std::unordered_map<std::string, DocCache>& doc_cache()
+{
+    static std::unordered_map<std::string, DocCache> table;
+    return table;
+}
+
+std::string cache_key(const std::filesystem::path& file)
+{
+    return file.lexically_normal().generic_string();
+}
+
+void publish_cache(const std::filesystem::path& file, std::string_view identity, const std::vector<Peer>& rows);
 
 bool random_bytes(std::uint8_t* out, std::size_t n)
 {
@@ -233,6 +256,23 @@ void keep_extra(Grant& grant, const char* id, nlohmann::json extra)
 std::string text_of(const nlohmann::json& row, const char* key)
 {
     return row.contains(key) && row[key].is_string() ? row[key].get<std::string>() : std::string{};
+}
+
+bool same_pin(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        unsigned char x = static_cast<unsigned char>(a[i]);
+        unsigned char y = static_cast<unsigned char>(b[i]);
+        if (x >= 'A' && x <= 'F')
+            x = static_cast<unsigned char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'F')
+            y = static_cast<unsigned char>(y - 'A' + 'a');
+        if (x != y)
+            return false;
+    }
+    return true;
 }
 
 bool pin_hex(std::string_view text)
@@ -472,7 +512,153 @@ bool write_doc(const std::filesystem::path& file, std::string_view identity,
         return false;
     }
 #endif
+    publish_cache(file, identity, rows);
     return true;
+}
+
+void publish_cache(const std::filesystem::path& file, std::string_view identity, const std::vector<Peer>& rows)
+{
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(file, ec);
+    if (ec) {
+        doc_cache().erase(cache_key(file));
+        return;
+    }
+    DocCache slot;
+    slot.present = true;
+    slot.mtime = mtime;
+    slot.identity = std::string(identity);
+    slot.rows = rows;
+    doc_cache()[cache_key(file)] = std::move(slot);
+}
+
+/// Caller holds `store_mutex`. A missing file yields no peers. A file that
+/// cannot be parsed yields an error and drops the previous copy.
+bool read_cached(const std::filesystem::path& file, std::string& identity, std::vector<Peer>& out,
+                 std::string& err)
+{
+    out.clear();
+    identity.clear();
+    std::error_code ec;
+    const bool exists = std::filesystem::is_regular_file(file, ec);
+    auto& slot = doc_cache()[cache_key(file)];
+    if (!exists || ec) {
+        slot = {};
+        return true;
+    }
+    const auto mtime = std::filesystem::last_write_time(file, ec);
+    if (ec) {
+        slot = {};
+        err = "could not open the pair file";
+        return false;
+    }
+    if (slot.present && slot.mtime == mtime) {
+        identity = slot.identity;
+        out = slot.rows;
+        return true;
+    }
+    if (!read_doc(file, identity, out, err)) {
+        slot = {};
+        return false;
+    }
+    slot.present = true;
+    slot.mtime = mtime;
+    slot.identity = identity;
+    slot.rows = out;
+    return true;
+}
+
+class StoreGate {
+public:
+    StoreGate(const std::filesystem::path& file, std::string& err)
+    {
+        std::error_code ec;
+        if (!file.parent_path().empty())
+            std::filesystem::create_directories(file.parent_path(), ec);
+        if (!acquire(file, err))
+            return;
+        mem_ = std::unique_lock<std::mutex>(store_mutex());
+        held_ = true;
+    }
+
+    ~StoreGate()
+    {
+        if (mem_.owns_lock())
+            mem_.unlock();
+        release();
+    }
+
+    StoreGate(const StoreGate&) = delete;
+    StoreGate& operator=(const StoreGate&) = delete;
+
+    explicit operator bool() const { return held_; }
+
+private:
+    bool acquire(const std::filesystem::path& file, std::string& err)
+    {
+        std::filesystem::path lock_path = file;
+        lock_path += ".lock";
+#if defined(_WIN32)
+        handle_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            err = "could not lock the pair file";
+            return false;
+        }
+        OVERLAPPED overlapped{};
+        if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+            err = "could not lock the pair file";
+            return false;
+        }
+#else
+        fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+        if (fd_ < 0 || ::flock(fd_, LOCK_EX) != 0) {
+            if (fd_ >= 0)
+                ::close(fd_);
+            fd_ = -1;
+            err = "could not lock the pair file";
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    void release()
+    {
+#if defined(_WIN32)
+        if (handle_ == INVALID_HANDLE_VALUE)
+            return;
+        OVERLAPPED overlapped{};
+        UnlockFileEx(handle_, 0, 1, 0, &overlapped);
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+#else
+        if (fd_ < 0)
+            return;
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
+        fd_ = -1;
+#endif
+    }
+
+    bool held_ = false;
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+    std::unique_lock<std::mutex> mem_;
+};
+
+bool read_locked(const std::filesystem::path& file, std::string& identity, std::vector<Peer>& out,
+                 std::string& err)
+{
+    StoreGate gate(file, err);
+    if (!gate)
+        return false;
+    return read_cached(file, identity, out, err);
 }
 
 Peer* row_of(std::vector<Peer>& rows, std::string_view id)
@@ -484,6 +670,22 @@ Peer* row_of(std::vector<Peer>& rows, std::string_view id)
 }
 
 } // namespace
+
+bool pair_listen_url(std::string_view url) noexcept
+{
+    return https_url(url) && url.find('@') == std::string_view::npos;
+}
+
+bool pair_return_token(std::string_view token) noexcept
+{
+    if (token.size() < 20 || token.size() > 120 || token.rfind("tn1_", 0) != 0)
+        return false;
+    for (unsigned char c : token) {
+        if (c <= 0x20 || c == 0x7f)
+            return false;
+    }
+    return true;
+}
 
 const char* trust_name(Trust trust) noexcept
 {
@@ -648,27 +850,43 @@ bool capability_reserved(std::string_view id) noexcept
            id == k_cap_speech_stt || id == k_cap_speech_tts || id == k_cap_host_open;
 }
 
+ResourcePolicy grant_resource_policy(const Grant& grant, std::string_view capability) noexcept
+{
+    const auto found = grant.capability_extra.find(std::string(capability));
+    if (found == grant.capability_extra.end() || !found->second.is_object()
+        || !found->second.contains("resources"))
+        return ResourcePolicy::Unrestricted;
+    const auto& node = found->second["resources"];
+    if (!node.is_array())
+        return ResourcePolicy::Invalid;
+    if (node.empty())
+        return ResourcePolicy::Invalid;
+    for (const auto& item : node) {
+        if (!item.is_string() || item.get<std::string>().empty())
+            return ResourcePolicy::Invalid;
+    }
+    return ResourcePolicy::Restricted;
+}
+
 std::vector<std::string> grant_resources(const Grant& grant, std::string_view capability)
 {
     std::vector<std::string> out;
-    const auto found = grant.capability_extra.find(std::string(capability));
-    if (found == grant.capability_extra.end() || !found->second.is_object())
+    if (grant_resource_policy(grant, capability) != ResourcePolicy::Restricted)
         return out;
-    const auto it = found->second.find("resources");
-    if (it == found->second.end() || !it->is_array())
-        return out;
-    for (const auto& item : *it) {
-        if (item.is_string())
-            out.push_back(item.get<std::string>());
-    }
+    const auto& node = grant.capability_extra.find(std::string(capability))->second["resources"];
+    for (const auto& item : node)
+        out.push_back(item.get<std::string>());
     return out;
 }
 
 bool grant_resource_allowed(const Grant& grant, std::string_view capability, std::string_view resource)
 {
-    const auto resources = grant_resources(grant, capability);
-    if (resources.empty() || resource.empty())
+    const ResourcePolicy policy = grant_resource_policy(grant, capability);
+    if (policy == ResourcePolicy::Invalid)
+        return false;
+    if (policy == ResourcePolicy::Unrestricted || resource.empty())
         return true;
+    const auto resources = grant_resources(grant, capability);
     // A vfs entry may name the mount bare (`photos`) or as `mount:photos`.
     constexpr std::string_view mount_prefix = "mount:";
     const bool vfs_mount = capability == k_cap_vfs && resource.substr(0, mount_prefix.size()) == mount_prefix;
@@ -905,12 +1123,12 @@ PairStore::PairStore(std::filesystem::path file, std::size_t max_peers)
 bool PairStore::load(std::vector<Peer>& out, std::string& err) const
 {
     std::string identity;
-    return read_doc(file_, identity, out, err);
+    return read_locked(file_, identity, out, err);
 }
 
 bool PairStore::load_identity(std::string& identity, std::vector<Peer>& out, std::string& err) const
 {
-    return read_doc(file_, identity, out, err);
+    return read_locked(file_, identity, out, err);
 }
 
 bool PairStore::write(std::string_view identity, const std::vector<Peer>& rows, std::string& err) const
@@ -925,7 +1143,9 @@ bool PairStore::write(std::string_view identity, const std::vector<Peer>& rows, 
             return false;
         }
     }
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     return write_doc(file_, identity, rows, err);
 }
 
@@ -933,7 +1153,7 @@ bool PairStore::find(std::string_view id, Peer& out, std::string& err) const
 {
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_locked(file_, identity, rows, err))
         return false;
     const Peer* row = row_of(rows, id);
     if (!row) {
@@ -951,10 +1171,12 @@ bool PairStore::ensure_peer(std::string_view id, std::string_view name, std::str
         err = "the device id is not valid";
         return false;
     }
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     const std::string now = media::utc_now_iso8601();
     if (Peer* row = row_of(rows, id)) {
@@ -962,7 +1184,8 @@ bool PairStore::ensure_peer(std::string_view id, std::string_view name, std::str
         const std::string fp = media::strutil::clip_text(tls_fp, 128);
         if (!label.empty())
             row->name = label;
-        if (!fp.empty())
+        // A known pin stays. Discovery must not replace the key a grant trusts.
+        if (!fp.empty() && row->tls_fp.empty())
             row->tls_fp = fp;
         row->last_seen = now;
         out = *row;
@@ -997,8 +1220,36 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
                          std::string_view tls_fp, std::string_view dial_token, Peer& out,
                          std::string& err) const
 {
+    return set_dial(id, name, urls, tls_fp, dial_token, {}, out, err);
+}
+
+bool PairStore::make_token(std::string& token, std::string& err) const
+{
+    token.clear();
+    std::array<std::uint8_t, 32> raw{};
+    if (!random_bytes(raw.data(), raw.size())) {
+        err = "no random source for a pair token";
+        return false;
+    }
+    token = "tn1_" + media::strutil::base64url(raw.data(), raw.size());
+    if (!pair_return_token(token)) {
+        token.clear();
+        err = "the return token is not valid";
+        return false;
+    }
+    return true;
+}
+
+bool PairStore::set_dial(std::string_view id, std::string_view name, const std::vector<std::string>& urls,
+                         std::string_view tls_fp, std::string_view dial_token, std::string_view inbound_token,
+                         Peer& out, std::string& err) const
+{
     if (!peer_id_valid(id)) {
         err = "the device id is not valid";
+        return false;
+    }
+    if (!inbound_token.empty() && !pair_return_token(inbound_token)) {
+        err = "the return token is not valid";
         return false;
     }
     if (!pin_hex(tls_fp)) {
@@ -1019,10 +1270,12 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
         err = "the peer token is not valid";
         return false;
     }
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     const std::string now = media::utc_now_iso8601();
     if (Peer* row = row_of(rows, id)) {
@@ -1033,10 +1286,17 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
         const std::string label = media::strutil::clip_text(name, 80);
         if (!label.empty())
             row->name = label;
-        row->tls_fp = std::string(tls_fp);
+        if (!row->tls_fp.empty() && !same_pin(row->tls_fp, tls_fp)) {
+            err = "the peer certificate pin does not match";
+            return false;
+        }
+        if (row->tls_fp.empty())
+            row->tls_fp = std::string(tls_fp);
         row->urls.assign(urls.begin(), urls.end());
         if (!dial_token.empty())
             row->dial_token = std::string(dial_token);
+        if (!inbound_token.empty())
+            row->token_sha256 = sha256_hex(inbound_token);
         row->last_seen = now;
         out = *row;
         return write_doc(file_, identity, rows, err);
@@ -1051,6 +1311,8 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
     peer.tls_fp = std::string(tls_fp);
     peer.urls.assign(urls.begin(), urls.end());
     peer.dial_token = std::string(dial_token);
+    if (!inbound_token.empty())
+        peer.token_sha256 = sha256_hex(inbound_token);
     peer.trust = Trust::Paired;
     peer.created = now;
     peer.last_seen = now;
@@ -1064,10 +1326,12 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
 bool PairStore::issue_token(std::string_view id, std::string& token, std::string& err) const
 {
     token.clear();
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row || row->trust != Trust::Paired) {
@@ -1086,6 +1350,99 @@ bool PairStore::issue_token(std::string_view id, std::string& token, std::string
         return false;
     pm::node::sessions_cancel(id, "");
     token = std::move(fresh);
+    return true;
+}
+
+bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
+                             const std::vector<std::string>& urls, std::string_view sealed_dial,
+                             std::string& token, Peer& out, std::string& err) const
+{
+    token.clear();
+    if (!peer_id_valid(id)) {
+        err = "the device id is not valid";
+        return false;
+    }
+    const bool dial = !urls.empty() || !sealed_dial.empty();
+    if (!tls_fp.empty() && !pin_hex(tls_fp)) {
+        err = "the peer certificate pin is not valid";
+        return false;
+    }
+    if (dial) {
+        if (urls.size() != 1 || !https_url(urls.front()) || !pin_hex(tls_fp) || sealed_dial.empty()
+            || !wrapped_dial_token(sealed_dial)) {
+            err = "the return address is not valid";
+            return false;
+        }
+    }
+    std::array<std::uint8_t, 32> raw{};
+    if (!random_bytes(raw.data(), raw.size())) {
+        err = "no random source for a pair token";
+        return false;
+    }
+    const std::string fresh = "tn1_" + media::strutil::base64url(raw.data(), raw.size());
+    const std::string hash = sha256_hex(fresh);
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    const std::string now = media::utc_now_iso8601();
+    if (Peer* row = row_of(rows, id)) {
+        if (row->trust == Trust::Revoked) {
+            err = "this device is revoked";
+            return false;
+        }
+        grant_clear(row->allow_peer);
+        row->trust = Trust::Paired;
+        row->token_sha256 = hash;
+        const std::string label = media::strutil::clip_text(name, 80);
+        if (!label.empty())
+            row->name = label;
+        row->last_seen = now;
+        if (pin_hex(tls_fp))
+            row->tls_fp = std::string(tls_fp);
+        if (dial) {
+            row->urls.assign(urls.begin(), urls.end());
+            row->dial_token = std::string(sealed_dial);
+        }
+        if (!write_doc(file_, identity, rows, err))
+            return false;
+        pm::node::sessions_cancel(id, "");
+        token = fresh;
+        out = *row;
+        return true;
+    }
+    if (rows.size() >= max_peers_) {
+        const auto revoked = std::find_if(rows.begin(), rows.end(), [](const Peer& row) {
+            return row.trust == Trust::Revoked;
+        });
+        if (revoked == rows.end()) {
+            err = "this device is already paired with " + std::to_string(max_peers_) + " others";
+            return false;
+        }
+        rows.erase(revoked);
+    }
+    Peer peer;
+    peer.id = std::string(id);
+    peer.name = media::strutil::clip_text(name, 80);
+    peer.trust = Trust::Paired;
+    peer.token_sha256 = hash;
+    peer.created = now;
+    peer.last_seen = now;
+    if (pin_hex(tls_fp))
+        peer.tls_fp = std::string(tls_fp);
+    if (dial) {
+        peer.urls.assign(urls.begin(), urls.end());
+        peer.dial_token = std::string(sealed_dial);
+    }
+    rows.push_back(peer);
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    pm::node::sessions_cancel(id, "");
+    token = fresh;
+    out = std::move(peer);
     return true;
 }
 
@@ -1110,10 +1467,12 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         err = "at most 16 networks per device";
         return false;
     }
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row || row->trust != Trust::Paired) {
@@ -1174,10 +1533,12 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     if (!normalize(audio, audio_flag, err) || !normalize(video, video_flag, err)
         || !normalize(chat, chat_flag, err) || !normalize(tools, tools_flag, err))
         return false;
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row || row->trust != Trust::Paired) {
@@ -1200,22 +1561,22 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     }
     if (grant.audio != audio_flag) {
         ++grant.audio_revision;
-        if (audio_flag == "off")
+        if (grant.audio == "on" && audio_flag != "on")
             dropped.emplace_back("audio");
     }
     if (grant.video != video_flag) {
         ++grant.video_revision;
-        if (video_flag == "off")
+        if (grant.video == "on" && video_flag != "on")
             dropped.emplace_back("video");
     }
     if (grant.chat != chat_flag) {
         ++grant.chat_revision;
-        if (chat_flag == "off")
+        if (grant.chat == "on" && chat_flag != "on")
             dropped.emplace_back("chat");
     }
     if (grant.tools != tools_flag) {
         ++grant.tools_revision;
-        if (tools_flag == "off")
+        if (grant.tools == "on" && tools_flag != "on")
             dropped.emplace_back("tools");
     }
     grant.vfs = vfs;
@@ -1245,10 +1606,12 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
         err = "search level is off, metadata, content, or ask";
         return false;
     }
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row || row->trust != Trust::Paired) {
@@ -1259,24 +1622,153 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
         out = *row;
         return true;
     }
-    const bool turning_off = flag == "off" && row->allow_peer.search != "off";
+    const auto rank = [](const std::string& level) {
+        if (level == "content")
+            return 3;
+        if (level == "metadata")
+            return 2;
+        if (level == "ask")
+            return 1;
+        return 0;
+    };
+    const bool narrower = rank(flag) < rank(row->allow_peer.search);
     row->allow_peer.search = flag;
     ++row->allow_peer.search_revision;
     ++row->allow_peer.revision;
     if (!write_doc(file_, identity, rows, err))
         return false;
-    if (turning_off)
+    if (narrower)
         pm::node::sessions_cancel(id, "search");
+    out = *row;
+    return true;
+}
+
+bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
+                           std::string_view audio, std::string_view video, std::string_view search, Peer& out,
+                           std::string& err) const
+{
+    std::vector<std::string> clean;
+    for (const auto& cidr : networks) {
+        if (!cidr_valid(cidr)) {
+            err = "\"" + media::strutil::clip_text(cidr, 40) + "\" is not a network like 192.168.1.0/24";
+            return false;
+        }
+        if (std::stoi(cidr.substr(cidr.find('/') + 1)) < k_min_grant_prefix) {
+            err = "\"" + media::strutil::clip_text(cidr, 40) + "\" is wider than one network";
+            return false;
+        }
+        if (std::find(clean.begin(), clean.end(), cidr) == clean.end())
+            clean.push_back(cidr);
+    }
+    if (clean.size() > 16) {
+        err = "at most 16 networks per device";
+        return false;
+    }
+    auto normalize = [](std::string_view level, std::string& out_level, std::string& err_out) {
+        if (level == "on" || level == "use") {
+            out_level = "on";
+            return true;
+        }
+        if (level == "ask") {
+            out_level = "ask";
+            return true;
+        }
+        if (level.empty() || level == "off") {
+            out_level = "off";
+            return true;
+        }
+        err_out = "capability level is off, ask, or on";
+        return false;
+    };
+    std::string audio_flag;
+    std::string video_flag;
+    if (!normalize(audio, audio_flag, err) || !normalize(video, video_flag, err))
+        return false;
+    std::string search_flag;
+    if (search.empty() || search == "off")
+        search_flag = "off";
+    else if (search == "metadata" || search == "content" || search == "ask")
+        search_flag = std::string(search);
+    else {
+        err = "search level is off, metadata, content, or ask";
+        return false;
+    }
+    const auto rank = [](const std::string& level) {
+        if (level == "content")
+            return 3;
+        if (level == "metadata")
+            return 2;
+        if (level == "ask")
+            return 1;
+        return 0;
+    };
+
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row || row->trust != Trust::Paired) {
+        err = "this device is not paired";
+        return false;
+    }
+    Grant& grant = row->allow_peer;
+    std::vector<std::string> dropped;
+    bool changed = false;
+    if (grant.vfs != vfs || grant.networks != clean) {
+        dropped.emplace_back("files");
+        grant.vfs = vfs;
+        if (vfs != VfsGrant::Off)
+            grant.vfs_ask = false;
+        grant.networks = std::move(clean);
+        ++grant.vfs_revision;
+        changed = true;
+    }
+    if (grant.audio != audio_flag) {
+        if (grant.audio == "on" && audio_flag != "on")
+            dropped.emplace_back("audio");
+        grant.audio = audio_flag;
+        ++grant.audio_revision;
+        changed = true;
+    }
+    if (grant.video != video_flag) {
+        if (grant.video == "on" && video_flag != "on")
+            dropped.emplace_back("video");
+        grant.video = video_flag;
+        ++grant.video_revision;
+        changed = true;
+    }
+    if (grant.search != search_flag) {
+        if (rank(search_flag) < rank(grant.search))
+            dropped.emplace_back("search");
+        grant.search = std::move(search_flag);
+        ++grant.search_revision;
+        changed = true;
+    }
+    if (!changed) {
+        out = *row;
+        return true;
+    }
+    ++grant.revision;
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    for (const auto& capability : dropped)
+        pm::node::sessions_cancel(id, capability);
     out = *row;
     return true;
 }
 
 bool PairStore::revoke(std::string_view id, std::string& err) const
 {
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row) {
@@ -1295,10 +1787,12 @@ bool PairStore::revoke(std::string_view id, std::string& err) const
 
 bool PairStore::forget(std::string_view id, std::string& err) const
 {
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     const std::string key(id);
     std::vector<Peer> kept;
@@ -1320,10 +1814,12 @@ bool PairStore::forget(std::string_view id, std::string& err) const
 
 bool PairStore::repair(std::string_view id, Peer& out, std::string& err) const
 {
-    std::lock_guard<std::mutex> lock(store_mutex());
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
     std::vector<Peer> rows;
     std::string identity;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_cached(file_, identity, rows, err))
         return false;
     Peer* row = row_of(rows, id);
     if (!row) {
@@ -1354,7 +1850,7 @@ Access PairStore::authorize(std::string_view token) const
     std::vector<Peer> rows;
     std::string identity;
     std::string err;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_locked(file_, identity, rows, err))
         return access;
     const std::string hash = sha256_hex(token);
     for (const auto& row : rows) {
@@ -1372,7 +1868,7 @@ bool PairStore::any_peer_on(std::string_view local_ipv4) const
     std::vector<Peer> rows;
     std::string identity;
     std::string err;
-    if (!read_doc(file_, identity, rows, err))
+    if (!read_locked(file_, identity, rows, err))
         return false;
     for (const auto& row : rows) {
         if (row.trust == Trust::Paired && network_granted(row.allow_peer, local_ipv4))

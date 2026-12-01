@@ -1,5 +1,6 @@
 #include "pm/node/desktop_run.hpp"
 
+#include "pm/node/agent_forward.hpp"
 #include "pm/node/lan_gate.hpp"
 #include "pm/server/vfs.hpp"
 
@@ -22,6 +23,7 @@
 #endif
 #include <windows.h>
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -40,6 +42,24 @@ nlohmann::json payload_error(std::size_t limit)
                             {"param", nullptr}}}};
 }
 
+bool process_alive(std::int64_t pid)
+{
+    if (pid <= 0)
+        return false;
+#if defined(_WIN32)
+    HANDLE handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                  static_cast<DWORD>(pid));
+    if (!handle)
+        return false;
+    DWORD code = 0;
+    const BOOL ok = ::GetExitCodeProcess(handle, &code);
+    ::CloseHandle(handle);
+    return ok && code == STILL_ACTIVE;
+#else
+    return ::kill(static_cast<pid_t>(pid), 0) == 0;
+#endif
+}
+
 // A leftover node or agent still registered on this HTTP port. Binding again
 // is allowed by SO_REUSEADDR, and the two hop secrets then answer 400 and 401.
 std::string listener_already_serving(int port)
@@ -52,7 +72,7 @@ std::string listener_already_serving(int port)
     const auto self = static_cast<std::int64_t>(::getpid());
 #endif
     for (const auto& inst : media::cmd_ipc::list_instances()) {
-        if (inst.pid == 0 || inst.pid == self)
+        if (inst.pid == 0 || inst.pid == self || !process_alive(inst.pid))
             continue;
         if (inst.kind != media::cmd_ipc::ProcessKind::Node
             && inst.kind != media::cmd_ipc::ProcessKind::LlmAgent)
@@ -67,6 +87,74 @@ std::string listener_already_serving(int port)
     (void)port;
 #endif
     return {};
+}
+
+// One profile, one node. The label is `node <installation id> :<http port>`.
+// A second port for the same id is the same listener, not a second device.
+std::string node_profile_busy(const std::string& device_id)
+{
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    if (device_id.empty())
+        return {};
+    const std::string prefix = "node " + device_id + " ";
+#if defined(_WIN32)
+    const auto self = static_cast<std::int64_t>(::GetCurrentProcessId());
+#else
+    const auto self = static_cast<std::int64_t>(::getpid());
+#endif
+    for (const auto& inst : media::cmd_ipc::list_instances()) {
+        if (inst.pid == 0 || inst.pid == self || !process_alive(inst.pid))
+            continue;
+        if (inst.kind != media::cmd_ipc::ProcessKind::Node)
+            continue;
+        if (inst.label.compare(0, prefix.size(), prefix) != 0)
+            continue;
+        return "node pid " + std::to_string(inst.pid);
+    }
+#else
+    (void)device_id;
+#endif
+    return {};
+}
+
+std::string advertisement_caps(const pm::server::ListenOptions& options, const DesktopHooks& hooks)
+{
+    std::string caps;
+    auto add = [&](const char* name, bool on) {
+        if (!on)
+            return;
+        if (!caps.empty())
+            caps += ",";
+        caps += name;
+    };
+    add("vfs", options.features.vfs);
+    add("audio", options.features.audio);
+    add("video", options.features.video);
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    if (hooks.process_kind == media::cmd_ipc::ProcessKind::LlmAgent)
+        add("agent", true);
+#else
+    (void)hooks;
+#endif
+    if (caps.empty())
+        caps = "vfs";
+    return caps;
+}
+
+// The public TLS port is not the HTTP port plus one. An explicit `--lan-port`
+// is the only candidate. With none, the last port this process bound is tried,
+// then the port that process owns: 8093 for the node, 8091 for the agent.
+int tls_fallback(const DesktopHooks& hooks, int http_port)
+{
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    if (hooks.process_kind == media::cmd_ipc::ProcessKind::Node)
+        return 8093;
+    if (hooks.process_kind == media::cmd_ipc::ProcessKind::LlmAgent)
+        return 8091;
+#else
+    (void)hooks;
+#endif
+    return http_port == 8092 ? 8093 : 8091;
 }
 
 } // namespace
@@ -116,6 +204,28 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
     if (hooks.mount)
         hooks.mount(*svr);
 
+    std::string ad_slot = "agent";
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    if (hooks.process_kind == media::cmd_ipc::ProcessKind::Node)
+        ad_slot = "node";
+#endif
+    if (lan_service) {
+        lan_service->set_advertisement(ad_slot, advertisement_caps(options, hooks), true);
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+        if (ad_slot == "node") {
+            const std::string id = lan_service->info().id;
+            if (!id.empty()) {
+                hooks.label = "node " + id + " :" + std::to_string(options.port);
+                if (const std::string busy = node_profile_busy(id); !busy.empty()) {
+                    std::cerr << prefix << ": this profile is already served by " << busy << "\n";
+                    g_lan = nullptr;
+                    return 1;
+                }
+            }
+        }
+#endif
+    }
+
     if (const std::string occupied = listener_already_serving(options.port); !occupied.empty()) {
         std::cerr << prefix << ": " << options.host << ":" << options.port
                   << " is already served by " << occupied << "\n";
@@ -123,10 +233,24 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
         return 1;
     }
 
-    if (!svr->bind_to_port(options.host, options.port)) {
-        std::cerr << prefix << ": could not bind " << options.host << ":" << options.port << "\n";
+    const std::string http_host = options.lan ? std::string("127.0.0.1") : options.host;
+    if (!svr->bind_to_port(http_host, options.port)) {
+        std::cerr << prefix << ": could not bind " << http_host << ":" << options.port << "\n";
         g_lan = nullptr;
         return 1;
+    }
+
+    struct AgentHttp {
+        bool armed = false;
+        ~AgentHttp()
+        {
+            if (armed)
+                clear_agent_http();
+        }
+    } agent_http;
+    if (ad_slot == "agent") {
+        publish_agent_http(options.port);
+        agent_http.armed = true;
     }
 
 #if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
@@ -194,10 +318,44 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
     std::thread server_thread([svr] { (void)svr->listen_after_bind(); });
 
     if (lan_service) {
-        const int tls_port = options.lan_port > 0 ? options.lan_port : options.port + 1;
+        bool hold_public = true;
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+        if (ad_slot == "agent") {
+            const std::string id = lan_service->info().id;
+            if (!id.empty() && !node_profile_busy(id).empty()) {
+                hold_public = false;
+                std::cout << prefix << ": the network node is the public listener\n" << std::flush;
+            }
+        }
+#endif
+        std::vector<int> tls_candidates;
+        if (hold_public && options.lan_port > 0) {
+            tls_candidates.push_back(options.lan_port);
+        } else if (hold_public) {
+            const int last = lan_service->last_bound_port(ad_slot);
+            const int fallback = tls_fallback(hooks, options.port);
+            if (last > 0 && last != options.port)
+                tls_candidates.push_back(last);
+            if (fallback > 0 && fallback != options.port
+                && std::find(tls_candidates.begin(), tls_candidates.end(), fallback) == tls_candidates.end())
+                tls_candidates.push_back(fallback);
+        }
         std::string lan_err;
-        if (tls_port > 65535
-            || !lan_service->listen(options.host, options.port, tls_port, lan_err)) {
+        bool listening = false;
+        if (hold_public && tls_candidates.empty())
+            lan_err = "no TLS port is configured";
+        for (const int tls_port : tls_candidates) {
+            lan_err.clear();
+            if (tls_port > 65535) {
+                lan_err = "LAN TLS port must differ from the HTTP port";
+                continue;
+            }
+            if (lan_service->listen(http_host, options.port, tls_port, lan_err)) {
+                listening = true;
+                break;
+            }
+        }
+        if (hold_public && !listening) {
             std::cerr << prefix << ": "
                       << (lan_err.empty() ? "could not start LAN discovery" : lan_err) << "\n";
             if (hooks.stopping)
@@ -208,6 +366,7 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
             g_lan = nullptr;
             return 1;
         }
+        if (listening) {
         const media_cli::lan::PublicInfo info = lan_service->info();
         std::cout << "Tanit LAN\n"
                   << "  name: " << info.name << "\n"
@@ -236,15 +395,12 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
                           << "  scopes:";
                 for (const auto& scope : ticket.scopes)
                     std::cout << " " << scope;
-                std::cout << "\n";
-                if (!ticket.qr_ascii.empty())
-                    std::cout << ticket.qr_ascii;
+                std::cout << "\n  pairing window opened\n";
                 if (!ticket.qr_error.empty())
                     std::cout << "  QR: " << ticket.qr_error << "\n";
-                if (!ticket.image_path.empty())
-                    std::cout << "  image: " << ticket.image_path << "\n";
-                std::cout << "  uri: " << ticket.uri << "\n" << std::flush;
+                std::cout << std::flush;
             }
+        }
         }
     }
 

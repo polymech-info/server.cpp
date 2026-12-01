@@ -82,6 +82,7 @@ function(pm_server_desktop_core_sources out_var)
     "${_root}/src/node-core/auth/desktop_gate.cpp"
     "${_root}/src/node-core/lifecycle/desktop.cpp"
     "${_root}/src/node-features/agent/node_lan.cpp"
+    "${_root}/src/node-features/agent/node_agent_forward.cpp"
     PARENT_SCOPE)
 endfunction()
 

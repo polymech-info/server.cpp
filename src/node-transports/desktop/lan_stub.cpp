@@ -21,6 +21,8 @@ bool Service::listen(const std::string&, int, int, std::string& err)
     err = k_unsupported;
     return false;
 }
+void Service::set_advertisement(const std::string&, const std::string&, bool) {}
+int Service::last_bound_port(const std::string&) const { return 0; }
 void Service::stop() {}
 
 PublicInfo Service::info() const { return {}; }
@@ -35,7 +37,8 @@ bool Service::open_pairing(const std::vector<std::string>&, int, PairingTicket&,
 std::string Service::reveal_qr(const PairingTicket&, bool) { return {}; }
 
 PairError Service::complete_pairing(const std::string&, const std::string&, const std::string&,
-                                    const std::vector<std::string>&, const std::string&, PairGrant&,
+                                    const std::vector<std::string>&, const std::string&,
+                                    const std::string&, const std::string&, PairGrant&,
                                     std::string& err)
 {
     err = k_unsupported;
@@ -43,6 +46,8 @@ PairError Service::complete_pairing(const std::string&, const std::string&, cons
 }
 
 bool Service::authorize(const std::string&, DeviceAuth&) { return false; }
+bool Service::grant_current(const std::string&, const std::string&, int) { return false; }
+bool Service::vfs_mount_ok(const std::string&, std::string_view) { return false; }
 bool Service::authorize(const std::string&, DeviceAuth&, std::string_view) { return false; }
 std::vector<DeviceInfo> Service::devices() { return {}; }
 bool Service::revoke(const std::string&, std::string& err)

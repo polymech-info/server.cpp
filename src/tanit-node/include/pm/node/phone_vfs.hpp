@@ -87,4 +87,19 @@ bool phone_lan_remember_peer(const std::string& profile_dir, const std::string& 
                              const std::string& name, const std::string& tls_fp,
                              const std::string& url, const std::string& token, std::string& err);
 
+/// What this phone adds to a confirm when it is itself listening: its dial
+/// address, its pin, and a freshly minted return token. `listen` is empty when
+/// this phone is not listening, and the caller then omits the mutual fields.
+/// The token is plaintext for the one POST. Callers must not log the result.
+std::string phone_lan_pair_offer(const std::string& profile_dir);
+
+/// Stores the listener the way `phone_lan_remember_peer` does, and records the
+/// hash of @p inbound so this phone accepts that token when the listener dials
+/// back. @p inbound is the return token this phone already sent. Neither
+/// plaintext is written. The row grants nothing.
+bool phone_lan_remember_mutual(const std::string& profile_dir, const std::string& id,
+                               const std::string& name, const std::string& tls_fp,
+                               const std::string& url, const std::string& token,
+                               const std::string& inbound, std::string& err);
+
 } // namespace pm::node

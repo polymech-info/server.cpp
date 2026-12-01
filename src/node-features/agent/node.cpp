@@ -137,13 +137,17 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
             }
             return true;
         },
-        [](const std::filesystem::path& file) {
+        [](const pm::node::SearchCaller& caller, const std::filesystem::path& file) {
+            if (!caller.device_id.empty() && !g_lan)
+                return false;
             std::error_code ec;
             const auto full = std::filesystem::weakly_canonical(file, ec);
             if (ec)
                 return false;
             for (const auto& root : pm::server::shared_folder_roots()) {
                 if (root.path.empty())
+                    continue;
+                if (!caller.device_id.empty() && !g_lan->vfs_mount_ok(caller.device_id, root.name))
                     continue;
                 std::error_code root_ec;
                 const auto base = std::filesystem::weakly_canonical(std::filesystem::path(root.path), root_ec);

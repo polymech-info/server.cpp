@@ -1,6 +1,7 @@
 // Desktop node: LAN pairing.
 #include "pm/node/lan_routes.hpp"
 #include "pm/node/lan_gate.hpp"
+#include "pm/node/agent_forward.hpp"
 
 #include "json/json_utils.hpp"
 #include "logging/logger.h"
@@ -26,7 +27,7 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                         "application/json");
     };
 
-    svr.Get("/v1/lan/info", [](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/v1/lan/info", [](const httplib::Request& req, httplib::Response& res) {
         if (!g_lan) {
             res.status = 200;
             res.set_content(nlohmann::json{{"ok", true}, {"enabled", false}}.dump(),
@@ -34,21 +35,22 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
             return;
         }
         const lan::PublicInfo info = g_lan->info();
+        nlohmann::json body{
+            {"ok", true},
+            {"enabled", true},
+            {"protocol", lan::k_protocol_version},
+            {"name", info.name},
+            {"id", info.id},
+            {"fingerprint", info.fingerprint},
+            {"tls_port", info.tls_port},
+            {"pairing", info.pairing_open},
+            {"mdns", info.mdns},
+            {"addresses", info.addresses},
+        };
+        if (const auto services = pm::node::authenticated_service_map(req))
+            body["services"] = *services;
         res.status = 200;
-        res.set_content(nlohmann::json{
-                            {"ok", true},
-                            {"enabled", true},
-                            {"protocol", lan::k_protocol_version},
-                            {"name", info.name},
-                            {"id", info.id},
-                            {"fingerprint", info.fingerprint},
-                            {"tls_port", info.tls_port},
-                            {"pairing", info.pairing_open},
-                            {"mdns", info.mdns},
-                            {"addresses", info.addresses},
-                        }
-                            .dump(),
-                        "application/json");
+        res.set_content(body.dump(), "application/json");
     });
 
     svr.Post("/v1/lan/pair/begin", [require_v1_auth, lan_off, features](const httplib::Request& req,
@@ -171,9 +173,12 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
         const std::string peer_tls_fp = body.contains("tls_fp") && body["tls_fp"].is_string()
             ? body["tls_fp"].get<std::string>()
             : std::string{};
+        const std::string listen_url = body.value("listen", std::string{});
+        const std::string return_token = body.value("return_token", std::string{});
         const lan::PairError st = g_lan->complete_pairing(
             body.value("secret", std::string{}), body.value("device_id", std::string{}),
-            body.value("device_name", std::string{}), scopes, peer_tls_fp, grant, err);
+            body.value("device_name", std::string{}), scopes, peer_tls_fp, listen_url, return_token,
+            grant, err);
         if (st != lan::PairError::Ok) {
             res.status = st == lan::PairError::BadSecret ? 401
                          : st == lan::PairError::Expired ? 410

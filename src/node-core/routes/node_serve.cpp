@@ -1,5 +1,6 @@
 #include "pm/node/node_serve.hpp"
 
+#include "pm/node/agent_forward.hpp"
 #include "pm/node/desktop_gate.hpp"
 #include "pm/node/desktop_run.hpp"
 #include "pm/node/lan_routes.hpp"
@@ -81,8 +82,11 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
     });
     media_cli::node_detail::register_lan_routes(server, require_v1_auth, options.features);
     server.Get("/v1/models", [options](const httplib::Request& req, httplib::Response& res) {
-        // Presets only. Completions stay on the agent. route_enabled allows
-        // /v1/models when lan is on, so this authorize uses the real feature set.
+        // The agent list while that process is up. Presets when it is down.
+        if (agent_loopback_up()) {
+            forward_agent_request(options, req, res);
+            return;
+        }
         if (!media_cli::node_detail::desktop_authorize(options, req, res))
             return;
         res.status = 200;
@@ -93,6 +97,7 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
         media_cli::node_detail::register_audio_routes(server, require_v1_auth);
     if (options.features.video)
         media_cli::node_detail::register_video_routes(server, require_v1_auth);
+    mount_agent_forward(server, options);
 }
 
 } // namespace
@@ -130,6 +135,8 @@ int run_node_serve(const pm::server::ListenOptions& incoming)
     grant("files", options.features.vfs);
     grant("audio", options.features.audio);
     grant("video", options.features.video);
+    grant("chat", options.features.llm);
+    grant("tools", options.features.tools);
     if (options.serve_api_key.empty()) {
         logger::warn(std::string("node serve: no API key — loopback is not a credential on ")
                      + options.host + ":" + std::to_string(options.port));

@@ -55,17 +55,25 @@ inline std::string lower_hex(std::string text)
 inline bool pair_with(const std::string& base, const std::string& pin, const std::string& self_id,
                       const std::string& self_name, const std::string& self_pin,
                       const std::string& secret, std::string& peer_id, long& http, std::string& err,
-                      const std::string& peer_name = {})
+                      const std::string& peer_name = {}, const std::string& self_listen = {})
 {
     pm::node::install_desktop_peer_book_defaults();
 
     peer_id.clear();
     http = 0;
-    const nlohmann::json body{{"secret", secret},
-                              {"device_id", self_id},
-                              {"device_name", self_name},
-                              {"tls_fp", self_pin},
-                              {"scopes", nlohmann::json::array({"files", "audio", "video"})}};
+    nlohmann::json body{{"secret", secret},
+                        {"device_id", self_id},
+                        {"device_name", self_name},
+                        {"tls_fp", self_pin},
+                        {"scopes", nlohmann::json::array({"files", "audio", "video"})}};
+    std::string inbound;
+    if (!self_listen.empty()) {
+        pm::lan::PairStore minted(pair_file(), 64);
+        if (!minted.make_token(inbound, err))
+            return false;
+        body["listen"] = self_listen;
+        body["return_token"] = inbound;
+    }
     std::string response;
     pm::commons::net::Request req;
     req.method = "POST";
@@ -109,7 +117,7 @@ inline bool pair_with(const std::string& base, const std::string& pin, const std
     const std::string label = peer_name.empty() ? std::string{"peer"} : peer_name;
     pm::lan::Peer row;
     pm::lan::PairStore store(pair_file(), 64);
-    if (!store.set_dial(peer_id, label, {base}, pin, sealed, row, err))
+    if (!store.set_dial(peer_id, label, {base}, pin, sealed, inbound, row, err))
         return false;
     logger::info(std::string("[peer] paired ") + peer_id);
     return true;

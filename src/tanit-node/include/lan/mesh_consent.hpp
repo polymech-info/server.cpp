@@ -61,14 +61,17 @@ void set_mesh_consent_prompt(MeshConsentPrompt prompt);
 
 /// Clears in-memory AllowOnce tickets (tests, identity reset).
 void clear_mesh_consent_tickets();
+/// Drops AllowOnce tickets for one peer. An empty capability drops every ticket
+/// for that peer. A legacy scope name (`files`, `audio`) matches its canonical id.
+void clear_mesh_consent_tickets(std::string_view peer_id, std::string_view capability);
 
 [[nodiscard]] MeshConsentRequest make_mesh_consent_request(const Peer& peer,
                                                            std::string_view capability,
                                                            std::string_view operation,
                                                            std::string_view resource);
 
-/// True when an AllowOnce ticket still covers this call (same peer, capability,
-/// capability revision; resource must match when the ticket named one).
+/// True when an AllowOnce ticket is for this exact peer, capability, operation,
+/// resource, and capability revision. An empty resource matches only an empty one.
 [[nodiscard]] bool mesh_consent_ticket_allows(std::string_view peer_id,
                                               std::string_view capability,
                                               std::string_view operation,

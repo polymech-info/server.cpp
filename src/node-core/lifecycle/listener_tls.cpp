@@ -250,7 +250,9 @@ void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std
             if (c >= 'A' && c <= 'Z')
                 c = static_cast<char>(c - 'A' + 'a');
         const bool connection = lower.rfind("connection:", 0) == 0;
-        if (first || !connection)
+        const bool arrived_header = lower.rfind("x-tanit-arrived:", 0) == 0;
+        const bool hop_header = lower.rfind("x-tanit-lan-hop:", 0) == 0;
+        if (first || (!connection && !arrived_header && !hop_header))
             head += row + "\r\n";
         first = false;
         if (next == raw_head.size())

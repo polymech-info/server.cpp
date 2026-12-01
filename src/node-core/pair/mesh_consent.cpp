@@ -21,13 +21,19 @@ std::vector<Ticket> g_tickets;
 bool ticket_match(const Ticket& t, std::string_view peer_id, std::string_view capability,
                   std::string_view operation, std::string_view resource, int revision) noexcept
 {
-    if (t.peer_id != peer_id || t.capability != capability || t.capability_revision != revision)
-        return false;
-    if (!t.operation.empty() && t.operation != operation)
-        return false;
-    if (!t.resource.empty() && t.resource != resource)
-        return false;
-    return true;
+    return t.peer_id == peer_id && t.capability == capability && t.operation == operation
+           && t.resource == resource && t.capability_revision == revision;
+}
+
+bool capability_names(std::string_view ticket, std::string_view want)
+{
+    if (want.empty() || ticket == want)
+        return true;
+    auto pair = [&](std::string_view a, std::string_view b) {
+        return (ticket == a && want == b) || (ticket == b && want == a);
+    };
+    return pair("files", "vfs") || pair("audio", "audio.capture") || pair("video", "video.capture")
+           || pair("chat", "chat.turn") || pair("tools", "tools.call");
 }
 
 void add_ticket_unlocked(const MeshConsentRequest& ask)
@@ -64,6 +70,16 @@ void clear_mesh_consent_tickets()
 {
     std::lock_guard lock(g_mu);
     g_tickets.clear();
+}
+
+void clear_mesh_consent_tickets(std::string_view peer_id, std::string_view capability)
+{
+    std::lock_guard lock(g_mu);
+    g_tickets.erase(std::remove_if(g_tickets.begin(), g_tickets.end(),
+                                   [&](const Ticket& t) {
+                                       return t.peer_id == peer_id && capability_names(t.capability, capability);
+                                   }),
+                    g_tickets.end());
 }
 
 MeshConsentRequest make_mesh_consent_request(const Peer& peer, std::string_view capability,

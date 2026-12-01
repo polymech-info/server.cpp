@@ -37,6 +37,6 @@ struct SearchCaller {
 void register_library_search_routes(
     httplib::Server& server,
     const std::function<bool(const httplib::Request&, httplib::Response&, SearchCaller&)>& admit,
-    const std::function<bool(const std::filesystem::path&)>& shared_file);
+    const std::function<bool(const SearchCaller&, const std::filesystem::path&)>& shared_file);
 
 } // namespace pm::node

@@ -414,8 +414,14 @@ void register_audio_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
                 for (const auto& secret : request_secrets(req)) {
                     if (!g_lan->authorize(secret, dev, "audio") || !dev.has("audio"))
                         continue;
+                    const std::uint64_t admitted = pm::node::sessions_epoch(dev.id);
+                    session = std::make_shared<pm::node::LiveSession>(dev.id, "audio", dev.revision, admitted);
+                    if (session->cancelled()
+                        || !g_lan->grant_current(dev.id, dev.credential, dev.revision)) {
+                        session.reset();
+                        continue;
+                    }
                     pair_token = secret;
-                    session = std::make_shared<pm::node::LiveSession>(dev.id, "audio", 0);
                     break;
                 }
             }

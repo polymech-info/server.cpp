@@ -164,17 +164,8 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
             access.mount_allowed = dev.mount_allowed;
             access.all_mounts = !static_cast<bool>(dev.mount_allowed);
             access.grant_revision = dev.revision;
-            access.still_granted = [id = dev.id, revision = dev.revision]() {
-                if (!g_lan)
-                    return false;
-                for (const auto& info : g_lan->devices()) {
-                    if (info.id != id)
-                        continue;
-                    if (info.revoked || info.revision != revision)
-                        return false;
-                    return info.vfs == "write";
-                }
-                return false;
+            access.still_granted = [id = dev.id, revision = dev.revision, credential = dev.credential]() {
+                return g_lan && g_lan->grant_current(id, credential, revision);
             };
             return true;
         }

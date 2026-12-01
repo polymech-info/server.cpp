@@ -137,13 +137,19 @@ enum class Decision {
 /// known capabilities every operation needs `on`.
 ///
 /// A non-empty `resources` list on the capability narrows it: a non-empty
-/// @p resource must match an entry (exact, `prefix*`, or `*`). A missing or empty
-/// list means every resource the capability publishes.
+/// @p resource must match an entry (exact, `prefix*`, or `*`). A missing list
+/// means every resource the capability publishes. An empty or malformed list
+/// allows none.
 [[nodiscard]] Decision grant_authorize(const Grant& grant, std::string_view capability,
                                        std::string_view operation, std::string_view resource);
-/// `resources` of a known capability, empty when the file names none.
+/// `resources` of a known capability. Empty when the file names none.
 [[nodiscard]] std::vector<std::string> grant_resources(const Grant& grant, std::string_view capability);
-/// True when the capability lists no resources, or @p resource matches one.
+/// How `resources` is stored. Absent stays unrestricted. An empty list grants
+/// nothing. A value that is not a list of strings is not a grant.
+enum class ResourcePolicy { Unrestricted, Restricted, Invalid };
+[[nodiscard]] ResourcePolicy grant_resource_policy(const Grant& grant, std::string_view capability) noexcept;
+/// A missing list allows @p resource. An empty or malformed list allows none.
+/// An empty @p resource asks only whether the list itself is usable.
 [[nodiscard]] bool grant_resource_allowed(const Grant& grant, std::string_view capability,
                                           std::string_view resource);
 /// Revision of one capability. @p name is a capability id or a session scope
@@ -174,7 +180,9 @@ struct Peer {
     std::string dial_token;
     /// SHA-256 of the `tn1_` token the peer presents. Empty until one is issued.
     std::string token_sha256;
-    Trust trust = Trust::Paired;
+    /// An unfinished object is not a paired device. Callers that establish a
+    /// pairing set this to `Paired` in the same write as the grant.
+    Trust trust = Trust::Verifying;
     /// What this device allows this peer to use here. Enforced on inbound requests.
     Grant allow_peer;
     std::string created;
@@ -206,6 +214,10 @@ struct Access {
 /// Stable row id for a peer known by a fingerprint or an address: 16 hex of its SHA-256.
 [[nodiscard]] std::string derive_peer_id(std::string_view key);
 [[nodiscard]] bool peer_id_valid(std::string_view id) noexcept;
+/// One `https://` dial address: no userinfo, no spaces, at most 200 characters.
+[[nodiscard]] bool pair_listen_url(std::string_view url) noexcept;
+/// A `tn1_` token the scanner minted for the listener to store and present later.
+[[nodiscard]] bool pair_return_token(std::string_view token) noexcept;
 /// `files`, `audio`, `video`, `chat`, `tools`, or `search`.
 [[nodiscard]] bool grant_scope_known(std::string_view scope) noexcept;
 /// `files` becomes vfs write. The others become `on`.
@@ -239,12 +251,34 @@ public:
 
     /// How this device dials that peer. A missing row is created with nothing
     /// granted. An empty @p dial_token keeps the stored one. @p urls replaces
-    /// the stored list. A revoked row is refused.
+    /// the stored list. A revoked row is refused. The stored token hash is left
+    /// as it is.
     bool set_dial(std::string_view id, std::string_view name, const std::vector<std::string>& urls,
                   std::string_view tls_fp, std::string_view dial_token, Peer& out, std::string& err) const;
 
+    /// Same as above. When @p inbound_token is a `tn1_` token, the row's
+    /// `token_sha256` becomes the hash of that token: it is what this device
+    /// will accept when the peer dials back. An empty inbound token does not
+    /// clear a hash already stored. The plaintext is not written.
+    bool set_dial(std::string_view id, std::string_view name, const std::vector<std::string>& urls,
+                  std::string_view tls_fp, std::string_view dial_token, std::string_view inbound_token,
+                  Peer& out, std::string& err) const;
+
+    /// A fresh `tn1_` token. Nothing is written. The caller sends it once and
+    /// then stores only its hash.
+    bool make_token(std::string& token, std::string& err) const;
+
     /// Replaces the token hash and returns the plaintext once. The grant stays.
     bool issue_token(std::string_view id, std::string& token, std::string& err) const;
+
+    /// One pairing confirm. A new row starts with every grant off. An existing
+    /// paired row loses its grants and its previous token. A revoked row is
+    /// refused. When @p urls is non-empty, that address, pin, and wrapped dial
+    /// token replace the stored dial row. One write. A failure leaves the file
+    /// as it was.
+    bool confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
+                      const std::vector<std::string>& urls, std::string_view sealed_dial,
+                      std::string& token, Peer& out, std::string& err) const;
 
     /// Local edit of `vfs` and its networks. Only the vfs revision (and the
     /// generation) move, and only when something changed.
@@ -253,7 +287,7 @@ public:
 
     /// Replaces vfs and the audio, video, chat, and tools switches. Networks stay.
     /// Each capability revision moves only when that capability changed. A
-    /// capability that turns off cancels that peer's live calls for it.
+    /// capability that leaves `on` cancels that peer's live calls for it.
     /// Cap levels are `off`, `ask`, or `on`.
     bool set_caps(std::string_view id, VfsGrant vfs, std::string_view audio, std::string_view video,
                   std::string_view chat, std::string_view tools, Peer& out, std::string& err) const;
@@ -265,6 +299,12 @@ public:
     /// `off`, `metadata`, `content`, or `ask`. Other words fail. Networks and the
     /// other capabilities stay. The search revision moves only when the level changes.
     bool set_search(std::string_view id, std::string_view level, Peer& out, std::string& err) const;
+
+    /// One write for vfs, its networks, audio, video, and search. Chat and tools
+    /// stay as stored. A failure leaves the previous grant.
+    bool set_access(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
+                    std::string_view audio, std::string_view video, std::string_view search, Peer& out,
+                    std::string& err) const;
 
     /// The token stops working. The row stays so the UI can name the peer.
     bool revoke(std::string_view id, std::string& err) const;

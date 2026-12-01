@@ -60,8 +60,10 @@ struct ListenOptions {
     features.video = false;
 #endif
     features.video_control = false;
-    features.llm = false;
-    features.tools = false;
+    // Chat and tools are forwarded to the agent on loopback. The routes
+    // answer 404 while that process is down. Host tools stay on this machine.
+    features.llm = true;
+    features.tools = true;
     features.host = false;
     return features;
 }

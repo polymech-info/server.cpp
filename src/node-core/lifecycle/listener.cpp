@@ -117,41 +117,6 @@ struct Shared {
 
 } // namespace
 
-int reserve_loopback_port()
-{
-#if defined(_WIN32)
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == INVALID_SOCKET)
-        return 0;
-#else
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return 0;
-#endif
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    int port = 0;
-    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
-#if defined(_WIN32)
-        int len = sizeof addr;
-#else
-        socklen_t len = sizeof addr;
-#endif
-        if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
-            port = ntohs(addr.sin_port);
-    }
-#if defined(_WIN32)
-    closesocket(fd);
-#else
-    close(fd);
-#endif
-    return port;
-}
-
 struct PeerListener::Impl {
     mutable std::mutex mu;
     std::shared_ptr<httplib::Server> server;
@@ -487,19 +452,52 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             send(res, 400, refusal("EPAIR", "The device id is not valid."));
             return;
         }
-        pm::lan::Peer peer;
+        const std::string listen = body.value("listen", std::string{});
+        const std::string return_token = body.value("return_token", std::string{});
+        const std::string tls_fp = body.value("tls_fp", std::string{});
+        const bool mutual = !listen.empty() || !return_token.empty();
+        bool pin_ok = tls_fp.size() == 64;
+        for (unsigned char c : tls_fp) {
+            if (!pin_ok)
+                break;
+            pin_ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+        if (mutual && (!pm::lan::pair_listen_url(listen) || !pm::lan::pair_return_token(return_token) || !pin_ok)) {
+            send(res, 400, refusal("EPAIR", "The return address is not valid."));
+            return;
+        }
+        bool claimed = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            if (!impl_->pair_open || !same_secret(secret, impl_->pair_secret)) {
+                send(res, 404, refusal("EPAIR", "No pairing window is open."));
+                return;
+            }
+            impl_->pair_open = false;
+            impl_->pair_secret.clear();
+            claimed = true;
+        }
+        if (!claimed)
+            return;
+        std::string sealed;
         std::string err;
+        if (mutual) {
+            if (!shared->host.seal_token || !shared->host.seal_token(return_token, sealed, err)) {
+                send(res, 403, refusal("EPAIR", "Pairing was refused."));
+                return;
+            }
+        }
+        pm::lan::Peer peer;
         std::string token;
-        if (!shared->store.ensure_peer(device_id, device_name, "", peer, err)
-            || !shared->store.issue_token(device_id, token, err)) {
-            send(res, 403, refusal("EPAIR", err.empty() ? "Pairing was refused." : err));
+        const std::vector<std::string> urls = mutual ? std::vector<std::string>{listen} : std::vector<std::string>{};
+        if (!shared->store.confirm_pair(device_id, device_name, mutual ? tls_fp : std::string{}, urls, sealed,
+                                        token, peer, err)) {
+            send(res, 403, refusal("EPAIR", "Pairing was refused."));
             return;
         }
         std::string pin;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
-            impl_->pair_open = false;
-            impl_->pair_secret.clear();
             pin = impl_->pin;
         }
         shared->note(false, std::string("[phone-vfs] paired ") + device_id);
@@ -679,10 +677,14 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         }
         access.device_id = peer.id;
         access.files = true;
-        access.write = pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "write", "")
+        // A read must not ask for write. Ask stays off until a write route prompts.
+        access.write = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "write", "")
                        == pm::lan::Decision::Allow;
-        // `vfs.resources` narrows the mounts. Empty lists every published mount.
-        if (!pm::lan::grant_resources(peer.allow_peer, pm::lan::k_cap_vfs).empty()) {
+        const pm::lan::ResourcePolicy mounts =
+            pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs);
+        if (mounts == pm::lan::ResourcePolicy::Invalid) {
+            access.mount_allowed = [](std::string_view) { return false; };
+        } else if (mounts == pm::lan::ResourcePolicy::Restricted) {
             access.mount_allowed = [grant = peer.allow_peer](std::string_view mount) {
                 return pm::lan::grant_resource_allowed(grant, pm::lan::k_cap_vfs,
                                                        "mount:" + std::string(mount));
@@ -690,15 +692,15 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         } else {
             access.all_mounts = true;
         }
-        // The stream guard watches the vfs capability only. An audio or chat
-        // edit does not end a folder operation. An AllowOnce ticket keeps a
-        // stream alive until the capability revision moves.
+        // The stream ends when the token, the vfs revision, or the grant changes.
         access.grant_revision = peer.allow_peer.vfs_revision;
         access.still_granted = [shared, id = peer.id, revision = peer.allow_peer.vfs_revision,
-                                write = access.write]() {
+                                credential = peer.token_sha256, write = access.write]() {
             pm::lan::Peer now;
             std::string err;
             if (!shared->store.find(id, now, err) || now.trust != pm::lan::Trust::Paired)
+                return false;
+            if (credential.empty() || now.token_sha256 != credential)
                 return false;
             if (now.allow_peer.vfs_revision != revision)
                 return false;
@@ -737,8 +739,19 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             }
             return true;
         },
-        [shared](const std::filesystem::path& file) {
+        [shared](const pm::node::SearchCaller& caller, const std::filesystem::path& file) {
             if (!shared->host.roots)
+                return false;
+            pm::lan::Peer peer;
+            std::string err;
+            const bool paired = !caller.device_id.empty()
+                                && shared->store.find(caller.device_id, peer, err)
+                                && peer.trust == pm::lan::Trust::Paired;
+            if (!caller.device_id.empty() && !paired)
+                return false;
+            if (paired
+                && pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
+                       == pm::lan::ResourcePolicy::Invalid)
                 return false;
             std::error_code ec;
             const auto full = std::filesystem::weakly_canonical(file, ec);
@@ -746,6 +759,12 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 return false;
             for (const auto& root : shared->host.roots()) {
                 if (root.path.empty())
+                    continue;
+                if (paired
+                    && pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
+                           == pm::lan::ResourcePolicy::Restricted
+                    && !pm::lan::grant_resource_allowed(peer.allow_peer, pm::lan::k_cap_vfs,
+                                                       "mount:" + root.name))
                     continue;
                 std::error_code root_ec;
                 const auto base = std::filesystem::weakly_canonical(std::filesystem::path(root.path), root_ec);
@@ -768,24 +787,22 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         });
     media_cli::register_llm_vfs_routes(*server, std::move(vfs));
 
-    int backend = 0;
-    for (int attempt = 0; attempt < 8 && backend == 0; ++attempt) {
-        const int candidate = reserve_loopback_port();
-        if (candidate > 0 && server->bind_to_port("127.0.0.1", candidate))
-            backend = candidate;
-    }
-    if (backend == 0) {
+    const int backend = server->bind_to_any_port("127.0.0.1");
+    if (backend <= 0) {
         err = "could not bind the phone listener";
         return false;
     }
     auto http = std::thread([server] { (void)server->listen_after_bind(); });
     const int announced = shared->host.port_first == shared->host.port_last ? shared->host.port_first : 0;
     std::string pin;
-    PhoneTls* tls = phone_tls_open(shared->host.pair_file, announced == 0 ? shared->host.port_first : announced,
-                                   backend, pin, err);
+    int chosen = announced == 0 ? shared->host.port_first : announced;
+    PhoneTls* tls = phone_tls_open(shared->host.pair_file, chosen, backend, pin, err);
     if (!tls && announced == 0) {
-        for (int port = shared->host.port_first + 1; port <= shared->host.port_last && !tls; ++port)
+        for (int port = shared->host.port_first + 1; port <= shared->host.port_last && !tls; ++port) {
             tls = phone_tls_open(shared->host.pair_file, port, backend, pin, err);
+            if (tls)
+                chosen = port;
+        }
     }
     if (!tls) {
         server->stop();
@@ -795,7 +812,6 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             err = "could not prepare the phone listener";
         return false;
     }
-    const int chosen = announced == 0 ? shared->host.port_first : announced;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         impl_->server = server;
@@ -807,6 +823,13 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         impl_->watch = std::thread([this, shared, tls] {
             std::string applied;
             while (!impl_->watch_stop.load()) {
+                {
+                    std::lock_guard<std::mutex> lock(impl_->mu);
+                    if (impl_->pair_open && std::chrono::steady_clock::now() >= impl_->pair_expires) {
+                        impl_->pair_open = false;
+                        impl_->pair_secret.clear();
+                    }
+                }
                 const std::vector<std::string> addresses =
                     listen_addresses(shared->host, shared->store, impl_->pair_open);
                 std::string now;
@@ -816,16 +839,27 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                     std::string bind_err;
                     if (phone_tls_set_addresses(tls, addresses, bind_err)) {
                         applied = now;
+                        int shown = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(impl_->mu);
+                            shown = impl_->port;
+                        }
                         shared->note(false, std::string("[phone-vfs] listen")
                                                 + (addresses.empty() ? " none" : " " + now)
-                                                + "port=" + std::to_string(impl_->port));
+                                                + "port=" + std::to_string(shown));
                     } else {
                         if (!bind_err.empty())
                             shared->note(true, "[phone-vfs] " + bind_err);
-                        if (applied.empty() && impl_->port < shared->host.port_last) {
-                            ++impl_->port;
-                            phone_tls_use_port(tls, impl_->port);
+                        int next = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(impl_->mu);
+                            if (applied.empty() && impl_->port < shared->host.port_last) {
+                                ++impl_->port;
+                                next = impl_->port;
+                            }
                         }
+                        if (next > 0)
+                            phone_tls_use_port(tls, next);
                     }
                 }
                 for (int i = 0; i < 4 && !impl_->watch_stop.load(); ++i)

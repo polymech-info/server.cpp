@@ -333,16 +333,20 @@ bool write_text_file(const fs::path& path, const std::string& text, std::string&
         }
     }
     std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(tmp, path, ec);
-    }
-    if (ec) {
-        err = "could not replace " + wide_to_utf8(path.wstring());
+#if defined(_WIN32)
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         fs::remove(tmp, ec);
+        err = "could not replace " + wide_to_utf8(path.wstring());
         return false;
     }
+#else
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        err = "could not replace " + wide_to_utf8(path.wstring());
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -454,6 +458,15 @@ std::vector<AdapterIp> lan_ipv4()
             continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
             continue;
+        const std::wstring friendly = a->FriendlyName ? a->FriendlyName : L"";
+        auto named = [&](const wchar_t* needle) {
+            return !friendly.empty() && friendly.find(needle) != std::wstring::npos;
+        };
+        // Hyper-V, WSL, and the other virtual switches are not routes.
+        // Tailscale stays: its name does not match these, and 100.64/10 is a route.
+        if (named(L"vEthernet") || named(L"Hyper-V") || named(L"WSL")
+            || named(L"VirtualBox") || named(L"VMware") || named(L"Bluetooth"))
+            continue;
         for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
             if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
                 continue;
@@ -486,6 +499,11 @@ std::vector<AdapterIp> lan_ipv4()
     if (found.size() > 8)
         found.resize(8);
     return found;
+}
+
+bool recv_timeout(SOCKET sock, DWORD ms)
+{
+    return setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms)) == 0;
 }
 
 bool send_all(SOCKET s, const char* data, size_t n)
@@ -522,12 +540,41 @@ bool connect_upstream(const std::string& host, int port, SOCKET& out, std::strin
     }
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&nodelay), sizeof(nodelay));
-    if (connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
-        closesocket(s);
-        freeaddrinfo(res);
-        err = "HTTP listener is not accepting";
-        return false;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    const int connected = connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen));
+    if (connected != 0) {
+        const int wsa = WSAGetLastError();
+        if (wsa != WSAEWOULDBLOCK && wsa != WSAEINPROGRESS) {
+            closesocket(s);
+            freeaddrinfo(res);
+            err = "HTTP listener is not accepting";
+            return false;
+        }
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(s, &ready);
+        timeval wait{};
+        wait.tv_sec = 3;
+        if (select(0, nullptr, &ready, nullptr, &wait) <= 0) {
+            closesocket(s);
+            freeaddrinfo(res);
+            err = "HTTP listener is not accepting";
+            return false;
+        }
+        int soerr = 0;
+        int soerr_len = sizeof(soerr);
+        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soerr), &soerr_len);
+        if (soerr != 0) {
+            closesocket(s);
+            freeaddrinfo(res);
+            err = "HTTP listener is not accepting";
+            return false;
+        }
     }
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
+    recv_timeout(s, 300000);
     freeaddrinfo(res);
     out = s;
     return true;
@@ -571,6 +618,8 @@ public:
                 if (end == std::string::npos)
                     return buf_.size() <= 256;
                 size_t sz = 0;
+                if (end == 0)
+                    return false;
                 for (size_t i = 0; i < end; ++i) {
                     const char c = buf_[i];
                     if (c == ';')
@@ -584,8 +633,12 @@ public:
                         v = c - 'A' + 10;
                     else
                         return false;
+                    if (sz > (8u << 20) >> 4)
+                        return false;
                     sz = (sz << 4) + static_cast<size_t>(v);
                 }
+                if (sz > (8u << 20))
+                    return false;
                 upstream.append(buf_, 0, end + 2);
                 buf_.erase(0, end + 2);
                 chunk_left_ = sz;
@@ -647,9 +700,9 @@ private:
             }
             const auto colon = line.find(':');
             if (colon == std::string::npos)
-                continue;
+                return false;
             const std::string name = line.substr(0, colon);
-            if (ieq(name, k_hop_header) || ieq(name, k_peer_header))
+            if (ieq(name, k_hop_header) || ieq(name, k_peer_header) || ieq(name, "X-Tanit-Arrived"))
                 continue;
             out += line;
             out += "\r\n";
@@ -675,21 +728,30 @@ private:
             pos = std::min(head.size(), eol + 2);
             const auto colon = line.find(':');
             if (colon == std::string::npos)
-                continue;
+                return false;
             const std::string name = media::strutil::trim(line.substr(0, colon));
             const std::string value = media::strutil::trim(line.substr(colon + 1));
             if (ieq(name, "Content-Length")) {
-                has_len = true;
-                try {
-                    len = static_cast<size_t>(std::stoull(value));
-                } catch (...) {
+                if (value.empty() || value.size() > 10)
                     return false;
+                unsigned long long parsed = 0;
+                for (const char c : value) {
+                    if (c < '0' || c > '9')
+                        return false;
+                    parsed = parsed * 10u + static_cast<unsigned>(c - '0');
+                    if (parsed > (8u << 20))
+                        return false;
                 }
+                if (has_len && len != static_cast<size_t>(parsed))
+                    return false;
+                has_len = true;
+                len = static_cast<size_t>(parsed);
             } else if (ieq(name, "Transfer-Encoding")) {
                 std::string lower = value;
                 lower = media::strutil::lower_ascii(std::move(lower));
-                if (lower.find("chunked") != std::string::npos)
-                    chunked = true;
+                if (lower != "chunked")
+                    return false;
+                chunked = true;
             }
         }
         if (has_len && chunked)
@@ -765,6 +827,7 @@ bool tls_handshake(TlsServer& tls, CtxtHandle& ctx, SOCKET sock, std::vector<cha
     std::vector<char> incoming;
     bool have_ctx = false;
     extra.clear();
+    recv_timeout(sock, 10000);
     SecInvalidateHandle(&ctx);
     auto fail = [&]() {
         if (have_ctx)
@@ -801,19 +864,32 @@ bool tls_handshake(TlsServer& tls, CtxtHandle& ctx, SOCKET sock, std::vector<cha
             if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_NEEDED
                 || st == SEC_I_COMPLETE_AND_CONTINUE)
                 have_ctx = true;
+            if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                if (out_bufs[0].pvBuffer)
+                    FreeContextBuffer(out_bufs[0].pvBuffer);
+                break;
+            }
+            if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED && st != SEC_I_COMPLETE_NEEDED
+                && st != SEC_I_COMPLETE_AND_CONTINUE) {
+                if (out_bufs[0].pvBuffer)
+                    FreeContextBuffer(out_bufs[0].pvBuffer);
+                return fail();
+            }
+            if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                const SECURITY_STATUS done = CompleteAuthToken(&ctx, &out_desc);
+                if (done != SEC_E_OK) {
+                    if (out_bufs[0].pvBuffer)
+                        FreeContextBuffer(out_bufs[0].pvBuffer);
+                    return fail();
+                }
+            }
             if (out_bufs[0].cbBuffer && out_bufs[0].pvBuffer) {
                 const bool sent = send_all(sock, static_cast<char*>(out_bufs[0].pvBuffer), out_bufs[0].cbBuffer);
                 FreeContextBuffer(out_bufs[0].pvBuffer);
+                out_bufs[0].pvBuffer = nullptr;
                 if (!sent)
                     return fail();
             }
-            if (st == SEC_E_INCOMPLETE_MESSAGE)
-                break;
-            if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED && st != SEC_I_COMPLETE_NEEDED
-                && st != SEC_I_COMPLETE_AND_CONTINUE)
-                return fail();
-            if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE)
-                CompleteAuthToken(&ctx, &out_desc);
             std::vector<char> rest;
             if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer && in_bufs[1].pvBuffer)
                 rest.assign(static_cast<char*>(in_bufs[1].pvBuffer),
@@ -824,6 +900,7 @@ bool tls_handshake(TlsServer& tls, CtxtHandle& ctx, SOCKET sock, std::vector<cha
                 if (QueryContextAttributes(&ctx, SECPKG_ATTR_STREAM_SIZES, &tls.sizes) != SEC_E_OK
                     || tls.sizes.cbMaximumMessage == 0)
                     return fail();
+                recv_timeout(sock, 300000);
                 return true;
             }
             if (incoming.empty())
@@ -846,6 +923,7 @@ struct LanServiceImpl {
     bool prepared = false;
     bool listening = false;
     std::atomic<bool> stopping{false};
+    std::atomic<int> handshakes{0};
 
     std::string name;
     /// Stable label. Written once into identity.json. Not the fingerprint.
@@ -861,6 +939,10 @@ struct LanServiceImpl {
     std::string upstream_host;
     std::string hop;
     bool mdns_ok = false;
+    /// `node` or `agent`. Names the key in bound.json.
+    std::string slot;
+    std::string caps = "vfs";
+    bool pairable = true;
 
     PCCERT_CONTEXT cert = nullptr;
     HCERTSTORE store = nullptr;
@@ -1111,6 +1193,8 @@ bool make_certificate(LanServiceImpl& impl, bool is_rsa, std::string& err)
 
 bool acquire_tls_cred(LanServiceImpl& impl, std::string& err)
 {
+    if (impl.have_cred)
+        return true;
     SECURITY_STATUS last = SEC_E_INTERNAL_ERROR;
     auto try_acquire = [&](DWORD protocols) {
 #pragma warning(push)
@@ -1155,7 +1239,12 @@ bool reload_devices_unlocked(LanServiceImpl& impl, std::string& err)
     fs::file_time_type mtime{};
     if (exists)
         mtime = fs::last_write_time(impl.devices_path, ec);
-    if (impl.devices_loaded && (!exists || (!ec && mtime == impl.devices_mtime)))
+    if (impl.devices_loaded && !exists) {
+        impl.devices.clear();
+        impl.devices_loaded = true;
+        return true;
+    }
+    if (impl.devices_loaded && exists && !ec && mtime == impl.devices_mtime)
         return true;
     pm::lan::PairStore store(impl.devices_path, static_cast<std::size_t>(k_max_devices));
     std::string identity;
@@ -1183,18 +1272,6 @@ bool reload_devices_unlocked(LanServiceImpl& impl, std::string& err)
     }
     impl.devices = std::move(peers);
     impl.devices_mtime = mtime;
-    impl.devices_loaded = true;
-    impl.devices_saved = std::chrono::steady_clock::now();
-    return true;
-}
-
-bool store_devices_unlocked(LanServiceImpl& impl, std::string& err)
-{
-    pm::lan::PairStore store(impl.devices_path, static_cast<std::size_t>(k_max_devices));
-    if (!store.write(impl.fingerprint, impl.devices, err))
-        return false;
-    std::error_code ec;
-    impl.devices_mtime = fs::last_write_time(impl.devices_path, ec);
     impl.devices_loaded = true;
     impl.devices_saved = std::chrono::steady_clock::now();
     return true;
@@ -1234,6 +1311,19 @@ void reap_slots(LanServiceImpl& impl)
 
 void handle_client(LanServiceImpl* impl, SOCKET client, std::string peer)
 {
+    const int waiting = impl->handshakes.fetch_add(1);
+    if (waiting >= 8) {
+        impl->handshakes.fetch_sub(1);
+        return;
+    }
+    struct HandshakeHold {
+        LanServiceImpl* impl = nullptr;
+        ~HandshakeHold()
+        {
+            if (impl)
+                impl->handshakes.fetch_sub(1);
+        }
+    } hold{impl};
     BOOL nodelay = TRUE;
     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&nodelay), sizeof(nodelay));
     CtxtHandle ctx{};
@@ -1244,6 +1334,8 @@ void handle_client(LanServiceImpl* impl, SOCKET client, std::string peer)
     tls.have_cred = impl->have_cred;
     if (!tls_handshake(tls, ctx, client, extra))
         return;
+    hold.impl = nullptr;
+    impl->handshakes.fetch_sub(1);
 
     SOCKET upstream = INVALID_SOCKET;
     std::string connect_err;
@@ -1404,12 +1496,16 @@ bool register_mdns(LanServiceImpl& impl, std::string& err)
     pub.service_type = "_tanit._tcp";
     pub.host = impl.mdns_host;
     pub.port = impl.tls_port;
+    const std::string caps = impl.caps.empty() ? std::string("vfs") : impl.caps;
     pub.txt = {
         {"txtvers", "1"},
-        {"v", std::to_string(k_protocol_version)},
+        {"v", "2"},
+        {"id", impl.device_id},
         {"fp", impl.fingerprint},
         {"name", impl.name},
         {"role", "computer"},
+        {"caps", caps},
+        {"pair", impl.pairable ? "1" : "0"},
     };
     return impl.mdns.start(pub, err);
 }
@@ -1558,8 +1654,10 @@ bool Service::listen(const std::string& http_host, int http_port, int tls_port, 
         err = "could not open the LAN TLS socket";
         return false;
     }
-    BOOL reuse = TRUE;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&reuse), sizeof(reuse));
+    // Exclusive, so a second listener cannot share this port. SO_REUSEADDR
+    // lets both accept, and the two hop secrets then answer 400 and 401.
+    BOOL exclusive = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&exclusive), sizeof(exclusive));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<u_short>(tls_port));
@@ -1574,6 +1672,13 @@ bool Service::listen(const std::string& http_host, int http_port, int tls_port, 
         closesocket(ls);
         err = "could not listen on the LAN TLS port";
         return false;
+    }
+    sockaddr_in bound{};
+    int bound_len = sizeof(bound);
+    if (getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0) {
+        const int actual = ntohs(bound.sin_port);
+        if (actual > 0)
+            tls_port = actual;
     }
 
     impl_->listen_sock = ls;
@@ -1592,7 +1697,48 @@ bool Service::listen(const std::string& http_host, int http_port, int tls_port, 
         impl_->mdns_ok = true;
         logger::info("lan mdns: _tanit._tcp port " + std::to_string(tls_port));
     }
+    if (!impl_->slot.empty() && !impl_->identity_path.empty()) {
+        const fs::path path = impl_->identity_path.parent_path() / "bound.json";
+        nlohmann::json doc = nlohmann::json::object();
+        std::string existing;
+        if (read_text_file(path, existing)) {
+            const auto parsed = media::json::try_parse(existing);
+            if (parsed.is_object())
+                doc = parsed;
+        }
+        doc[impl_->slot + "_tls"] = impl_->tls_port;
+        std::string write_err;
+        (void)write_text_file(path, doc.dump(2), write_err);
+    }
     return true;
+}
+
+void Service::set_advertisement(const std::string& slot, const std::string& caps, bool pairable)
+{
+    if (!impl_)
+        return;
+    std::lock_guard lock(impl_->mu);
+    impl_->slot = slot;
+    if (!caps.empty())
+        impl_->caps = caps;
+    impl_->pairable = pairable;
+}
+
+int Service::last_bound_port(const std::string& slot) const
+{
+    if (!impl_ || slot.empty() || impl_->identity_path.empty())
+        return 0;
+    std::string text;
+    if (!read_text_file(impl_->identity_path.parent_path() / "bound.json", text))
+        return 0;
+    const auto doc = media::json::try_parse(text);
+    if (!doc.is_object())
+        return 0;
+    const std::string key = slot + "_tls";
+    if (!doc.contains(key) || !doc[key].is_number_integer())
+        return 0;
+    const int port = doc[key].get<int>();
+    return port > 0 && port <= 65535 ? port : 0;
 }
 
 void Service::stop()
@@ -1638,13 +1784,17 @@ PublicInfo Service::info() const
     if (!impl_)
         return out;
     std::lock_guard lock(impl_->mu);
+    if (impl_->ticket.open && std::chrono::steady_clock::now() >= impl_->ticket.expires) {
+        impl_->ticket.open = false;
+        impl_->ticket.secret.clear();
+        delete_qr_image(*impl_);
+    }
     out.name = impl_->name;
     out.id = impl_->device_id;
     out.fingerprint = impl_->fingerprint;
     out.fingerprint_colon = impl_->fingerprint_colon;
     out.tls_port = impl_->tls_port;
-    out.pairing_open = impl_->ticket.open
-                       && std::chrono::steady_clock::now() < impl_->ticket.expires;
+    out.pairing_open = impl_->ticket.open;
     out.mdns = impl_->mdns_ok;
     out.addresses = impl_->addresses;
     return out;
@@ -1756,7 +1906,8 @@ std::string Service::reveal_qr(const PairingTicket& ticket, bool open_window)
 PairError Service::complete_pairing(const std::string& secret, const std::string& device_id,
                                     const std::string& device_name,
                                     const std::vector<std::string>& requested_scopes,
-                                    const std::string& peer_tls_fp, PairGrant& out, std::string& err)
+                                    const std::string& peer_tls_fp, const std::string& listen_url,
+                                    const std::string& return_token, PairGrant& out, std::string& err)
 {
     err.clear();
     out = {};
@@ -1793,14 +1944,24 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
                 err = "the peer certificate pin is not valid";
                 return PairError::Rejected;
             }
+            const bool mutual = !listen_url.empty() || !return_token.empty();
+            if (mutual && (!pm::lan::pair_listen_url(listen_url) || !pm::lan::pair_return_token(return_token)
+                           || !pin_ok(peer_tls_fp))) {
+                err = "the return address is not valid";
+                return PairError::Rejected;
+            }
+            std::string sealed_return;
+            if (mutual) {
+                pm::node::install_desktop_peer_book_defaults();
+                std::string seal_err;
+                if (!pm::node::seal_dial_token(return_token, sealed_return, seal_err)) {
+                    err = "could not store the return token";
+                    return PairError::Rejected;
+                }
+            }
             const auto granted = scope_intersection(impl_->ticket.scopes, requested_scopes);
             if (granted.empty()) {
                 err = "the peer requested scopes this device did not offer";
-                return PairError::Rejected;
-            }
-            std::string load_err;
-            if (!reload_devices_unlocked(*impl_, load_err)) {
-                err = load_err.empty() ? "could not load paired devices" : load_err;
                 return PairError::Rejected;
             }
             std::string id = device_id;
@@ -1812,74 +1973,22 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
                 }
                 id = "dev-" + media::strutil::to_hex(raw, sizeof(raw));
             }
-            bool replaced = false;
-            for (const auto& d : impl_->devices) {
-                if (d.id == id)
-                    replaced = true;
-            }
-            if (!replaced && static_cast<int>(impl_->devices.size()) >= k_max_devices) {
-                err = "too many paired devices; revoke one first";
-                return PairError::Rejected;
-            }
-            std::uint8_t token_raw[32];
-            if (!random_bytes(token_raw, sizeof(token_raw))) {
-                err = "could not generate a device token";
-                return PairError::Rejected;
-            }
-            const std::string token = "tn1_" + b64url(token_raw, sizeof(token_raw));
-            std::string hash;
-            if (!sha256_hex(reinterpret_cast<const std::uint8_t*>(token.data()), token.size(), hash)) {
-                err = "could not store the device token";
-                return PairError::Rejected;
-            }
+            // One row, one write. The cached vector is reloaded afterwards so a
+            // grant edited while this window was open is not written back.
+            pm::lan::PairStore store(impl_->devices_path, static_cast<std::size_t>(k_max_devices));
             pm::lan::Peer device;
-            device.id = id;
-            device.name = clean_text(device_name, 80);
-            if (device.name.empty())
-                device.name = "peer";
-            device.token_sha256 = hash;
-            device.trust = pm::lan::Trust::Paired;
-            device.created = iso_now();
-            device.last_seen = device.created;
-            // The ticket intersection only decides that this confirm is allowed.
-            // The stored grant stays off. Settings is what turns a grant on.
-            // A second confirm of the same id replaces that grant and moves
-            // the revision, so a peer keeping an older document applies this one.
-            pm::lan::Grant previous;
-            bool updated = false;
-            for (const auto& d : impl_->devices) {
-                if (d.id != id)
-                    continue;
-                device.created = d.created.empty() ? device.created : d.created;
-                device.urls = d.urls;
-                device.dial_token = d.dial_token;
-                device.tls_fp = pin_ok(peer_tls_fp) ? peer_tls_fp : d.tls_fp;
-                device.peer_fp = d.peer_fp;
-                previous = d.allow_peer;
-                updated = true;
-                break;
-            }
-            // Every capability revision follows the replaced row's.
-            if (updated)
-                pm::lan::grant_succeed(device.allow_peer, previous);
-            if (updated) {
-                for (auto& d : impl_->devices) {
-                    if (d.id == id) {
-                        d = device;
-                        break;
-                    }
-                }
-            } else {
-                if (pin_ok(peer_tls_fp))
-                    device.tls_fp = peer_tls_fp;
-                impl_->devices.push_back(device);
-            }
+            std::string token;
             std::string save_err;
-            if (!store_devices_unlocked(*impl_, save_err)) {
+            const std::vector<std::string> urls =
+                mutual ? std::vector<std::string>{listen_url} : std::vector<std::string>{};
+            const std::string name = clean_text(device_name, 80);
+            if (!store.confirm_pair(id, name.empty() ? "peer" : name, pin_ok(peer_tls_fp) ? peer_tls_fp : "",
+                                    urls, sealed_return, token, device, save_err)) {
                 err = save_err.empty() ? "could not save the paired device" : save_err;
                 return PairError::Rejected;
             }
-            pm::node::sessions_cancel(id, "");
+            std::string load_err;
+            (void)reload_devices_unlocked(*impl_, load_err);
             impl_->ticket.open = false;
             impl_->ticket.secret.clear();
             delete_qr_image(*impl_);
@@ -1901,6 +2010,56 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
     return PairError::Rejected;
 }
 
+void fill_device_auth(const pm::lan::Peer& d, DeviceAuth& out)
+{
+    out.id = d.id;
+    out.credential = d.token_sha256;
+    out.name = d.name;
+    out.scopes = pm::lan::grant_scopes(d.allow_peer);
+    out.write = pm::lan::grant_authorize(d.allow_peer, pm::lan::k_cap_vfs, "write", "")
+                    == pm::lan::Decision::Allow
+                || pm::lan::mesh_consent_ticket_allows(d.id, pm::lan::k_cap_vfs, "write", "",
+                                                      d.allow_peer.vfs_revision);
+    out.revision = d.allow_peer.revision;
+    const pm::lan::ResourcePolicy mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs);
+    if (mounts == pm::lan::ResourcePolicy::Invalid) {
+        out.mount_allowed = [](std::string_view) { return false; };
+    } else if (mounts == pm::lan::ResourcePolicy::Restricted) {
+        out.mount_allowed = [grant = d.allow_peer](std::string_view mount) {
+            return pm::lan::grant_resource_allowed(grant, pm::lan::k_cap_vfs, "mount:" + std::string(mount));
+        };
+    }
+}
+
+bool scope_capability(std::string_view scope, const char*& capability, const char*& operation)
+{
+    operation = "start";
+    if (scope == "files") {
+        capability = pm::lan::k_cap_vfs;
+        operation = "read";
+    } else if (scope == "audio") {
+        capability = pm::lan::k_cap_audio_capture;
+    } else if (scope == "video") {
+        capability = pm::lan::k_cap_video_capture;
+    } else if (scope == "chat") {
+        capability = pm::lan::k_cap_chat_turn;
+        operation = "turn";
+    } else if (scope == "tools") {
+        capability = pm::lan::k_cap_tools_call;
+        operation = "call";
+    } else if (scope == "search") {
+        capability = pm::lan::k_cap_search;
+        operation = "query";
+    } else if (scope == "search.content") {
+        capability = pm::lan::k_cap_search;
+        operation = "read";
+    } else {
+        capability = nullptr;
+        return false;
+    }
+    return true;
+}
+
 bool Service::authorize(const std::string& token, DeviceAuth& out)
 {
     return authorize(token, out, {});
@@ -1914,79 +2073,115 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
     std::string hash;
     if (!sha256_hex(reinterpret_cast<const std::uint8_t*>(token.data()), token.size(), hash))
         return false;
+    const std::string scope = need_scope.empty() ? std::string("files") : std::string(need_scope);
+    const char* capability = nullptr;
+    const char* operation = "start";
+    scope_capability(scope, capability, operation);
+
+    pm::lan::Peer snapshot;
+    fs::path devices_path;
+    {
+        std::unique_lock lock(impl_->mu);
+        std::string err;
+        if (!reload_devices_unlocked(*impl_, err))
+            return false;
+        pm::lan::Peer* found = nullptr;
+        for (auto& d : impl_->devices) {
+            if (d.trust == pm::lan::Trust::Paired && constant_time_equal(hash, d.token_sha256)) {
+                found = &d;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+        found->last_seen = iso_now();
+        const auto scopes = pm::lan::grant_scopes(found->allow_peer);
+        const bool already = !capability || std::find(scopes.begin(), scopes.end(), scope) != scopes.end();
+        const bool asking = capability && !already
+                            && pm::lan::grant_authorize(found->allow_peer, capability, operation, "")
+                                   == pm::lan::Decision::Ask
+                            && !pm::lan::mesh_consent_ticket_allows(
+                                found->id, capability, operation, "",
+                                pm::lan::grant_capability_revision(found->allow_peer, capability));
+        if (!asking) {
+            fill_device_auth(*found, out);
+            if (capability
+                && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end()
+                && pm::lan::mesh_consent_ticket_allows(
+                    found->id, capability, operation, "",
+                    pm::lan::grant_capability_revision(found->allow_peer, capability)))
+                out.scopes.push_back(scope);
+            return true;
+        }
+        snapshot = *found;
+        devices_path = impl_->devices_path;
+    }
+
+    pm::lan::PairStore store(devices_path, static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer edited = snapshot;
+    const pm::lan::Decision decision =
+        pm::lan::authorize_peer(&store, edited, capability, operation, "");
+
     std::lock_guard lock(impl_->mu);
+    impl_->devices_loaded = false;
     std::string err;
     if (!reload_devices_unlocked(*impl_, err))
         return false;
     for (auto& d : impl_->devices) {
-        if (d.trust != pm::lan::Trust::Paired || !constant_time_equal(hash, d.token_sha256))
+        if (d.id != snapshot.id)
             continue;
+        if (d.trust != pm::lan::Trust::Paired || !constant_time_equal(hash, d.token_sha256))
+            return false;
         d.last_seen = iso_now();
-        const auto now = std::chrono::steady_clock::now();
-        if (now - impl_->devices_saved > std::chrono::seconds(60)) {
-            std::string save_err;
-            (void)store_devices_unlocked(*impl_, save_err);
-        }
-        out.id = d.id;
-        out.name = d.name;
-        out.scopes = pm::lan::grant_scopes(d.allow_peer);
-        // `ask` → ConsentDlg (or installed prompt). Only the needed scope is
-        // prompted so an audio call does not also ask for folders.
-        // authorize() with no scope still resolves vfs ask (folder routes).
-        const std::string scope = need_scope.empty() ? std::string("files") : std::string(need_scope);
-        const char* capability = nullptr;
-        const char* operation = "start";
-        if (scope == "files") {
-            capability = pm::lan::k_cap_vfs;
-            operation = "read";
-        } else if (scope == "audio") {
-            capability = pm::lan::k_cap_audio_capture;
-        } else if (scope == "video") {
-            capability = pm::lan::k_cap_video_capture;
-        } else if (scope == "chat") {
-            capability = pm::lan::k_cap_chat_turn;
-            operation = "turn";
-        } else if (scope == "tools") {
-            capability = pm::lan::k_cap_tools_call;
-            operation = "call";
-        } else if (scope == "search") {
-            capability = pm::lan::k_cap_search;
-            operation = "query";
-        } else if (scope == "search.content") {
-            capability = pm::lan::k_cap_search;
-            operation = "read";
-        }
-        if (capability && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end()) {
-            pm::lan::PairStore store(impl_->devices_path, static_cast<std::size_t>(k_max_devices));
-            const int revision = pm::lan::grant_capability_revision(d.allow_peer, capability);
-            if (pm::lan::authorize_peer(&store, d, capability, operation, "")
-                == pm::lan::Decision::Allow) {
-                for (auto& row : impl_->devices) {
-                    if (row.id == d.id) {
-                        row = d;
-                        break;
-                    }
-                }
-                out.scopes = pm::lan::grant_scopes(d.allow_peer);
-                if (std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end())
-                    out.scopes.push_back(scope);
-            } else if (pm::lan::mesh_consent_ticket_allows(d.id, capability, operation, "",
-                                                           revision)) {
-                out.scopes.push_back(scope);
-            }
-        }
-        out.write = pm::lan::grant_authorize(d.allow_peer, pm::lan::k_cap_vfs, "write", "")
-                        == pm::lan::Decision::Allow
-                    || pm::lan::mesh_consent_ticket_allows(d.id, pm::lan::k_cap_vfs, "write", "",
-                                                          d.allow_peer.vfs_revision);
-        out.revision = d.allow_peer.revision;
-        if (!pm::lan::grant_resources(d.allow_peer, pm::lan::k_cap_vfs).empty()) {
-            out.mount_allowed = [grant = d.allow_peer](std::string_view mount) {
-                return pm::lan::grant_resource_allowed(grant, pm::lan::k_cap_vfs,
-                                                       "mount:" + std::string(mount));
-            };
-        }
+        fill_device_auth(d, out);
+        const int revision = pm::lan::grant_capability_revision(d.allow_peer, capability);
+        const bool still = pm::lan::grant_authorize(d.allow_peer, capability, operation, "")
+                               == pm::lan::Decision::Allow
+                           || pm::lan::mesh_consent_ticket_allows(d.id, capability, operation, "", revision);
+        if (decision == pm::lan::Decision::Allow && still
+            && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end())
+            out.scopes.push_back(scope);
         return true;
+    }
+    return false;
+}
+
+bool Service::grant_current(const std::string& id, const std::string& token_sha256, int revision)
+{
+    if (!impl_ || id.empty() || token_sha256.empty())
+        return false;
+    std::lock_guard lock(impl_->mu);
+    std::string err;
+    if (!reload_devices_unlocked(*impl_, err))
+        return false;
+    for (const auto& d : impl_->devices) {
+        if (d.id != id)
+            continue;
+        return d.trust == pm::lan::Trust::Paired && d.token_sha256 == token_sha256
+               && d.allow_peer.revision == revision;
+    }
+    return false;
+}
+
+bool Service::vfs_mount_ok(const std::string& id, std::string_view mount)
+{
+    if (!impl_ || id.empty() || mount.empty())
+        return false;
+    std::lock_guard lock(impl_->mu);
+    std::string err;
+    if (!reload_devices_unlocked(*impl_, err))
+        return false;
+    for (const auto& d : impl_->devices) {
+        if (d.id != id || d.trust != pm::lan::Trust::Paired)
+            continue;
+        const pm::lan::ResourcePolicy policy =
+            pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs);
+        if (policy == pm::lan::ResourcePolicy::Invalid)
+            return false;
+        if (policy == pm::lan::ResourcePolicy::Unrestricted)
+            return true;
+        return pm::lan::grant_resource_allowed(d.allow_peer, pm::lan::k_cap_vfs,
+                                               "mount:" + std::string(mount));
     }
     return false;
 }
@@ -2153,6 +2348,32 @@ bool self_lan_id(std::string& id, std::string& pin, std::string& name, std::stri
     return true;
 }
 
+/// The address a peer can dial back to this node. Loopback is not one.
+std::string self_listen_url()
+{
+    std::string err;
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return {};
+    std::string text;
+    if (!read_text_file(dir / "bound.json", text))
+        return {};
+    const auto doc = media::json::try_parse(text);
+    if (!doc.is_object() || !doc.contains("node_tls") || !doc["node_tls"].is_number_integer())
+        return {};
+    const int port = doc["node_tls"].get<int>();
+    if (port < 1 || port > 65535)
+        return {};
+    for (const auto& ip : lan_ipv4()) {
+        if (ip.text.empty() || ip.text == "127.0.0.1" || ip.rank >= 9)
+            continue;
+        const std::string url = "https://" + ip.text + ":" + std::to_string(port);
+        if (pm::lan::pair_listen_url(url))
+            return url;
+    }
+    return {};
+}
+
 } // namespace
 
 bool discover_lan_peers(std::vector<LanSight>& out, std::string& err)
@@ -2173,38 +2394,106 @@ bool discover_lan_peers(std::vector<LanSight>& out, std::string& err)
     return true;
 }
 
+bool query_once(const std::string& query, const std::string& key, std::string& value, bool required)
+{
+    const std::string token = key + "=";
+    int found = 0;
+    std::size_t at = 0;
+    while (at < query.size()) {
+        const bool boundary = at == 0 || query[at - 1] == '&';
+        if (boundary && query.compare(at, token.size(), token) == 0) {
+            ++found;
+            const std::size_t start = at + token.size();
+            const std::size_t end = query.find('&', start);
+            value = query.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        }
+        const std::size_t next = query.find('&', at);
+        if (next == std::string::npos)
+            break;
+        at = next + 1;
+    }
+    return required ? found == 1 : found <= 1;
+}
+
+bool known_pair_key(std::string_view key)
+{
+    return key == "v" || key == "host" || key == "port" || key == "fp" || key == "secret" || key == "name";
+}
+
 bool accept_pairing_link(const std::string& link, std::string& err)
 {
     err.clear();
-    if (link.compare(0, 12, "tanit://pair") != 0) {
+    if (link.compare(0, 13, "tanit://pair?") != 0 || link.find('#') != std::string::npos
+        || link.find(' ') != std::string::npos) {
         err = "This pairing link is not valid";
         return false;
     }
-    const std::size_t qpos = link.find('?');
-    if (qpos == std::string::npos) {
+    const std::string query = link.substr(13);
+    std::size_t at = 0;
+    while (at < query.size()) {
+        const std::size_t end = query.find('&', at);
+        const std::string part = query.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        const std::size_t eq = part.find('=');
+        if (eq == std::string::npos || eq == 0 || !known_pair_key(part.substr(0, eq))) {
+            err = "This pairing link is not valid";
+            return false;
+        }
+        if (end == std::string::npos)
+            break;
+        at = end + 1;
+    }
+    std::string version;
+    std::string host_raw;
+    std::string port_raw;
+    std::string pin;
+    std::string secret;
+    std::string name_raw;
+    if (!query_once(query, "v", version, true) || version != "1") {
+        err = version == "1" ? "This pairing link is not valid" : "This pairing link is not supported";
+        return false;
+    }
+    if (!query_once(query, "host", host_raw, true) || !query_once(query, "port", port_raw, true)
+        || !query_once(query, "fp", pin, true) || !query_once(query, "secret", secret, true)
+        || !query_once(query, "name", name_raw, false)) {
         err = "This pairing link is not valid";
         return false;
     }
-    const std::string query = link.substr(qpos + 1);
-    if (query_param(query, "v") != "1") {
-        err = "This pairing link is not supported";
+    const std::string host = query_unquote(host_raw);
+    int port = 0;
+    if (port_raw.empty() || port_raw.size() > 5) {
+        err = "This pairing link is not valid";
         return false;
     }
-    const std::string host = query_unquote(query_param(query, "host"));
-    const int port = std::atoi(query_param(query, "port").c_str());
-    std::string pin = query_param(query, "fp");
+    for (char c : port_raw) {
+        if (c < '0' || c > '9') {
+            err = "This pairing link is not valid";
+            return false;
+        }
+        port = port * 10 + (c - '0');
+    }
     pin.erase(std::remove(pin.begin(), pin.end(), ':'), pin.end());
+    bool pin_hex = pin.size() == 64;
     for (char& c : pin) {
+        if (!pin_hex)
+            break;
         if (c >= 'A' && c <= 'F')
             c = static_cast<char>(c - 'A' + 'a');
+        pin_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     }
-    const std::string secret = query_param(query, "secret");
-    std::string peer_name = query_unquote(query_param(query, "name"));
-    if (host.empty() || host.find(' ') != std::string::npos || port < 1 || port > 65535
-        || pin.size() != 64 || secret.compare(0, 4, "tp1_") != 0) {
+    bool secret_ok = secret.size() >= 8 && secret.size() <= 80 && secret.compare(0, 4, "tp1_") == 0;
+    for (unsigned char c : secret) {
+        if (!secret_ok)
+            break;
+        secret_ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+                    || c == '-' || c == '.';
+    }
+    if (host.empty() || host.size() > 253 || host.find('@') != std::string::npos
+        || host.find('/') != std::string::npos || host.find('\\') != std::string::npos
+        || host.find(':') != std::string::npos || port < 1 || port > 65535 || !pin_hex || !secret_ok) {
         err = "This pairing link is not valid";
         return false;
     }
+    std::string peer_name = query_unquote(name_raw);
     if (peer_name.empty())
         peer_name = host;
     std::string self_id;
@@ -2216,7 +2505,7 @@ bool accept_pairing_link(const std::string& link, std::string& err)
     std::string peer_id;
     long http = 0;
     return pm::vfs::peer::pair_with(base, pin, self_id, self_name, self_pin, secret, peer_id, http, err,
-                                    peer_name);
+                                    peer_name, self_listen_url());
 }
 
 bool list_paired_devices(std::string& text, std::string& err)
