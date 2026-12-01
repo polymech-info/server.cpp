@@ -1,5 +1,7 @@
 #include "lan/tanit_lan.hpp"
 
+#include <nlohmann/json.hpp>
+
 namespace media_cli::lan {
 
 namespace {
@@ -48,7 +50,21 @@ PairError Service::complete_pairing(const std::string&, const std::string&, cons
 bool Service::authorize(const std::string&, DeviceAuth&) { return false; }
 bool Service::grant_current(const std::string&, const std::string&, int) { return false; }
 bool Service::vfs_mount_ok(const std::string&, std::string_view) { return false; }
-bool Service::authorize(const std::string&, DeviceAuth&, std::string_view) { return false; }
+bool Service::authorize(const std::string&, DeviceAuth&, std::string_view, std::string_view,
+                        std::string_view)
+{
+    return false;
+}
+
+bool read_installation_identity(const std::filesystem::path&, std::string& id, std::string& fingerprint,
+                                std::string& created, std::string& err)
+{
+    id.clear();
+    fingerprint.clear();
+    created.clear();
+    err = k_unsupported;
+    return false;
+}
 std::vector<DeviceInfo> Service::devices() { return {}; }
 bool Service::revoke(const std::string&, std::string& err)
 {
@@ -95,6 +111,16 @@ bool discover_lan_peers(std::vector<LanSight>&, std::string& err)
     return false;
 }
 bool accept_pairing_link(const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool submit_pair_edit(const std::string&, const std::string&, std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool owner_pair_edit(const std::string&, std::string&, std::string& err)
 {
     err = k_unsupported;
     return false;

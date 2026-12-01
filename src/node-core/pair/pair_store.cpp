@@ -186,45 +186,101 @@ bool resource_matches(std::string_view pattern, std::string_view resource) noexc
     return pattern == resource;
 }
 
-/// A capability object: its unmodelled members, then `revision` and `level`.
-nlohmann::json capability_json(const Grant& grant, const char* id, int revision, const char* level)
+/// True when a setter may replace this capability. More than one rule is a
+/// policy the scalar editors cannot represent, so they refuse and write nothing.
+bool rules_editable(const Grant& grant, const char* id, std::string& err)
 {
-    nlohmann::json out = nlohmann::json::object();
-    const auto extra = grant.capability_extra.find(id);
-    if (extra != grant.capability_extra.end() && extra->second.is_object())
-        out = extra->second;
-    out["revision"] = (std::max)(1, revision);
-    out["level"] = level;
-    return out;
+    const auto found = grant.capability_extra.find(id);
+    if (found == grant.capability_extra.end() || !found->second.is_object()
+        || !found->second.contains("rules") || !found->second["rules"].is_array()
+        || found->second["rules"].size() <= 1)
+        return true;
+    err = "this capability has more than one rule";
+    return false;
 }
 
-/// Reads `revision` and `level` of a known capability. The remaining members
-/// go to @p extra unchanged.
-bool read_capability(const nlohmann::json& node, int& revision, std::string& level,
-                     nlohmann::json& extra, std::string& err)
+/// One rule in `capability_extra`. A later edit replaces that capability's rules.
+void store_rule(Grant& grant, const char* id, const char* level, const std::vector<std::string>* networks,
+                std::string_view resource = {})
 {
-    revision = 1;
-    level.clear();
-    extra = nlohmann::json::object();
-    if (!node.is_object()) {
+    nlohmann::json rule = {{"level", level}};
+    if (!resource.empty())
+        rule["resources"] = nlohmann::json::array({std::string(resource)});
+    if (networks && !networks->empty())
+        rule["conditions"] = {{"networks", *networks}};
+    const auto found = grant.capability_extra.find(id);
+    if (resource.empty() && found != grant.capability_extra.end() && found->second.is_object()
+        && found->second.contains("rules") && found->second["rules"].is_array()
+        && found->second["rules"].size() == 1 && found->second["rules"][0].is_object()
+        && found->second["rules"][0].contains("resources"))
+        rule["resources"] = found->second["rules"][0]["resources"];
+    grant.capability_extra[id] = {{"rules", nlohmann::json::array({std::move(rule)})}};
+}
+
+nlohmann::json emit_capability(const Grant& grant, const char* id, int revision, const char* level,
+                               const std::vector<std::string>* networks)
+{
+    nlohmann::json rules;
+    const auto extra = grant.capability_extra.find(id);
+    if (extra != grant.capability_extra.end() && extra->second.is_object() && extra->second.contains("rules")
+        && extra->second["rules"].is_array())
+        rules = extra->second["rules"];
+    else {
+        nlohmann::json rule = {{"level", level}};
+        if (networks && !networks->empty())
+            rule["conditions"] = {{"networks", *networks}};
+        rules = nlohmann::json::array({std::move(rule)});
+    }
+    return {{"revision", (std::max)(1, revision)}, {"rules", std::move(rules)}};
+}
+
+bool rules_valid(const nlohmann::json& rules, std::string& err)
+{
+    if (!rules.is_array() || rules.empty()) {
         err = "the pair file is not valid";
         return false;
     }
-    for (auto it = node.begin(); it != node.end(); ++it) {
-        if (it.key() == "revision") {
-            if (!it.value().is_number_integer()) {
+    for (const auto& rule : rules) {
+        if (!rule.is_object() || !rule.contains("level") || !rule["level"].is_string()
+            || rule["level"].get<std::string>().empty() || rule["level"] == "on") {
+            err = "the pair file is not valid";
+            return false;
+        }
+        for (auto key = rule.begin(); key != rule.end(); ++key) {
+            if (key.key() != "level" && key.key() != "resources" && key.key() != "conditions") {
                 err = "the pair file is not valid";
                 return false;
             }
-            revision = (std::max)(1, it.value().get<int>());
-        } else if (it.key() == "level") {
-            if (!it.value().is_string()) {
+        }
+        if (rule.contains("resources")) {
+            if (!rule["resources"].is_array()) {
                 err = "the pair file is not valid";
                 return false;
             }
-            level = it.value().get<std::string>();
-        } else {
-            extra[it.key()] = it.value();
+            for (const auto& item : rule["resources"]) {
+                if (!item.is_string() || item.get<std::string>().empty()) {
+                    err = "the pair file is not valid";
+                    return false;
+                }
+            }
+        }
+        if (!rule.contains("conditions"))
+            continue;
+        if (!rule["conditions"].is_object()) {
+            err = "the pair file is not valid";
+            return false;
+        }
+        for (auto it = rule["conditions"].begin(); it != rule["conditions"].end(); ++it) {
+            if (it.key() != "networks" || !it.value().is_array()) {
+                err = "the pair file is not valid";
+                return false;
+            }
+            for (const auto& row : it.value()) {
+                if (!row.is_string() || !cidr_valid(row.get<std::string>())) {
+                    err = "the pair file is not valid";
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -245,12 +301,6 @@ bool read_switch_level(const std::string& level, std::string& out, std::string& 
     }
     err = "the pair file is not valid";
     return false;
-}
-
-void keep_extra(Grant& grant, const char* id, nlohmann::json extra)
-{
-    if (extra.is_object() && !extra.empty())
-        grant.capability_extra[id] = std::move(extra);
 }
 
 std::string text_of(const nlohmann::json& row, const char* key)
@@ -358,13 +408,9 @@ bool read_doc(const std::filesystem::path& file, std::string& identity, std::vec
     int version = 0;
     if (doc.contains("version") && doc["version"].is_number_integer())
         version = doc["version"].get<int>();
-    if (version == 1 || version == 2) {
+    if (version != 4) {
         err = "the pair file is version " + std::to_string(version)
-              + "; only version 3 is supported. Delete it and pair the devices again";
-        return false;
-    }
-    if (version != 3) {
-        err = "the pair file is not valid";
+              + "; only version 4 is supported. Delete it and pair the devices again";
         return false;
     }
     if (doc.contains("identity") && doc["identity"].is_string())
@@ -446,7 +492,7 @@ bool write_doc(const std::filesystem::path& file, std::string_view identity,
     std::filesystem::path bak = file;
     bak += ".bak";
     const std::string body =
-        nlohmann::json{{"version", 3}, {"identity", std::string(identity)}, {"devices", std::move(devices)}}
+        nlohmann::json{{"version", 4}, {"identity", std::string(identity)}, {"devices", std::move(devices)}}
             .dump(2);
 #if defined(_WIN32)
     FILE* fp = _wfopen(tmp.c_str(), L"wb");
@@ -755,6 +801,20 @@ bool network_granted(const Grant& grant, std::string_view local_ipv4) noexcept
     for (const auto& cidr : grant.networks)
         if (cidr_contains(cidr, local_ipv4))
             return true;
+    const auto found = grant.capability_extra.find(std::string(k_cap_vfs));
+    if (found == grant.capability_extra.end() || !found->second.is_object()
+        || !found->second.contains("rules") || !found->second["rules"].is_array())
+        return false;
+    for (const auto& rule : found->second["rules"]) {
+        if (!rule.is_object() || !rule.contains("conditions") || !rule["conditions"].is_object()
+            || !rule["conditions"].contains("networks") || !rule["conditions"]["networks"].is_array())
+            continue;
+        for (const auto& row : rule["conditions"]["networks"]) {
+            const auto* cidr = row.get_ptr<const std::string*>();
+            if (cidr && cidr_contains(*cidr, local_ipv4))
+                return true;
+        }
+    }
     return false;
 }
 
@@ -850,9 +910,43 @@ bool capability_reserved(std::string_view id) noexcept
            id == k_cap_speech_stt || id == k_cap_speech_tts || id == k_cap_host_open;
 }
 
+bool grant_has_rules(const Grant& grant, std::string_view capability) noexcept
+{
+    const auto found = grant.capability_extra.find(std::string(capability));
+    return found != grant.capability_extra.end() && found->second.is_object()
+           && found->second.contains("rules") && found->second["rules"].is_array();
+}
+
 ResourcePolicy grant_resource_policy(const Grant& grant, std::string_view capability) noexcept
 {
     const auto found = grant.capability_extra.find(std::string(capability));
+    if (found != grant.capability_extra.end() && found->second.is_object()
+        && found->second.contains("rules")) {
+        const auto& rules = found->second["rules"];
+        if (!rules.is_array())
+            return ResourcePolicy::Invalid;
+        bool unrestricted = false;
+        bool restricted = false;
+        for (const auto& rule : rules) {
+            if (!rule.is_object())
+                return ResourcePolicy::Invalid;
+            if (!rule.contains("resources")) {
+                unrestricted = true;
+                continue;
+            }
+            const auto& resources = rule["resources"];
+            if (!resources.is_array())
+                return ResourcePolicy::Invalid;
+            for (const auto& item : resources) {
+                if (!item.is_string() || item.get<std::string>().empty())
+                    return ResourcePolicy::Invalid;
+            }
+            restricted = true;
+        }
+        if (unrestricted)
+            return ResourcePolicy::Unrestricted;
+        return restricted ? ResourcePolicy::Restricted : ResourcePolicy::Invalid;
+    }
     if (found == grant.capability_extra.end() || !found->second.is_object()
         || !found->second.contains("resources"))
         return ResourcePolicy::Unrestricted;
@@ -873,9 +967,26 @@ std::vector<std::string> grant_resources(const Grant& grant, std::string_view ca
     std::vector<std::string> out;
     if (grant_resource_policy(grant, capability) != ResourcePolicy::Restricted)
         return out;
-    const auto& node = grant.capability_extra.find(std::string(capability))->second["resources"];
-    for (const auto& item : node)
-        out.push_back(item.get<std::string>());
+    const auto found = grant.capability_extra.find(std::string(capability));
+    if (found == grant.capability_extra.end() || !found->second.is_object())
+        return out;
+    if (found->second.contains("rules") && found->second["rules"].is_array()) {
+        for (const auto& rule : found->second["rules"]) {
+            if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+                continue;
+            for (const auto& item : rule["resources"]) {
+                if (item.is_string() && !item.get<std::string>().empty())
+                    out.push_back(item.get<std::string>());
+            }
+        }
+        return out;
+    }
+    if (!found->second.contains("resources") || !found->second["resources"].is_array())
+        return out;
+    for (const auto& item : found->second["resources"]) {
+        if (item.is_string())
+            out.push_back(item.get<std::string>());
+    }
     return out;
 }
 
@@ -886,6 +997,25 @@ bool grant_resource_allowed(const Grant& grant, std::string_view capability, std
         return false;
     if (policy == ResourcePolicy::Unrestricted || resource.empty())
         return true;
+    if (grant_has_rules(grant, capability)) {
+        const auto& rules = grant.capability_extra.find(std::string(capability))->second["rules"];
+        for (const auto& rule : rules) {
+            if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+                continue;
+            for (const auto& item : rule["resources"]) {
+                if (!item.is_string())
+                    continue;
+                const auto entry = item.get<std::string>();
+                if (resource_matches(entry, resource))
+                    return true;
+                constexpr std::string_view mount_prefix = "mount:";
+                if (capability == k_cap_vfs && resource.substr(0, mount_prefix.size()) == mount_prefix
+                    && resource_matches(entry, resource.substr(mount_prefix.size())))
+                    return true;
+            }
+        }
+        return false;
+    }
     const auto resources = grant_resources(grant, capability);
     // A vfs entry may name the mount bare (`photos`) or as `mount:photos`.
     constexpr std::string_view mount_prefix = "mount:";
@@ -899,52 +1029,108 @@ bool grant_resource_allowed(const Grant& grant, std::string_view capability, std
     return false;
 }
 
-Decision grant_authorize(const Grant& grant, std::string_view capability, std::string_view operation,
-                         std::string_view resource)
+namespace {
+
+Decision level_decision(std::string_view capability, std::string_view level, std::string_view operation)
 {
-    if (!capability_known(capability))
-        return Decision::Unsupported;
-    Decision decision = Decision::Deny;
+    if (level.empty() || level == "off")
+        return Decision::Deny;
     if (capability == k_cap_vfs) {
         const bool read_op = operation == "list" || operation == "stat" || operation == "read" ||
                              operation == "resolve";
         const bool write_op = operation == "write" || operation == "mkdir" || operation == "move" ||
                               operation == "delete";
-        if (grant.vfs == VfsGrant::Off) {
-            if (grant.vfs_ask && (read_op || write_op))
-                decision = Decision::Ask;
-        } else if (read_op) {
-            decision = Decision::Allow;
-        } else if (write_op && grant.vfs == VfsGrant::Write) {
-            decision = Decision::Allow;
-        }
-    } else {
-        const std::string* level = nullptr;
-        if (capability == k_cap_audio_capture)
-            level = &grant.audio;
-        else if (capability == k_cap_video_capture)
-            level = &grant.video;
-        else if (capability == k_cap_chat_turn)
-            level = &grant.chat;
-        else
-            level = &grant.tools;
-        if (capability == k_cap_search) {
-            const bool query = operation == "query";
-            const bool read = operation == "read";
-            if (grant.search == "ask" && (query || read))
-                decision = Decision::Ask;
-            else if (query && (grant.search == "metadata" || grant.search == "content"))
-                decision = Decision::Allow;
-            else if (read && grant.search == "content")
-                decision = Decision::Allow;
-        } else if (*level == "on")
-            decision = Decision::Allow;
-        else if (*level == "ask")
-            decision = Decision::Ask;
-    }
-    if (decision != Decision::Deny && !grant_resource_allowed(grant, capability, resource))
+        if (level == "ask" && (read_op || write_op))
+            return Decision::Ask;
+        if (level == "read" && read_op)
+            return Decision::Allow;
+        if (level == "write" && (read_op || write_op))
+            return Decision::Allow;
         return Decision::Deny;
-    return decision;
+    }
+    if (capability == k_cap_search) {
+        const bool query = operation == "query";
+        const bool read = operation == "read";
+        if (level == "ask" && (query || read))
+            return Decision::Ask;
+        if ((level == "metadata" || level == "content") && query)
+            return Decision::Allow;
+        if (level == "content" && read)
+            return Decision::Allow;
+        return Decision::Deny;
+    }
+    if (level == "use")
+        return Decision::Allow;
+    if (level == "ask")
+        return Decision::Ask;
+    return Decision::Deny;
+}
+
+bool rule_resource_ok(std::string_view capability, const nlohmann::json& rule, std::string_view resource)
+{
+    if (!rule.contains("resources"))
+        return true;
+    if (!rule["resources"].is_array() || rule["resources"].empty())
+        return false;
+    if (resource.empty())
+        return true;
+    constexpr std::string_view mount_prefix = "mount:";
+    const bool vfs_mount = capability == k_cap_vfs && resource.size() >= mount_prefix.size()
+                           && resource.substr(0, mount_prefix.size()) == mount_prefix;
+    for (const auto& item : rule["resources"]) {
+        if (!item.is_string())
+            return false;
+        const auto entry = item.get<std::string>();
+        if (resource_matches(entry, resource))
+            return true;
+        if (vfs_mount && resource_matches(entry, resource.substr(mount_prefix.size())))
+            return true;
+    }
+    return false;
+}
+
+bool rule_network_ok(const nlohmann::json& rule, std::string_view local_ipv4)
+{
+    if (!rule.contains("conditions"))
+        return true;
+    const auto& conditions = rule["conditions"];
+    if (!conditions.is_object() || !conditions.contains("networks") || !conditions["networks"].is_array())
+        return false;
+    if (local_ipv4.empty())
+        return false;
+    for (const auto& row : conditions["networks"]) {
+        if (row.is_string() && cidr_contains(row.get<std::string>(), local_ipv4))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+Decision grant_authorize(const Grant& grant, std::string_view capability, std::string_view operation,
+                         std::string_view resource, std::string_view local_ipv4)
+{
+    if (!capability_known(capability))
+        return Decision::Unsupported;
+    if (grant_has_rules(grant, capability)) {
+        const auto& rules = grant.capability_extra.find(std::string(capability))->second["rules"];
+        Decision decision = Decision::Deny;
+        for (const auto& rule : rules) {
+            if (!rule.is_object())
+                continue;
+            const auto level = rule.value("level", std::string{});
+            const Decision one = level_decision(capability, level, operation);
+            if (one == Decision::Deny)
+                continue;
+            if (!rule_resource_ok(capability, rule, resource) || !rule_network_ok(rule, local_ipv4))
+                continue;
+            if (one == Decision::Allow)
+                return Decision::Allow;
+            decision = Decision::Ask;
+        }
+        return decision;
+    }
+    return Decision::Deny;
 }
 
 int grant_capability_revision(const Grant& grant, std::string_view name) noexcept
@@ -966,26 +1152,23 @@ int grant_capability_revision(const Grant& grant, std::string_view name) noexcep
 
 nlohmann::json allow_peer_json(const Grant& grant)
 {
-    nlohmann::json doc = nlohmann::json::object();
-    const char* vfs_level = grant.vfs == VfsGrant::Off && grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs);
-    nlohmann::json vfs = capability_json(grant, k_cap_vfs, grant.vfs_revision, vfs_level);
-    if (!grant.networks.empty())
-        vfs["conditions"]["networks"] = grant.networks;
-    doc[k_cap_vfs] = std::move(vfs);
-    doc[k_cap_audio_capture] =
-        capability_json(grant, k_cap_audio_capture, grant.audio_revision, switch_level(grant.audio));
-    doc[k_cap_video_capture] =
-        capability_json(grant, k_cap_video_capture, grant.video_revision, switch_level(grant.video));
-    doc[k_cap_chat_turn] =
-        capability_json(grant, k_cap_chat_turn, grant.chat_revision, switch_level(grant.chat));
-    doc[k_cap_tools_call] =
-        capability_json(grant, k_cap_tools_call, grant.tools_revision, switch_level(grant.tools));
+    const char* vfs_level = grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs);
     const char* search_level = grant.search == "metadata" || grant.search == "content" || grant.search == "ask"
                                    ? grant.search.c_str()
                                    : "off";
-    doc[k_cap_search] = capability_json(grant, k_cap_search, grant.search_revision, search_level);
+    nlohmann::json doc = {
+        {k_cap_vfs, emit_capability(grant, k_cap_vfs, grant.vfs_revision, vfs_level, &grant.networks)},
+        {k_cap_audio_capture,
+         emit_capability(grant, k_cap_audio_capture, grant.audio_revision, switch_level(grant.audio), nullptr)},
+        {k_cap_video_capture,
+         emit_capability(grant, k_cap_video_capture, grant.video_revision, switch_level(grant.video), nullptr)},
+        {k_cap_chat_turn,
+         emit_capability(grant, k_cap_chat_turn, grant.chat_revision, switch_level(grant.chat), nullptr)},
+        {k_cap_tools_call,
+         emit_capability(grant, k_cap_tools_call, grant.tools_revision, switch_level(grant.tools), nullptr)},
+        {k_cap_search, emit_capability(grant, k_cap_search, grant.search_revision, search_level, nullptr)},
+    };
     for (const auto& entry : grant.unknown_capabilities) {
-        // A known id is always written from the fields above.
         if (!capability_known(entry.first))
             doc[entry.first] = entry.second;
     }
@@ -1005,80 +1188,74 @@ bool allow_peer_from_json(const nlohmann::json& node, Grant& grant, std::string&
             grant.unknown_capabilities[id] = it.value();
             continue;
         }
-        int revision = 1;
-        std::string level;
-        nlohmann::json extra;
-        if (!read_capability(it.value(), revision, level, extra, err))
+        if (!it.value().is_object() || it.value().contains("level") || !it.value().contains("rules")
+            || !it.value().contains("revision") || !it.value()["revision"].is_number_integer()) {
+            err = "the pair file is not valid";
             return false;
-        if (id == k_cap_vfs) {
+        }
+        for (auto key = it.value().begin(); key != it.value().end(); ++key) {
+            if (key.key() != "revision" && key.key() != "rules") {
+                err = "the pair file is not valid";
+                return false;
+            }
+        }
+        const int revision = (std::max)(1, it.value()["revision"].get<int>());
+        const nlohmann::json& rules = it.value()["rules"];
+        if (!rules_valid(rules, err))
+            return false;
+        grant.capability_extra[id] = {{"rules", rules}};
+        if (id == k_cap_vfs)
             grant.vfs_revision = revision;
+        else if (id == k_cap_audio_capture)
+            grant.audio_revision = revision;
+        else if (id == k_cap_video_capture)
+            grant.video_revision = revision;
+        else if (id == k_cap_chat_turn)
+            grant.chat_revision = revision;
+        else if (id == k_cap_tools_call)
+            grant.tools_revision = revision;
+        else
+            grant.search_revision = revision;
+        if (rules.size() != 1)
+            continue;
+        const std::string level = rules[0]["level"].get<std::string>();
+        std::vector<std::string> networks;
+        if (rules[0].contains("conditions")) {
+            for (const auto& row : rules[0]["conditions"]["networks"])
+                networks.push_back(row.get<std::string>());
+        }
+        if (id == k_cap_vfs) {
             if (level == "ask") {
-                // Stored, never use. `vfs` stays off.
                 grant.vfs = VfsGrant::Off;
                 grant.vfs_ask = true;
-            } else if (!level.empty() && !parse_vfs_grant(level, grant.vfs)) {
+            } else if (!parse_vfs_grant(level, grant.vfs)) {
                 err = "the pair file is not valid";
                 return false;
             }
-            if (extra.contains("conditions")) {
-                if (!extra["conditions"].is_object()) {
-                    err = "the pair file is not valid";
-                    return false;
-                }
-                nlohmann::json conditions = extra["conditions"];
-                if (conditions.contains("networks")) {
-                    if (!conditions["networks"].is_array()) {
-                        err = "the pair file is not valid";
-                        return false;
-                    }
-                    for (const auto& row : conditions["networks"]) {
-                        if (!row.is_string() || !cidr_valid(row.get<std::string>())) {
-                            err = "the pair file is not valid";
-                            return false;
-                        }
-                        grant.networks.push_back(row.get<std::string>());
-                    }
-                    conditions.erase("networks");
-                }
-                if (conditions.empty())
-                    extra.erase("conditions");
-                else
-                    extra["conditions"] = std::move(conditions);
-            }
-            keep_extra(grant, k_cap_vfs, std::move(extra));
+            grant.networks = std::move(networks);
             continue;
         }
-        std::string* slot = nullptr;
-        int* rev = nullptr;
-        if (id == k_cap_audio_capture) {
+        if (!networks.empty()) {
+            err = "the pair file is not valid";
+            return false;
+        }
+        if (id == k_cap_search) {
+            if (level != "off" && level != "metadata" && level != "content" && level != "ask") {
+                err = "the pair file is not valid";
+                return false;
+            }
+            grant.search = level;
+            continue;
+        }
+        std::string* slot = &grant.tools;
+        if (id == k_cap_audio_capture)
             slot = &grant.audio;
-            rev = &grant.audio_revision;
-        } else if (id == k_cap_video_capture) {
+        else if (id == k_cap_video_capture)
             slot = &grant.video;
-            rev = &grant.video_revision;
-        } else if (id == k_cap_chat_turn) {
+        else if (id == k_cap_chat_turn)
             slot = &grant.chat;
-            rev = &grant.chat_revision;
-        } else if (id == k_cap_search) {
-            if (level.empty() || level == "off")
-                grant.search = "off";
-            else if (level == "metadata" || level == "content" || level == "ask")
-                grant.search = level;
-            else {
-                err = "the pair file is not valid";
-                return false;
-            }
-            grant.search_revision = revision;
-            keep_extra(grant, k_cap_search, std::move(extra));
-            continue;
-        } else {
-            slot = &grant.tools;
-            rev = &grant.tools_revision;
-        }
         if (!read_switch_level(level, *slot, err))
             return false;
-        *rev = revision;
-        keep_extra(grant, id.c_str(), std::move(extra));
     }
     return true;
 }
@@ -1390,10 +1567,6 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
         return false;
     const std::string now = media::utc_now_iso8601();
     if (Peer* row = row_of(rows, id)) {
-        if (row->trust == Trust::Revoked) {
-            err = "this device is revoked";
-            return false;
-        }
         grant_clear(row->allow_peer);
         row->trust = Trust::Paired;
         row->token_sha256 = hash;
@@ -1446,8 +1619,20 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
     return true;
 }
 
+namespace {
+
+bool expected_holds(int current, int expected, std::string& err)
+{
+    if (expected < 0 || current == expected)
+        return true;
+    err = "the pair file changed";
+    return false;
+}
+
+} // namespace
+
 bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
-                          Peer& out, std::string& err) const
+                          Peer& out, std::string& err, int expected, std::string_view resource) const
 {
     std::vector<std::string> clean;
     for (const auto& cidr : networks) {
@@ -1479,6 +1664,10 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         err = "this device is not paired";
         return false;
     }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
+    if (!rules_editable(row->allow_peer, k_cap_vfs, err))
+        return false;
     if (row->allow_peer.vfs != vfs || row->allow_peer.networks != clean) {
         row->allow_peer.vfs = vfs;
         if (vfs != VfsGrant::Off)
@@ -1487,6 +1676,8 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         // Only the vfs capability changed. Audio, video, chat, and tools keep their revision.
         ++row->allow_peer.vfs_revision;
         ++row->allow_peer.revision;
+        const char* vfs_level = row->allow_peer.vfs_ask ? "ask" : vfs_grant_name(row->allow_peer.vfs);
+        store_rule(row->allow_peer, k_cap_vfs, vfs_level, &row->allow_peer.networks, resource);
         if (!write_doc(file_, identity, rows, err))
             return false;
         pm::node::sessions_cancel(id, "files");
@@ -1496,19 +1687,20 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
 }
 
 bool PairStore::set_caps(std::string_view id, VfsGrant vfs, bool audio, bool video, bool chat,
-                         bool tools, Peer& out, std::string& err) const
+                         bool tools, Peer& out, std::string& err, int expected) const
 {
     // Explicit string_view: bare "on"/"off" would prefer the bool overload
     // (const char* → bool beats const char* → string_view) and recurse forever.
     const std::string_view on{"on"};
     const std::string_view off{"off"};
     return set_caps(id, vfs, audio ? on : off, video ? on : off, chat ? on : off,
-                    tools ? on : off, out, err);
+                    tools ? on : off, out, err, expected);
 }
 
 bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view audio,
                          std::string_view video, std::string_view chat, std::string_view tools,
-                         Peer& out, std::string& err) const
+                         Peer& out, std::string& err, int expected, std::string_view resource_capability,
+                         std::string_view resource) const
 {
     auto normalize = [](std::string_view level, std::string& out_level, std::string& err_out) {
         if (level == "on" || level == "use") {
@@ -1545,6 +1737,14 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
         err = "this device is not paired";
         return false;
     }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
+    if (!rules_editable(row->allow_peer, k_cap_vfs, err)
+        || !rules_editable(row->allow_peer, k_cap_audio_capture, err)
+        || !rules_editable(row->allow_peer, k_cap_video_capture, err)
+        || !rules_editable(row->allow_peer, k_cap_chat_turn, err)
+        || !rules_editable(row->allow_peer, k_cap_tools_call, err))
+        return false;
     const bool same = row->allow_peer.vfs == vfs && row->allow_peer.audio == audio_flag
                       && row->allow_peer.video == video_flag && row->allow_peer.chat == chat_flag
                       && row->allow_peer.tools == tools_flag;
@@ -1555,26 +1755,31 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     // A capability revision moves only when that capability's switch changed.
     Grant& grant = row->allow_peer;
     std::vector<std::string> dropped;
-    if (grant.vfs != vfs) {
+    const bool vfs_changed = grant.vfs != vfs;
+    const bool audio_changed = grant.audio != audio_flag;
+    const bool video_changed = grant.video != video_flag;
+    const bool chat_changed = grant.chat != chat_flag;
+    const bool tools_changed = grant.tools != tools_flag;
+    if (vfs_changed) {
         dropped.emplace_back("files");
         ++grant.vfs_revision;
     }
-    if (grant.audio != audio_flag) {
+    if (audio_changed) {
         ++grant.audio_revision;
         if (grant.audio == "on" && audio_flag != "on")
             dropped.emplace_back("audio");
     }
-    if (grant.video != video_flag) {
+    if (video_changed) {
         ++grant.video_revision;
         if (grant.video == "on" && video_flag != "on")
             dropped.emplace_back("video");
     }
-    if (grant.chat != chat_flag) {
+    if (chat_changed) {
         ++grant.chat_revision;
         if (grant.chat == "on" && chat_flag != "on")
             dropped.emplace_back("chat");
     }
-    if (grant.tools != tools_flag) {
+    if (tools_changed) {
         ++grant.tools_revision;
         if (grant.tools == "on" && tools_flag != "on")
             dropped.emplace_back("tools");
@@ -1587,6 +1792,24 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     grant.chat = chat_flag;
     grant.tools = tools_flag;
     ++grant.revision;
+    auto kept = [&](const char* id) {
+        return resource_capability == id ? resource : std::string_view{};
+    };
+    if (vfs_changed)
+        store_rule(grant, k_cap_vfs, grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs), &grant.networks,
+                   kept(k_cap_vfs));
+    if (audio_changed)
+        store_rule(grant, k_cap_audio_capture, audio_flag == "on" ? "use" : audio_flag.c_str(), nullptr,
+                   kept(k_cap_audio_capture));
+    if (video_changed)
+        store_rule(grant, k_cap_video_capture, video_flag == "on" ? "use" : video_flag.c_str(), nullptr,
+                   kept(k_cap_video_capture));
+    if (chat_changed)
+        store_rule(grant, k_cap_chat_turn, chat_flag == "on" ? "use" : chat_flag.c_str(), nullptr,
+                   kept(k_cap_chat_turn));
+    if (tools_changed)
+        store_rule(grant, k_cap_tools_call, tools_flag == "on" ? "use" : tools_flag.c_str(), nullptr,
+                   kept(k_cap_tools_call));
     if (!write_doc(file_, identity, rows, err))
         return false;
     for (const auto& capability : dropped)
@@ -1595,7 +1818,8 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     return true;
 }
 
-bool PairStore::set_search(std::string_view id, std::string_view level, Peer& out, std::string& err) const
+bool PairStore::set_search(std::string_view id, std::string_view level, Peer& out, std::string& err,
+                           int expected) const
 {
     std::string flag;
     if (level.empty() || level == "off")
@@ -1618,6 +1842,10 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
         err = "this device is not paired";
         return false;
     }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
+    if (!rules_editable(row->allow_peer, k_cap_search, err))
+        return false;
     if (row->allow_peer.search == flag) {
         out = *row;
         return true;
@@ -1635,6 +1863,7 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
     row->allow_peer.search = flag;
     ++row->allow_peer.search_revision;
     ++row->allow_peer.revision;
+    store_rule(row->allow_peer, k_cap_search, flag.c_str(), nullptr);
     if (!write_doc(file_, identity, rows, err))
         return false;
     if (narrower)
@@ -1715,44 +1944,56 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
         err = "this device is not paired";
         return false;
     }
+    if (!rules_editable(row->allow_peer, k_cap_vfs, err)
+        || !rules_editable(row->allow_peer, k_cap_audio_capture, err)
+        || !rules_editable(row->allow_peer, k_cap_video_capture, err)
+        || !rules_editable(row->allow_peer, k_cap_search, err))
+        return false;
     Grant& grant = row->allow_peer;
     std::vector<std::string> dropped;
-    bool changed = false;
-    if (grant.vfs != vfs || grant.networks != clean) {
+    const bool vfs_changed = grant.vfs != vfs || grant.networks != clean;
+    const bool audio_changed = grant.audio != audio_flag;
+    const bool video_changed = grant.video != video_flag;
+    const bool search_changed = grant.search != search_flag;
+    if (vfs_changed) {
         dropped.emplace_back("files");
         grant.vfs = vfs;
         if (vfs != VfsGrant::Off)
             grant.vfs_ask = false;
         grant.networks = std::move(clean);
         ++grant.vfs_revision;
-        changed = true;
     }
-    if (grant.audio != audio_flag) {
+    if (audio_changed) {
         if (grant.audio == "on" && audio_flag != "on")
             dropped.emplace_back("audio");
         grant.audio = audio_flag;
         ++grant.audio_revision;
-        changed = true;
     }
-    if (grant.video != video_flag) {
+    if (video_changed) {
         if (grant.video == "on" && video_flag != "on")
             dropped.emplace_back("video");
         grant.video = video_flag;
         ++grant.video_revision;
-        changed = true;
     }
-    if (grant.search != search_flag) {
+    if (search_changed) {
         if (rank(search_flag) < rank(grant.search))
             dropped.emplace_back("search");
         grant.search = std::move(search_flag);
         ++grant.search_revision;
-        changed = true;
     }
-    if (!changed) {
+    if (!vfs_changed && !audio_changed && !video_changed && !search_changed) {
         out = *row;
         return true;
     }
     ++grant.revision;
+    if (vfs_changed)
+        store_rule(grant, k_cap_vfs, grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs), &grant.networks);
+    if (audio_changed)
+        store_rule(grant, k_cap_audio_capture, grant.audio == "on" ? "use" : grant.audio.c_str(), nullptr);
+    if (video_changed)
+        store_rule(grant, k_cap_video_capture, grant.video == "on" ? "use" : grant.video.c_str(), nullptr);
+    if (search_changed)
+        store_rule(grant, k_cap_search, grant.search.c_str(), nullptr);
     if (!write_doc(file_, identity, rows, err))
         return false;
     for (const auto& capability : dropped)
@@ -1761,7 +2002,7 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
     return true;
 }
 
-bool PairStore::revoke(std::string_view id, std::string& err) const
+bool PairStore::revoke(std::string_view id, std::string& err, int expected) const
 {
     StoreGate gate(file_, err);
     if (!gate)
@@ -1775,6 +2016,8 @@ bool PairStore::revoke(std::string_view id, std::string& err) const
         err = "this device is not paired";
         return false;
     }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
     if (row->trust == Trust::Revoked)
         return true;
     row->trust = Trust::Revoked;

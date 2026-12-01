@@ -259,7 +259,23 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
     // The IPC socket is local admin. HTTP loopback is not. `pair` opens a ticket
     // without the serve key; a hopped or credential-less HTTP call cannot.
     ipc_server.add_handler([&](const nlohmann::json& req) {
-        if (req.value("action", std::string{}) != "pair")
+        const std::string action = req.value("action", std::string{});
+        if (action == "grant.set" || action == "pair.revoke" || action == "pair.apply") {
+            std::string reply;
+            std::string err;
+            if (!media_cli::lan::owner_pair_edit(req.dump(), reply, err)) {
+                return nlohmann::json{{"type", "error"},
+                                      {"ok", false},
+                                      {"error", err.empty() ? "the edit was rejected" : err}};
+            }
+            nlohmann::json parsed = nlohmann::json::parse(reply, nullptr, false);
+            if (!parsed.is_object())
+                parsed = nlohmann::json::object();
+            parsed["type"] = action;
+            parsed["ok"] = true;
+            return parsed;
+        }
+        if (action != "pair")
             return nlohmann::json();
         if (!lan_service)
             return nlohmann::json{{"type", "error"}, {"error", "LAN pairing is off"}};

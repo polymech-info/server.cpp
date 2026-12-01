@@ -1,6 +1,8 @@
 // Phones connect to the TLS port. This proxy terminates TLS with the desktop
 // identity and forwards bytes to the loopback HTTP server, injecting
 // X-Tanit-Lan-Hop so a proxied phone is never treated as a local client.
+// X-Tanit-Arrived is the interface that accepted the phone. A client-supplied
+// value is dropped before that header is written.
 // mDNS TXT records carry the name, port, and key fingerprint — never a secret.
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -49,6 +51,9 @@
 
 #include "core/settings_store.hpp"
 #include "logging/logger.h"
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+#include "core/cmd_ipc.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -582,8 +587,8 @@ bool connect_upstream(const std::string& host, int port, SOCKET& out, std::strin
 
 class RequestForwarder {
 public:
-    RequestForwarder(std::string hop, std::string peer)
-        : hop_(std::move(hop)), peer_(std::move(peer))
+    RequestForwarder(std::string hop, std::string peer, std::string arrived)
+        : hop_(std::move(hop)), peer_(std::move(peer)), arrived_(std::move(arrived))
     {
     }
 
@@ -695,6 +700,11 @@ private:
                 out += "\r\nX-Tanit-Lan-Peer: ";
                 out += peer_;
                 out += "\r\n";
+                if (!arrived_.empty()) {
+                    out += "X-Tanit-Arrived: ";
+                    out += arrived_;
+                    out += "\r\n";
+                }
                 first = false;
                 continue;
             }
@@ -773,6 +783,7 @@ private:
 
     std::string hop_;
     std::string peer_;
+    std::string arrived_;
     std::string buf_;
     int phase_ = 0;
     size_t remain_ = 0;
@@ -1309,6 +1320,22 @@ void reap_slots(LanServiceImpl& impl)
     impl.slots.swap(keep);
 }
 
+std::string accepted_ipv4(SOCKET sock)
+{
+    sockaddr_storage storage{};
+    int len = sizeof(storage);
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&storage), &len) != 0 || storage.ss_family != AF_INET)
+        return {};
+    char text[INET_ADDRSTRLEN] = {};
+    const auto* in = reinterpret_cast<const sockaddr_in*>(&storage);
+    if (!inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text)))
+        return {};
+    const std::string ip(text);
+    if (ip.empty() || ip == "0.0.0.0" || ip.find(' ') != std::string::npos || ip.find(':') != std::string::npos)
+        return {};
+    return ip;
+}
+
 void handle_client(LanServiceImpl* impl, SOCKET client, std::string peer)
 {
     const int waiting = impl->handshakes.fetch_add(1);
@@ -1345,7 +1372,7 @@ void handle_client(LanServiceImpl* impl, SOCKET client, std::string peer)
         return;
     }
 
-    RequestForwarder forwarder(impl->hop, peer);
+    RequestForwarder forwarder(impl->hop, peer, accepted_ipv4(client));
     std::thread writer([&] {
         char buf[8192];
         while (!impl->stopping.load()) {
@@ -1496,7 +1523,6 @@ bool register_mdns(LanServiceImpl& impl, std::string& err)
     pub.service_type = "_tanit._tcp";
     pub.host = impl.mdns_host;
     pub.port = impl.tls_port;
-    const std::string caps = impl.caps.empty() ? std::string("vfs") : impl.caps;
     pub.txt = {
         {"txtvers", "1"},
         {"v", "2"},
@@ -1504,7 +1530,6 @@ bool register_mdns(LanServiceImpl& impl, std::string& err)
         {"fp", impl.fingerprint},
         {"name", impl.name},
         {"role", "computer"},
-        {"caps", caps},
         {"pair", impl.pairable ? "1" : "0"},
     };
     return impl.mdns.start(pub, err);
@@ -1565,14 +1590,9 @@ bool Service::prepare(const std::string& display_name, std::string& err)
     std::string previous;
     std::string previous_created;
     std::string device_id;
-    std::string text;
-    if (read_text_file(impl_->identity_path, text)) {
-        const auto j = media::json::try_parse(text);
-        if (j.is_object()) {
-            previous = j.value("fingerprint", std::string{});
-            previous_created = j.value("created", std::string{});
-            device_id = j.value("id", std::string{});
-        }
+    if (!read_installation_identity(impl_->identity_path, device_id, previous, previous_created, err)) {
+        free_cert(*impl_);
+        return false;
     }
     bool id_ok = device_id.size() == 16;
     for (unsigned char c : device_id) {
@@ -2010,18 +2030,28 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
     return PairError::Rejected;
 }
 
-void fill_device_auth(const pm::lan::Peer& d, DeviceAuth& out)
+void fill_device_auth(const pm::lan::Peer& d, DeviceAuth& out, std::string_view local_ipv4)
 {
     out.id = d.id;
     out.credential = d.token_sha256;
     out.name = d.name;
     out.scopes = pm::lan::grant_scopes(d.allow_peer);
-    out.write = pm::lan::grant_authorize(d.allow_peer, pm::lan::k_cap_vfs, "write", "")
+    out.write = pm::lan::grant_authorize(d.allow_peer, pm::lan::k_cap_vfs, "write", "", local_ipv4)
                     == pm::lan::Decision::Allow
                 || pm::lan::mesh_consent_ticket_allows(d.id, pm::lan::k_cap_vfs, "write", "",
                                                       d.allow_peer.vfs_revision);
+    if (pm::lan::grant_has_rules(d.allow_peer, pm::lan::k_cap_vfs)) {
+        out.operation_allowed = [grant = d.allow_peer, arrived = std::string(local_ipv4)](
+                                    std::string_view operation, std::string_view mount) {
+            const char* op = operation == "write" ? "write" : "read";
+            return pm::lan::grant_authorize(grant, pm::lan::k_cap_vfs, op, "mount:" + std::string(mount),
+                                            arrived)
+                   == pm::lan::Decision::Allow;
+        };
+    }
     out.revision = d.allow_peer.revision;
     const pm::lan::ResourcePolicy mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs);
+    out.all_mounts = mounts == pm::lan::ResourcePolicy::Unrestricted;
     if (mounts == pm::lan::ResourcePolicy::Invalid) {
         out.mount_allowed = [](std::string_view) { return false; };
     } else if (mounts == pm::lan::ResourcePolicy::Restricted) {
@@ -2065,7 +2095,26 @@ bool Service::authorize(const std::string& token, DeviceAuth& out)
     return authorize(token, out, {});
 }
 
-bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_view need_scope)
+void hold_scope(DeviceAuth& dest, const pm::lan::Peer& peer, const std::string& scope,
+                const char* capability, const char* operation, std::string_view resource,
+                std::string_view local_ipv4)
+{
+    if (!capability)
+        return;
+    const int revision = pm::lan::grant_capability_revision(peer.allow_peer, capability);
+    const bool allowed =
+        pm::lan::grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4)
+            == pm::lan::Decision::Allow
+        || pm::lan::mesh_consent_ticket_allows(peer.id, capability, operation, resource, revision);
+    auto it = std::find(dest.scopes.begin(), dest.scopes.end(), scope);
+    if (allowed && it == dest.scopes.end())
+        dest.scopes.push_back(scope);
+    else if (!resource.empty() && !allowed && it != dest.scopes.end())
+        dest.scopes.erase(it);
+}
+
+bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_view need_scope,
+                        std::string_view local_ipv4, std::string_view resource)
 {
     out = {};
     if (!impl_ || token.size() < 8)
@@ -2097,20 +2146,17 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
         found->last_seen = iso_now();
         const auto scopes = pm::lan::grant_scopes(found->allow_peer);
         const bool already = !capability || std::find(scopes.begin(), scopes.end(), scope) != scopes.end();
-        const bool asking = capability && !already
-                            && pm::lan::grant_authorize(found->allow_peer, capability, operation, "")
-                                   == pm::lan::Decision::Ask
-                            && !pm::lan::mesh_consent_ticket_allows(
-                                found->id, capability, operation, "",
-                                pm::lan::grant_capability_revision(found->allow_peer, capability));
+        const int revision = capability
+                                 ? pm::lan::grant_capability_revision(found->allow_peer, capability)
+                                 : 0;
+        const bool asking =
+            capability && !already
+            && pm::lan::grant_authorize(found->allow_peer, capability, operation, resource, local_ipv4)
+                   == pm::lan::Decision::Ask
+            && !pm::lan::mesh_consent_ticket_allows(found->id, capability, operation, resource, revision);
         if (!asking) {
-            fill_device_auth(*found, out);
-            if (capability
-                && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end()
-                && pm::lan::mesh_consent_ticket_allows(
-                    found->id, capability, operation, "",
-                    pm::lan::grant_capability_revision(found->allow_peer, capability)))
-                out.scopes.push_back(scope);
+            fill_device_auth(*found, out, local_ipv4);
+            hold_scope(out, *found, scope, capability, operation, resource, local_ipv4);
             return true;
         }
         snapshot = *found;
@@ -2120,7 +2166,7 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
     pm::lan::PairStore store(devices_path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer edited = snapshot;
     const pm::lan::Decision decision =
-        pm::lan::authorize_peer(&store, edited, capability, operation, "");
+        pm::lan::authorize_peer(&store, edited, capability, operation, resource, local_ipv4);
 
     std::lock_guard lock(impl_->mu);
     impl_->devices_loaded = false;
@@ -2133,12 +2179,9 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
         if (d.trust != pm::lan::Trust::Paired || !constant_time_equal(hash, d.token_sha256))
             return false;
         d.last_seen = iso_now();
-        fill_device_auth(d, out);
-        const int revision = pm::lan::grant_capability_revision(d.allow_peer, capability);
-        const bool still = pm::lan::grant_authorize(d.allow_peer, capability, operation, "")
-                               == pm::lan::Decision::Allow
-                           || pm::lan::mesh_consent_ticket_allows(d.id, capability, operation, "", revision);
-        if (decision == pm::lan::Decision::Allow && still
+        fill_device_auth(d, out, local_ipv4);
+        hold_scope(out, d, scope, capability, operation, resource, local_ipv4);
+        if (decision == pm::lan::Decision::Allow
             && std::find(out.scopes.begin(), out.scopes.end(), scope) == out.scopes.end())
             out.scopes.push_back(scope);
         return true;
@@ -2313,14 +2356,9 @@ bool self_lan_id(std::string& id, std::string& pin, std::string& name, std::stri
     if (dir.empty())
         return false;
     const fs::path path = dir / "identity.json";
-    std::string text;
-    if (read_text_file(path, text)) {
-        const auto parsed = media::json::try_parse(text);
-        if (parsed.is_object()) {
-            id = parsed.value("id", std::string{});
-            pin = parsed.value("fingerprint", std::string{});
-        }
-    }
+    std::string created;
+    if (!read_installation_identity(path, id, pin, created, err))
+        return false;
     name = wide_to_utf8(computer_name_w());
     if (name.empty())
         name = "Tanit";
@@ -2420,7 +2458,7 @@ bool known_pair_key(std::string_view key)
     return key == "v" || key == "host" || key == "port" || key == "fp" || key == "secret" || key == "name";
 }
 
-bool accept_pairing_link(const std::string& link, std::string& err)
+bool accept_pairing_link_local(const std::string& link, std::string& err)
 {
     err.clear();
     if (link.compare(0, 13, "tanit://pair?") != 0 || link.find('#') != std::string::npos
@@ -2508,6 +2546,228 @@ bool accept_pairing_link(const std::string& link, std::string& err)
                                     peer_name, self_listen_url());
 }
 
+bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann::json& reply, std::string& err)
+{
+    reply = nlohmann::json::object();
+    const std::string action = edit.value("action", std::string{});
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
+    if (action == "pair.apply") {
+        const std::string link = edit.value("link", std::string{});
+        if (!accept_pairing_link_local(link, err))
+            return false;
+        reply["ok"] = true;
+        return true;
+    }
+    if (!edit.contains("expected") || !edit["expected"].is_number_integer()) {
+        err = "expected revision is required";
+        return false;
+    }
+    const long long raw = edit["expected"].get<long long>();
+    if (raw < 0 || raw > 2000000000LL) {
+        err = "expected revision is required";
+        return false;
+    }
+    const int expected = static_cast<int>(raw);
+    const std::string id = edit.value("id", std::string{});
+    pm::lan::Peer peer;
+    if (action == "pair.revoke") {
+        if (!store.revoke(id, err, expected) || !store.find(id, peer, err))
+            return false;
+        reply["ok"] = true;
+        reply["id"] = id;
+        reply["revision"] = peer.allow_peer.revision;
+        return true;
+    }
+    if (action != "grant.set") {
+        err = "unknown pair edit";
+        return false;
+    }
+    const std::string kind = edit.value("kind", std::string{});
+    bool ok = false;
+    if (kind == "grant") {
+        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
+        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
+            err = "folder access is off, read, or write";
+            return false;
+        }
+        std::vector<std::string> networks;
+        if (edit.contains("networks") && edit["networks"].is_array()) {
+            for (const auto& row : edit["networks"]) {
+                if (row.is_string())
+                    networks.push_back(row.get<std::string>());
+            }
+        }
+        ok = store.set_grant(id, vfs, networks, peer, err, expected);
+    } else if (kind == "caps") {
+        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
+        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
+            err = "folder access is off, read, or write";
+            return false;
+        }
+        ok = store.set_caps(id, vfs, false, false, false, false, peer, err, expected);
+    } else if (kind == "levels") {
+        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
+        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
+            err = "folder access is off, read, or write";
+            return false;
+        }
+        ok = store.set_caps(id, vfs, edit.value("audio", std::string{"off"}),
+                            edit.value("video", std::string{"off"}), edit.value("chat", std::string{"off"}),
+                            edit.value("tools", std::string{"off"}), peer, err, expected);
+    } else if (kind == "search") {
+        ok = store.set_search(id, edit.value("search", std::string{}), peer, err, expected);
+    } else {
+        err = "unknown pair edit";
+        return false;
+    }
+    if (!ok)
+        return false;
+    reply["ok"] = true;
+    reply["id"] = id;
+    reply["revision"] = peer.allow_peer.revision;
+    return true;
+}
+
+bool read_installation_identity(const fs::path& file, std::string& id, std::string& fingerprint,
+                                std::string& created, std::string& err)
+{
+    id.clear();
+    fingerprint.clear();
+    created.clear();
+    err.clear();
+    std::error_code ec;
+    if (!fs::exists(file, ec))
+        return true;
+    std::string text;
+    if (!read_text_file(file, text)) {
+        err = "could not read identity.json";
+        return false;
+    }
+    const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
+    int version = 0;
+    if (parsed.is_object() && parsed.contains("v") && parsed["v"].is_number_integer())
+        version = parsed["v"].get<int>();
+    if (!parsed.is_object() || version != 1) {
+        err = "identity.json is version " + std::to_string(version)
+              + "; only version 1 is supported. Delete it and pair the devices again";
+        return false;
+    }
+    id = parsed.value("id", std::string{});
+    fingerprint = parsed.value("fingerprint", std::string{});
+    created = parsed.value("created", std::string{});
+    return true;
+}
+
+std::string installation_id_of(const fs::path& lan_dir, std::string& err)
+{
+    std::string id;
+    std::string fingerprint;
+    std::string created;
+    if (!read_installation_identity(lan_dir / "identity.json", id, fingerprint, created, err))
+        return {};
+    err.clear();
+    if (!device_id_ok(id))
+        return {};
+    return id;
+}
+
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+bool find_node_owner(const std::string& identity, media::cmd_ipc::InstanceDescriptor& out)
+{
+    if (identity.empty())
+        return false;
+    const std::string prefix = "node " + identity + " ";
+    for (const auto& inst : media::cmd_ipc::list_instances()) {
+        if (inst.kind != media::cmd_ipc::ProcessKind::Node || inst.pid == 0)
+            continue;
+        if (inst.label.compare(0, prefix.size(), prefix) != 0)
+            continue;
+        out = inst;
+        return true;
+    }
+    return false;
+}
+#endif
+
+bool submit_pair_edit(const std::string& devices_file, const std::string& edit_json,
+                      std::string& reply_json, std::string& err)
+{
+    const nlohmann::json edit = nlohmann::json::parse(edit_json, nullptr, false);
+    if (!edit.is_object() || !edit.contains("action")) {
+        err = "the edit is not valid";
+        return false;
+    }
+    const fs::path path = media::path::path_from_utf8(devices_file);
+    std::string identity_err;
+    const std::string identity = installation_id_of(path.parent_path(), identity_err);
+    if (!identity_err.empty()) {
+        err = identity_err;
+        return false;
+    }
+    nlohmann::json reply;
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    media::cmd_ipc::InstanceDescriptor owner;
+    if (find_node_owner(identity, owner)) {
+        nlohmann::json body = edit;
+        body["identity"] = identity;
+        nlohmann::json ipc;
+        if (!media::cmd_ipc::send_action(owner, edit.value("action", std::string{}), body, ipc, err, 8000))
+            return false;
+        if (!ipc.value("ok", false)) {
+            err = ipc.value("error", std::string{"the edit was rejected"});
+            return false;
+        }
+        ipc["writer"] = "node";
+        reply_json = ipc.dump();
+        return true;
+    }
+#endif
+    if (!apply_pair_edit(path, edit, reply, err))
+        return false;
+    reply["writer"] = "cli";
+    reply_json = reply.dump();
+    return true;
+}
+
+bool owner_pair_edit(const std::string& edit_json, std::string& reply_json, std::string& err)
+{
+    const nlohmann::json edit = nlohmann::json::parse(edit_json, nullptr, false);
+    if (!edit.is_object()) {
+        err = "the edit is not valid";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    std::string identity_err;
+    const std::string identity = installation_id_of(dir, identity_err);
+    if (!identity_err.empty()) {
+        err = identity_err;
+        return false;
+    }
+    const std::string claimed = edit.value("identity", std::string{});
+    if (!claimed.empty() && !identity.empty() && claimed != identity) {
+        err = "this node does not own that pair file";
+        return false;
+    }
+    nlohmann::json reply;
+    if (!apply_pair_edit(path, edit, reply, err))
+        return false;
+    reply_json = reply.dump();
+    return true;
+}
+
+bool accept_pairing_link(const std::string& link, std::string& err)
+{
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const nlohmann::json edit{{"action", "pair.apply"}, {"link", link}};
+    std::string reply;
+    return submit_pair_edit(media::path::path_to_utf8(dir / "devices.json"), edit.dump(), reply, err);
+}
+
 bool list_paired_devices(std::string& text, std::string& err)
 {
     text.clear();
@@ -2564,7 +2824,20 @@ bool revoke_paired_device(const std::string& id, std::string& err)
         if (err != "pair file uses ticket scopes" || !import_ticket_file(path, err))
             return false;
     }
-    if (!store.revoke(id, err)) {
+    int expected = -1;
+    for (const auto& row : peers) {
+        if (row.id == id) {
+            expected = row.allow_peer.revision;
+            break;
+        }
+    }
+    if (expected < 0) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "pair.revoke"}, {"id", id}, {"expected", expected}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
         if (err.empty())
             err = "no paired device with that id";
         return false;
@@ -2594,24 +2867,32 @@ bool set_paired_device_grant(const std::string& id, const std::string& vfs, cons
         err = "device id is empty or not usable";
         return false;
     }
-    pm::lan::VfsGrant grant = pm::lan::VfsGrant::Off;
-    if (!pm::lan::parse_vfs_grant(vfs, grant)) {
-        err = "folder access is off, read, or write";
-        return false;
-    }
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
     const fs::path path = dir / "devices.json";
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer peer;
-    if (!store.set_caps(id, grant, audio, video, chat, tools, peer, err)) {
+    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "grant.set"},
+                              {"kind", "levels"},
+                              {"id", id},
+                              {"expected", peer.allow_peer.revision},
+                              {"vfs", vfs},
+                              {"audio", audio},
+                              {"video", video},
+                              {"chat", chat},
+                              {"tools", tools}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
         if (err.empty())
             err = "no paired device with that id";
         return false;
     }
-    logger::info(std::string("lan pair: grant ") + id + " vfs=" + pm::lan::vfs_grant_name(grant)
-                 + " audio=" + audio);
+    logger::info(std::string("lan pair: grant ") + id + " vfs=" + vfs + " audio=" + audio);
     return true;
 }
 
@@ -2624,14 +2905,25 @@ bool set_paired_device_search(const std::string& id, const std::string& level, s
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    pm::lan::PairStore store(dir / "devices.json", static_cast<std::size_t>(k_max_devices));
+    const fs::path path = dir / "devices.json";
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer peer;
-    if (!store.set_search(id, level, peer, err)) {
+    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "grant.set"},
+                              {"kind", "search"},
+                              {"id", id},
+                              {"expected", peer.allow_peer.revision},
+                              {"search", level}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
         if (err.empty())
             err = "no paired device with that id";
         return false;
     }
-    logger::info(std::string("lan pair: search ") + id + "=" + peer.allow_peer.search);
+    logger::info(std::string("lan pair: search ") + id + "=" + level);
     return true;
 }
 

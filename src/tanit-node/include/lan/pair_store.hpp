@@ -7,12 +7,15 @@
 // who the peer is. It does not carry the grant. `dial_token`, `urls`, and
 // `tls_fp` are the other direction: how this device calls that peer.
 //
-// Version 3 stores `allow_peer` as a capability map:
+// Version 4 stores `allow_peer` as a capability map. Each known capability
+// is `revision` plus `rules`. A rule's level is `off`, `ask`, `read`,
+// `write`, `metadata`, `content`, or `use`. There is no capability `level`.
 //
 //   "allow_peer": {
-//     "vfs":           { "revision": 4, "level": "read",
-//                        "conditions": { "networks": ["192.168.1.0/24"] } },
-//     "audio.capture": { "revision": 2, "level": "use" },
+//     "vfs":           { "revision": 4, "rules": [
+//                          { "level": "read",
+//                            "conditions": { "networks": ["192.168.1.0/24"] } } ] },
+//     "audio.capture": { "revision": 2, "rules": [ { "level": "use" } ] },
 //     "video.capture": { ... }, "chat.turn": { ... }, "tools.call": { ... },
 //     "some.future":   { ... }   // kept unchanged, never authorized here
 //   }
@@ -134,14 +137,22 @@ enum class Decision {
 /// resource the handler parsed (`mount:photos`; empty when the route has not
 /// parsed one yet). Operations under `vfs`: `list`, `stat`, `read`, `resolve`
 /// need read; `write`, `mkdir`, `move`, `delete` need write. Under the other
-/// known capabilities every operation needs `on`.
+/// known capabilities every operation needs `use` (memory still says `on`).
 ///
-/// A non-empty `resources` list on the capability narrows it: a non-empty
+/// A non-empty `resources` list on a rule narrows it: a non-empty
 /// @p resource must match an entry (exact, `prefix*`, or `*`). A missing list
 /// means every resource the capability publishes. An empty or malformed list
 /// allows none.
+///
+/// Each rule is checked on its own. A read on one resource and a write on
+/// another do not combine. A capability with no rules allows nothing.
+/// @p local_ipv4 narrows a rule that names `conditions.networks`. An empty
+/// address does not satisfy that rule.
 [[nodiscard]] Decision grant_authorize(const Grant& grant, std::string_view capability,
-                                       std::string_view operation, std::string_view resource);
+                                       std::string_view operation, std::string_view resource,
+                                       std::string_view local_ipv4 = {});
+/// True when this capability stores a `rules` array. The array is the policy.
+[[nodiscard]] bool grant_has_rules(const Grant& grant, std::string_view capability) noexcept;
 /// `resources` of a known capability. Empty when the file names none.
 [[nodiscard]] std::vector<std::string> grant_resources(const Grant& grant, std::string_view capability);
 /// How `resources` is stored. Absent stays unrestricted. An empty list grants
@@ -272,33 +283,39 @@ public:
     bool issue_token(std::string_view id, std::string& token, std::string& err) const;
 
     /// One pairing confirm. A new row starts with every grant off. An existing
-    /// paired row loses its grants and its previous token. A revoked row is
-    /// refused. When @p urls is non-empty, that address, pin, and wrapped dial
-    /// token replace the stored dial row. One write. A failure leaves the file
-    /// as it was.
+    /// row, including a revoked one, loses its grants and its previous token
+    /// and is paired again. When @p urls is non-empty, that address, pin, and
+    /// wrapped dial token replace the stored dial row. One write. A failure
+    /// leaves the file as it was.
     bool confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
                       const std::vector<std::string>& urls, std::string_view sealed_dial,
                       std::string& token, Peer& out, std::string& err) const;
 
     /// Local edit of `vfs` and its networks. Only the vfs revision (and the
     /// generation) move, and only when something changed.
+    /// @p expected is that peer's generation when the editor last read it.
+    /// `-1` skips the check. A mismatch writes nothing.
     bool set_grant(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
-                   Peer& out, std::string& err) const;
+                   Peer& out, std::string& err, int expected = -1,
+                   std::string_view resource = {}) const;
 
     /// Replaces vfs and the audio, video, chat, and tools switches. Networks stay.
     /// Each capability revision moves only when that capability changed. A
     /// capability that leaves `on` cancels that peer's live calls for it.
     /// Cap levels are `off`, `ask`, or `on`.
     bool set_caps(std::string_view id, VfsGrant vfs, std::string_view audio, std::string_view video,
-                  std::string_view chat, std::string_view tools, Peer& out, std::string& err) const;
+                  std::string_view chat, std::string_view tools, Peer& out, std::string& err,
+                  int expected = -1, std::string_view resource_capability = {},
+                  std::string_view resource = {}) const;
 
     /// Bool form: true → `on`, false → `off`. Prefer the string overload for `ask`.
     bool set_caps(std::string_view id, VfsGrant vfs, bool audio, bool video, bool chat, bool tools,
-                  Peer& out, std::string& err) const;
+                  Peer& out, std::string& err, int expected = -1) const;
 
     /// `off`, `metadata`, `content`, or `ask`. Other words fail. Networks and the
     /// other capabilities stay. The search revision moves only when the level changes.
-    bool set_search(std::string_view id, std::string_view level, Peer& out, std::string& err) const;
+    bool set_search(std::string_view id, std::string_view level, Peer& out, std::string& err,
+                    int expected = -1) const;
 
     /// One write for vfs, its networks, audio, video, and search. Chat and tools
     /// stay as stored. A failure leaves the previous grant.
@@ -307,7 +324,7 @@ public:
                     std::string& err) const;
 
     /// The token stops working. The row stays so the UI can name the peer.
-    bool revoke(std::string_view id, std::string& err) const;
+    bool revoke(std::string_view id, std::string& err, int expected = -1) const;
 
     /// Deletes the row and cancels that peer's sessions. A missing id succeeds.
     bool forget(std::string_view id, std::string& err) const;

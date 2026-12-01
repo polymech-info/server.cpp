@@ -4,6 +4,8 @@
 
 #include "string/string_utils.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cctype>
 
 namespace media_cli {
@@ -39,6 +41,70 @@ bool machine_local_request(const httplib::Request& req)
     if (lan_hop_present(req))
         return false;
     return is_loopback_addr(req.remote_addr);
+}
+
+std::string arrived_on(const httplib::Request& req)
+{
+    if (is_loopback_addr(req.remote_addr)) {
+        const std::string value = req.get_header_value("X-Tanit-Arrived");
+        if (!value.empty() && value.size() <= 64 && value.find(' ') == std::string::npos
+            && value.find(':') == std::string::npos)
+            return value;
+    }
+    return req.local_addr;
+}
+
+namespace {
+
+bool resource_token(std::string_view name)
+{
+    if (name.empty() || name.size() > 64)
+        return false;
+    for (unsigned char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                        || c == '.' || c == '_' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+std::string named_field(std::string_view body, const char* key, const char* prefix)
+{
+    const nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
+    if (parsed.is_object() && parsed.contains(key) && parsed[key].is_string()) {
+        const std::string name = parsed[key].get<std::string>();
+        if (resource_token(name))
+            return std::string(prefix) + name;
+    }
+    return prefix;
+}
+
+} // namespace
+
+std::string route_access_resource(RouteResource kind, std::string_view path, std::string_view mount,
+                                  std::string_view body)
+{
+    if (kind == RouteResource::Files) {
+        if (!resource_token(mount))
+            return {};
+        return "mount:" + std::string(mount);
+    }
+    if (kind == RouteResource::Tools) {
+        if (path == "/v1/llm/path-tools/call")
+            return named_field(body, "name", "tool:");
+        if (path == "/v1/chat/commands/run")
+            return named_field(body, "id", "command:");
+        return "tool:" + std::string(path);
+    }
+    const char* prefix = "chat:";
+    if (kind == RouteResource::Audio)
+        prefix = "audio:";
+    else if (kind == RouteResource::Video)
+        prefix = "video:";
+    else if (kind == RouteResource::Search)
+        prefix = "search:";
+    return std::string(prefix) + std::string(path);
 }
 
 std::vector<std::string> request_secrets(const httplib::Request& req)

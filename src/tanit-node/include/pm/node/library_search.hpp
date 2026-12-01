@@ -30,6 +30,8 @@ struct SearchCaller {
     bool metadata = false;
     bool content = false;
     bool vfs_read = false;
+    /// Address the connection arrived on. Empty fails a rule that names a network.
+    std::string arrived;
 };
 
 /// @p admit rejects the HTTP call itself (401/403/404). @p shared_file is true

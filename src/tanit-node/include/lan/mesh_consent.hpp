@@ -47,6 +47,8 @@ struct MeshConsentRequest {
     std::string operation;
     std::string resource;
     int capability_revision = 0;
+    /// `allow_peer` generation when the prompt was opened. Persist rejects a mismatch.
+    int document_revision = 0;
 };
 
 struct MeshConsentResult {
@@ -88,7 +90,8 @@ bool apply_mesh_consent_persist(const PairStore& store, Peer& peer, const MeshCo
 /// Allow / Deny / Unsupported pass through. Ask consults tickets, then the
 /// prompt. @p store may be null: Persist* then becomes Deny.
 [[nodiscard]] Decision authorize_peer(const PairStore* store, Peer& peer, std::string_view capability,
-                                      std::string_view operation, std::string_view resource);
+                                      std::string_view operation, std::string_view resource,
+                                      std::string_view local_ipv4 = {});
 
 /// HTTP body helpers. EASK = capability is ask and consent did not allow.
 [[nodiscard]] nlohmann::json mesh_ask_refusal(const Peer& peer, std::string_view capability,

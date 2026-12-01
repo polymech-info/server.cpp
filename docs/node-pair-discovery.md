@@ -1,7 +1,7 @@
 # Node pair and discovery
 
 **Date:** 2026-12-01  
-**Status:** slices 1, 2, 3, and 4 are in the tree. The node forwards chat while the agent is up. One confirm stores a dial token on both sides. Grants stay off.  
+**Status:** slices 1, 2, 3, and 4 are in the tree. The node forwards chat while the agent is up. One confirm stores a dial token on both sides. Grants stay off. §11 is the access redesign. Mesh groups are deferred. The pair file is version 4. Each capability is `rules`. A version 3 file is refused. While the node is up, a grant, a revoke, and a confirm are applied by that process.  
 **Reads with:** [tanit-mesh.md](tanit-mesh.md) (the pair row and the grants), [llm-server.md](../../llm.cpp/docs/llm-server.md) (the agent routes), [overview-android.md](../../../docs/android/overview-android.md) (Discover, Scan, and a typed URL).
 
 A device is not an endpoint. A pairing is not a connection. A service is not a listener.
@@ -130,11 +130,10 @@ TXT:
     id=<installation id, 16 hex, the id already in identity.json>
     role=computer | phone
     fp=<spki sha-256 of this listener>
-    caps=vfs,audio,agent
     pair=1 | 0
 ```
 
-`v=1` records still resolve during the move. They have no `id`. The client treats them as an address to verify, not as a device it already knows.
+`v=1` records still resolve during the move. They have no `id`. The client treats them as an address to verify, not as a device it already knows. `caps` is not advertised. The service list is the authenticated manifest in §3.5.
 
 When the bound port changes, the peer keeps the row and replaces the route:
 
@@ -146,9 +145,9 @@ route is   192.168.1.20:8097
 token unchanged
 ```
 
-`caps` and `pair` tell the list what to show. The manifest in §3.5 is what the client believes after the pin check.
+`pair` tells the list whether a code can be entered. The manifest in §3.5 is what the client believes after the pin check.
 
-While both public listeners still exist, each advertisement names the same installation id and a different `caps` set. The client merges them into one device. Hiding one record because the other process is alive is the failure mode §3.1 is here to remove. After the agent sits behind the node, only the node advertises `role=computer`.
+While both public listeners still exist, each advertisement names the same installation id. The client merges them into one device. Hiding one record because the other process is alive is the failure mode §3.1 is here to remove. After the agent sits behind the node, only the node advertises `role=computer`.
 
 ### 3.4 Identity, routes, services
 
@@ -309,11 +308,11 @@ Today the IPC label ends in `:<port>` (§1). A same-profile listener on a new po
 
 ### 3.12 Where it lives
 
-The pieces land in the groups `packages/server.cpp` already has. This is not a new package and not a second layout beside `node-core`, `node-transports`, and `node-features`.
+The pieces land in the groups `packages/server.cpp` already has. This does not add a layout beside `node-core`, `node-transports`, and `node-features`. The allow decision in §11 uses the existing [`packages/acl.cpp`](../../acl.cpp/README.md). That library is already the role engine. The mesh links it when §11 starts. It does not grow a second one inside `PairStore`.
 
 | Piece | Where |
 |---|---|
-| Installation id, pair file, grants, bind, the profile lock | `node-core` |
+| Installation id, pair file, grants, bind, the profile lock | `node-core`. The file stays here. §11's allow check is `pm::acl::Policy`. The node registers the capability names |
 | mDNS announce and browse, the TLS proxy | `node-transports` (beside `mdns_win.cpp` and `lan_win.cpp`) |
 | Service manifest, the agent route adapter | `node-features` |
 | Peer routes and the dial order in §3.6 | The dial side `server.cpp` already owns. Phone and desktop compile it |
@@ -377,6 +376,7 @@ Two parts of §3 are ahead of this tree. They do not land on a guess.
 | 5 | Mutual confirm, after §6 | One code pairs both directions |
 | 6 | Advanced port policy, firewall copy, the messages in §3.10 | A blocked port is explained |
 | 7 | Rendezvous, optional | A paired device can learn an endpoint when multicast and the tailnet are both absent |
+| 8 | §11. Rule evaluator, then version 4 and the owner | Groups are whole rules. One process writes the pair file. A confirm still grants nothing |
 
 Existing pair rows move only when the id is already the installation id, or when a live connection proves the token. A display name or a shared IP is not enough to combine two rows or to combine their grants.
 
@@ -437,7 +437,7 @@ Done. Acceptance row 2 passes at the node. A phone reading a file during that st
 
 Done. One confirm stores a dial row on both sides. `listen` and `return_token` travel with the ticket secret. Grants stay off. A scanner that omits those fields still pairs one way. `npm run test:phone-peer` covers both directions from one confirm, then the older announce. `npm run android:pair` is still the lab check for a phone and an emulator. It was not run for this slice.
 
-Firewall copy, the plain messages in §3.10, and a rendezvous stay after this. They are not required for the four slices above.
+Firewall copy, the plain messages in §3.10, and a rendezvous stay after this. They are not required for the four slices above. §11 is the access redesign after that. The pair file those slices write is version 4.
 
 ## 10. Acceptance
 
@@ -460,3 +460,167 @@ The default path is: install on both devices, open devices, choose the computer,
 | 13 | A paired device reconnects after an upgrade |
 | 14 | A transfer in progress loses the network and is not written twice |
 | 15 | Saving settings keeps a fixed port and shows the bound port beside it |
+
+## 11. Access, groups, and one owner
+
+This is the design after the four slices. Mesh groups are deferred. Version 3 and a file lock that any local process can take are what the pair file does now. Nothing here changes the pairing handshake, the token, or the rule that a confirm stores every grant off.
+
+What is in the tree, without groups: `pm::acl::Policy` checks independent rules, and `grant_authorize` does the same when a capability object contains `rules`. A read on `mount:photos` and a write on `mount:documents` stay two rules. The saved `level` is `off`, so a reader that only understands the single level does not inherit the wider one. A folder write asks again for that mount. A confirm still writes one level and no `rules` array.
+
+[`packages/acl.cpp`](../../acl.cpp/README.md) answers two questions. The role engine already evaluates `vfs-settings.json`. `pm::acl::Policy` evaluates independent rules: a subject, a capability, an operation, a resource, and the conditions on that one rule. The mesh, the folder host, and a later vault each register their own vocabulary. The library does not contain `audio.capture`, `chat.turn`, or a bearer token.
+
+`PairStore` keeps the row: installation id, trust, token hash, pin, routes, and the wrapped dial token. It stops being the place that interprets a level. Kotlin and TypeScript show the decision the owner returned. They do not run a second copy of the evaluator.
+
+### 11.1 Subjects
+
+A subject is `kind:id`. The kinds are `device`, `user`, `group`, and `role`. The id has no colon. A folder user, a paired device, and a group cannot collide by sharing a bare string.
+
+| List | Subject | Where it is stored |
+|---|---|---|
+| Folder group | `user:<uuid>`, `user:anonymous`, or `user:authenticated` | `vfs-settings.json` beside that folder |
+| Mesh group | `device:<installation id>` | The version 4 pair file |
+
+A folder group named `family` and a mesh group named `family` do not share members. Linking `acl.cpp` does not apply `vfs-settings.json` to a paired phone. A mesh allow is "may this device call this capability on this resource." A folder allow, once a host turns it on, is a later check inside a mount the mesh allow already passed. The host maps a device to a folder user explicitly. The peer id is not that user.
+
+For the first mesh release a group stores its rules directly. A reusable `role:` can name a shared rule set later. Nested mesh groups wait. Role parents stay available, with cycle detection and a depth limit of 8.
+
+### 11.2 Strings outside, a decision inside
+
+Capability ids, operation ids, levels, subjects, groups, and resources are strings on disk, on the wire, and in Kotlin, TypeScript, JNI, and IPC. `Decision` is the stable set: `Deny`, `Allow`, `Ask`, `Unsupported`. Callers see `deny`, `allow`, `ask`, and `unsupported`. The compiled form inside the owner is an operation mask and integer capability ids. That form is not serialized.
+
+`off` is not a level in the registry. A rule stored as `off` contributes nothing. `ask` is a level whose decision is Ask for the operations that level lists. Ask never becomes Allow inside the rule.
+
+The node registers the vocabulary. Adding a capability is a registration, not a change to `acl.cpp`. The local executable is the list. A peer cannot supply a new capability or a new operation. Unknown names still round-trip in the pair file and stay unauthorized until this build registers them and the owner accepts the stored rule on purpose. An upgrade does not turn a previously ignored grant on by itself.
+
+A missing `resources` field means every resource that capability publishes. An empty array matches nothing. Version 3 already uses that split: a missing list is unrestricted, and an empty or malformed list allows none (`grant_resource_policy`). Version 4 keeps the split. Migration must not turn a missing list into `[]`, or an empty list into a missing field. Resource ids match in full. The version 3 `prefix*` form is not part of this evaluator.
+
+The operation lists below are the ones `grant_authorize` already uses. A new route registers its operation before a rule can allow it.
+
+| Capability | Levels and the operations they cover |
+|---|---|
+| `vfs` | `read`: list, stat, read, resolve. `write`: those, plus write, mkdir, move, delete. `ask`: the write set, answered as Ask |
+| `search` | `metadata`: query. `content`: query, read. `ask`: those, answered as Ask |
+| `audio.capture`, `video.capture`, `chat.turn`, `tools.call` | `use`: the operations that route registers. `ask`: the same operations, answered as Ask |
+
+A level the capability did not register is rejected and the file stays as it was. `write` on `audio.capture` is that case.
+
+### 11.3 Whole rules
+
+A group is local. It has an id, a display name, device members, and rules. It has no token, no pin, and no route. Nothing dials a group. Membership is an edit on this device. A peer cannot add itself. A new group has no rules and no members. A confirm does not add the new device to a group.
+
+Each rule is one capability, one level, one resource set, and one condition set. The check walks the device's own rules and the rules of each group it belongs to. It does not merge those fields into a new rule.
+
+Family grants `vfs` `read` on `mount:photos`. Work grants `vfs` `write` on `mount:documents`. The phone is in both. The phone can read photos and write documents. It cannot write photos. A merge that took the higher level and the union of the resource lists would allow that write. That merge is not this check.
+
+The same rule applies to networks. A write limited to `lan` and a read limited to `vpn` do not become a write on the VPN.
+
+| Matching rules | Decision |
+|---|---|
+| One rule allows the operation on that resource under the current conditions | Allow |
+| None allow it, and one rule asks for it | Ask |
+| None match | Deny |
+
+`off` adds no row to that table. There is no negative rule in version 4. Taking the device out of the group is how a group grant goes away.
+
+These gates run before the rule check, in the owner. A group rule cannot override them.
+
+| Gate | Decision |
+|---|---|
+| The peer is not paired, or the credential epoch moved | Deny |
+| The resource is not published, or the vault that holds it is locked | Deny |
+| This build has no such capability or operation | Unsupported |
+| The folder ACL, when that host is on, denies the path | Deny |
+
+Every layer that applies has to allow the request. Mesh allow and folder deny is deny. Ask is not yet permission: the owner collects consent, then checks the gates and the rules again. VFS containment still applies after an allow.
+
+One device's groups do not travel. Desktop B being in a group on phone A does not put desktop B in a group on phone C, and it does not let phone C read A by asking B.
+
+### 11.4 What the peer is shown
+
+`GET /v1/lan/grant` returns the rules that apply to the caller. One level per capability cannot represent a read on photos and a write on documents. The body is the rules, not a merged level.
+
+```json
+{
+  "revision": "42",
+  "capabilities": {
+    "vfs": {
+      "revision": "18",
+      "rules": [
+        { "level": "read", "resources": ["mount:photos"] },
+        { "level": "write", "resources": ["mount:documents"] }
+      ]
+    }
+  }
+}
+```
+
+Revisions are decimal strings on the wire and `uint64` in the owner. The body has no group names, no member lists, and no other device's rules. A directory entry still lists operations in `can`.
+
+A group edit rebuilds the compiled rules for every member of that group, bumps the store revision and those members' capability revisions, and drops their session admission. Comparing two policies to decide whether the change was only a widening waits until a request rechecks the resource it is touching. Until then, a group change invalidates the members it affected.
+
+The generations stay separate. The store revision moves on every committed edit. The pairing generation moves when a pair is established. The credential epoch moves when the token changes. The capability revision moves when that subject's rules change. A vault generation moves when the vault locks. `LiveSession` watches the ones it consumed.
+
+### 11.5 Version 4
+
+The file stays `lan/devices.json`. This build reads and writes version 4 only. Versions 1, 2, and 3 are refused. Delete the file and pair again. There is no migration and no `groups` array.
+
+Identity, trust, `token_sha256`, `tls_fp`, `urls`, and `dial_token` stay on the device row. A known capability is `revision` and `rules`. A capability `level` is invalid. A rule level is `off`, `ask`, `read`, `write`, `metadata`, `content`, or `use`. `on` is not a rule level. A confirm writes one `off` rule for every known capability.
+
+```json
+{
+  "version": 4,
+  "identity": "7b31f8c2e5f60718",
+  "devices": [
+    {
+      "id": "a1b2c3d4e5f60718",
+      "trust": "paired",
+      "allow_peer": {
+        "vfs": {
+          "revision": 1,
+          "rules": [ { "level": "off" } ]
+        }
+      }
+    }
+  ]
+}
+```
+
+A re-pair clears that device's rules and stores every rule `off`. A capability this build does not register is copied through and stays unauthorized. Readers reject version 5 and above the same way. An unknown version is a hard error, not an empty peer list.
+
+### 11.6 One writer
+
+The file lock on `devices.json` makes one read-modify-write atomic. The node, the CLI, and a settings action in another process can still each be a writer, one after another. The profile's live node is the writer. §3.11 already refuses a second `node serve` for that profile.
+
+| Caller | What it does |
+|---|---|
+| Settings and the device list | Send the edit over the local IPC the tray already has. They do not open `devices.json` |
+| CLI pair, grant, group, and revoke | Send that IPC while the node is up. While it is down, the command takes the profile lock, applies the one edit, and exits |
+| Agent | Does not write the pair file. A grant change is IPC to the node |
+| Phone UI | JNI into the listener process. Kotlin does not write the file |
+| A second node for the same profile | Does not bind, and does not open the pair file |
+
+Authorize for a request runs in the owner against the compiled snapshot. A cache in another process is a display copy. The owner compiles the snapshot when a write commits. A request looks up the subject and walks that subject's rules. It does not parse JSON, walk the file, or rebuild a group on the hot path.
+
+Each action carries the store revision the editor last read. A mismatch is rejected and the file stays as it was. The reply is the new revision or the error. The reply does not include a token, a pin, or a dial secret.
+
+| Action | Effect |
+|---|---|
+| `pair.apply` | The confirm `confirm_pair` already performs. Grants off, no group membership |
+| `grant.set` | Replace the rules of one peer or one group |
+| `group.members` | Replace one group's member list. Every member is a current device row |
+| `pair.revoke` | Drop the token, clear the rules, remove the id from every group, cancel sessions |
+
+The file lock remains the backstop for the CLI command that runs while the node is down, and for a crash during the rename.
+
+### 11.7 Order
+
+The evaluator is in the tree: `pm::acl::Policy` in [`policy.hpp`](../../acl.cpp/include/pm/acl/policy.hpp), exercised by `packages/acl.cpp` `npm test`. PairStore writes version 4. Firewall copy and rendezvous do not block the rest, and the rest does not block them.
+
+| Step | Change | Result |
+|---|---|---|
+| 1 | Rule check in `acl.cpp`, and the same check on one peer's `rules` | Done. Photos and documents do not combine. Groups are not written |
+| 2 | Version 4 is the only pair file. Each capability is `rules`. A confirm writes every rule `off` | Done. Versions 1, 2, and 3 are refused |
+| 3 | Confirm, grant, and revoke go through the owner while the node is up, with the expected revision | Done. A mismatch is rejected and the file stays. While the node is down, the command writes once under the file lock |
+| 4 | Groups | A later edit can add a group, which this design still describes and this build does not create |
+
+Done when a grant edit from the CLI, with the node up, does not write the file itself; a peer in two groups gains each group's rule unchanged; a confirm adds no membership; revoke removes membership and cancels the token; and a stale revision is rejected.

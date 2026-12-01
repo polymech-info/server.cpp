@@ -37,6 +37,9 @@ struct LlmVfsAccess {
     /// `resources`). Used with `all_mounts == false`. A refused mount is absent
     /// from `/v1/vfs/mounts` and answers 404 everywhere else.
     std::function<bool(std::string_view mount)> mount_allowed;
+    /// Set when the pair row stores `rules`. A write on one mount does not
+    /// apply to another. Empty means `write` covers every visible mount.
+    std::function<bool(std::string_view operation, std::string_view mount)> operation_allowed;
 };
 
 using LlmVfsAuthorize = std::function<bool(const httplib::Request&, httplib::Response&, LlmVfsAccess&)>;

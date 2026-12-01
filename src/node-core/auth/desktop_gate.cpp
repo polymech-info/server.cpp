@@ -63,54 +63,61 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
         return false;
     }
     if (g_lan) {
-        const char* need = nullptr;
-        switch (grant) {
-        case pm::server::RouteGrant::Files:
-        case pm::server::RouteGrant::FilesOrTools:
-            need = "files";
-            break;
-        case pm::server::RouteGrant::Audio:
-            need = "audio";
-            break;
-        case pm::server::RouteGrant::Video:
-            need = "video";
-            break;
-        case pm::server::RouteGrant::Chat:
-        case pm::server::RouteGrant::ChatAndTools:
-            need = "chat";
-            break;
-        case pm::server::RouteGrant::Tools:
-            need = "tools";
-            break;
-        case pm::server::RouteGrant::Search:
-            need = "search";
-            break;
-        case pm::server::RouteGrant::SearchContentOrFiles:
-            need = "search.content";
-            break;
-        default:
-            break;
-        }
+        const std::string mount = req.has_param("mount") ? req.get_param_value("mount") : std::string{};
+        const std::string arrived = arrived_on(req);
         for (const auto& secret : secrets) {
-            lan::DeviceAuth dev;
-            if (!(need ? g_lan->authorize(secret, dev, need) : g_lan->authorize(secret, dev)))
+            bool known = false;
+            auto holds = [&](const char* scope, RouteResource kind) {
+                lan::DeviceAuth dev;
+                const std::string named = route_access_resource(kind, req.path, mount, req.body);
+                if (!g_lan->authorize(secret, dev, scope, arrived, named))
+                    return false;
+                known = true;
+                return dev.has(scope);
+            };
+            bool ok = false;
+            switch (grant) {
+            case pm::server::RouteGrant::Files:
+                ok = holds("files", RouteResource::Files);
+                break;
+            case pm::server::RouteGrant::Audio:
+                ok = holds("audio", RouteResource::Audio);
+                break;
+            case pm::server::RouteGrant::Video:
+                ok = holds("video", RouteResource::Video);
+                break;
+            case pm::server::RouteGrant::Chat:
+                ok = holds("chat", RouteResource::Chat);
+                break;
+            case pm::server::RouteGrant::Tools:
+                ok = holds("tools", RouteResource::Tools);
+                break;
+            case pm::server::RouteGrant::FilesOrTools:
+                ok = holds("files", RouteResource::Files) || holds("tools", RouteResource::Tools);
+                break;
+            case pm::server::RouteGrant::ChatAndTools:
+                ok = holds("chat", RouteResource::Chat) && holds("tools", RouteResource::Tools);
+                break;
+            case pm::server::RouteGrant::Search:
+                ok = holds("search", RouteResource::Search)
+                     || holds("search.content", RouteResource::Search);
+                break;
+            case pm::server::RouteGrant::SearchContentOrFiles:
+                ok = holds("search.content", RouteResource::Search)
+                     || holds("files", RouteResource::Files);
+                break;
+            default: {
+                lan::DeviceAuth dev;
+                if (!g_lan->authorize(secret, dev))
+                    break;
+                known = true;
+                ok = pm::server::route_grant_allows(grant, dev.scopes);
+                break;
+            }
+            }
+            if (!known)
                 continue;
-            if (!pm::server::route_grant_allows(grant, dev.scopes)
-                && grant == pm::server::RouteGrant::FilesOrTools
-                && g_lan->authorize(secret, dev, "tools")
-                && pm::server::route_grant_allows(grant, dev.scopes))
-                return true;
-            if (!pm::server::route_grant_allows(grant, dev.scopes)
-                && grant == pm::server::RouteGrant::ChatAndTools
-                && g_lan->authorize(secret, dev, "tools")
-                && pm::server::route_grant_allows(grant, dev.scopes))
-                return true;
-            if (!pm::server::route_grant_allows(grant, dev.scopes)
-                && grant == pm::server::RouteGrant::SearchContentOrFiles
-                && g_lan->authorize(secret, dev, "files")
-                && pm::server::route_grant_allows(grant, dev.scopes))
-                return true;
-            if (!pm::server::route_grant_allows(grant, dev.scopes)) {
+            if (!ok) {
                 deny(res, 403, "this peer is not allowed to call that route",
                      "invalid_request_error", "insufficient_scope");
                 return false;
@@ -140,14 +147,23 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
                  "insufficient_scope");
             return false;
         }
+        if (!machine_local_request(req)) {
+            deny(res, 403, "the serve key does not open folders from the network",
+                 "invalid_request_error", "insufficient_scope");
+            return false;
+        }
         access.full = true;
         access.all_mounts = true;
         return true;
     }
     if (g_lan) {
+        const std::string mount = req.has_param("mount") ? req.get_param_value("mount") : std::string{};
+        const std::string arrived = arrived_on(req);
+        const std::string resource =
+            route_access_resource(RouteResource::Files, req.path, mount, req.body);
         for (const auto& secret : secrets) {
             lan::DeviceAuth dev;
-            if (!g_lan->authorize(secret, dev, "files"))
+            if (!g_lan->authorize(secret, dev, "files", arrived, resource))
                 continue;
             if (!dev.has("files")) {
                 res.status = 403;
@@ -162,7 +178,8 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
             logger::info(std::string("[peer] vfs ") + dev.id);
             access.write = dev.write;
             access.mount_allowed = dev.mount_allowed;
-            access.all_mounts = !static_cast<bool>(dev.mount_allowed);
+            access.operation_allowed = dev.operation_allowed;
+            access.all_mounts = dev.all_mounts;
             access.grant_revision = dev.revision;
             access.still_granted = [id = dev.id, revision = dev.revision, credential = dev.credential]() {
                 return g_lan && g_lan->grant_current(id, credential, revision);

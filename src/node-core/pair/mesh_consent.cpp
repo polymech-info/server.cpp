@@ -1,6 +1,7 @@
 #include "lan/mesh_consent.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace pm::lan {
@@ -12,7 +13,10 @@ struct Ticket {
     std::string operation;
     std::string resource;
     int capability_revision = 0;
+    std::chrono::steady_clock::time_point expires{};
 };
+
+constexpr std::chrono::minutes k_allow_once = std::chrono::minutes(15);
 
 std::mutex g_mu;
 MeshConsentPrompt g_prompt;
@@ -22,7 +26,8 @@ bool ticket_match(const Ticket& t, std::string_view peer_id, std::string_view ca
                   std::string_view operation, std::string_view resource, int revision) noexcept
 {
     return t.peer_id == peer_id && t.capability == capability && t.operation == operation
-           && t.resource == resource && t.capability_revision == revision;
+           && t.resource == resource && t.capability_revision == revision
+           && std::chrono::steady_clock::now() < t.expires;
 }
 
 bool capability_names(std::string_view ticket, std::string_view want)
@@ -44,6 +49,7 @@ void add_ticket_unlocked(const MeshConsentRequest& ask)
     next.operation = ask.operation;
     next.resource = ask.resource;
     next.capability_revision = ask.capability_revision;
+    next.expires = std::chrono::steady_clock::now() + k_allow_once;
     g_tickets.erase(std::remove_if(g_tickets.begin(), g_tickets.end(),
                                    [&](const Ticket& t) {
                                        return t.peer_id == next.peer_id && t.capability == next.capability;
@@ -92,6 +98,7 @@ MeshConsentRequest make_mesh_consent_request(const Peer& peer, std::string_view 
     ask.operation = std::string(operation);
     ask.resource = std::string(resource);
     ask.capability_revision = grant_capability_revision(peer.allow_peer, capability);
+    ask.document_revision = peer.allow_peer.revision;
     return ask;
 }
 
@@ -124,7 +131,8 @@ bool apply_mesh_consent_persist(const PairStore& store, Peer& peer, const MeshCo
             err = "vfs consent must be read or write";
             return false;
         }
-        return store.set_grant(peer.id, vfs, peer.allow_peer.networks, peer, err);
+        return store.set_grant(peer.id, vfs, peer.allow_peer.networks, peer, err, ask.document_revision,
+                               ask.resource);
     }
 
     if (answer != MeshConsentAnswer::PersistOn) {
@@ -148,19 +156,17 @@ bool apply_mesh_consent_persist(const PairStore& store, Peer& peer, const MeshCo
         err = "unknown capability for persist";
         return false;
     }
-    return store.set_caps(peer.id, peer.allow_peer.vfs, audio, video, chat, tools, peer, err);
+    return store.set_caps(peer.id, peer.allow_peer.vfs, audio, video, chat, tools, peer, err,
+                          ask.document_revision, ask.capability, ask.resource);
 }
 
 Decision authorize_peer(const PairStore* store, Peer& peer, std::string_view capability,
-                        std::string_view operation, std::string_view resource)
+                        std::string_view operation, std::string_view resource,
+                        std::string_view local_ipv4)
 {
-    const Decision first = grant_authorize(peer.allow_peer, capability, operation, resource);
+    const Decision first = grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4);
     if (first != Decision::Ask)
         return first;
-
-    const int revision = grant_capability_revision(peer.allow_peer, capability);
-    if (mesh_consent_ticket_allows(peer.id, capability, operation, resource, revision))
-        return Decision::Allow;
 
     const MeshConsentRequest ask = make_mesh_consent_request(peer, capability, operation, resource);
     MeshConsentResult picked;
@@ -190,7 +196,7 @@ Decision authorize_peer(const PairStore* store, Peer& peer, std::string_view cap
     if (!apply_mesh_consent_persist(*store, peer, ask, picked.answer, err))
         return Decision::Deny;
     // Persist cleared ask; re-check so resource lists still apply.
-    return grant_authorize(peer.allow_peer, capability, operation, resource) == Decision::Allow
+    return grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4) == Decision::Allow
                ? Decision::Allow
                : Decision::Deny;
 }

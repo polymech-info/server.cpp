@@ -166,6 +166,42 @@ nlohmann::json read_doc(const std::filesystem::path& file)
     return doc.is_object() ? doc : nlohmann::json::object();
 }
 
+int doc_version(const nlohmann::json& doc)
+{
+    if (doc.contains("version") && doc["version"].is_number_integer())
+        return doc["version"].get<int>();
+    return 0;
+}
+
+bool dial_book_current(const nlohmann::json& doc)
+{
+    return doc_version(doc) == 1;
+}
+
+std::string dial_book_version_error(const nlohmann::json& doc)
+{
+    return "the dial book is version " + std::to_string(doc_version(doc))
+           + "; only version 1 is supported. Delete it and announce the phone again";
+}
+
+/// Absent file: @p err stays empty and the function returns false.
+/// Another version: @p err is set and the function returns false.
+bool read_dial_doc(const std::filesystem::path& file, nlohmann::json& doc, std::string& err)
+{
+    err.clear();
+    std::error_code ec;
+    if (file.empty() || !std::filesystem::exists(file, ec))
+        return false;
+    doc = read_doc(file);
+    if (!dial_book_current(doc)) {
+        err = dial_book_version_error(doc);
+        return false;
+    }
+    if (!doc.contains("peers") || !doc["peers"].is_array())
+        doc["peers"] = nlohmann::json::array();
+    return true;
+}
+
 bool write_doc(const std::filesystem::path& file, const nlohmann::json& doc, std::string& err)
 {
     std::error_code ec;
@@ -222,7 +258,7 @@ std::vector<Peer> PeerBook::peers() const
         if (!path.empty()) {
             std::ifstream in(path);
             nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
-            if (doc.is_object()) {
+            if (doc.is_object() && doc_version(doc) == 4) {
                 const char* list_key = doc.contains("devices") ? "devices" : "peers";
                 if (doc.contains(list_key) && doc[list_key].is_array()) {
                     for (const auto& row : doc[list_key]) {
@@ -252,7 +288,7 @@ std::vector<Peer> PeerBook::peers() const
     if (file.empty())
         return out;
     const nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
+    if (!dial_book_current(doc) || !doc.contains("peers") || !doc["peers"].is_array())
         return out;
     for (const auto& row : doc["peers"]) {
         if (!row.is_object())
@@ -327,10 +363,12 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
         return false;
     }
     std::lock_guard lock(mu_);
-    nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
-        doc["peers"] = nlohmann::json::array();
-    doc["version"] = 1;
+    nlohmann::json doc;
+    if (!read_dial_doc(file, doc, err)) {
+        if (!err.empty())
+            return false;
+        doc = nlohmann::json{{"version", 1}, {"peers", nlohmann::json::array()}};
+    }
     nlohmann::json& rows = doc["peers"];
     nlohmann::json* row = row_of(rows, authority);
     if (!row) {
@@ -368,15 +406,15 @@ void PeerBook::drop_token(std::string_view authority)
     if (file.empty())
         return;
     std::lock_guard lock(mu_);
-    nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
+    nlohmann::json doc;
+    std::string err;
+    if (!read_dial_doc(file, doc, err))
         return;
     nlohmann::json* row = row_of(doc["peers"], authority);
     if (!row || !row->contains("token"))
         return;
     row->erase("token");
     row->erase("inbound");
-    std::string err;
     (void)write_doc(file, doc, err);
 }
 
@@ -388,8 +426,9 @@ void PeerBook::drop_token_if_matches(std::string_view authority, std::string_vie
     if (file.empty())
         return;
     std::lock_guard lock(mu_);
-    nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
+    nlohmann::json doc;
+    std::string err;
+    if (!read_dial_doc(file, doc, err))
         return;
     nlohmann::json* row = row_of(doc["peers"], authority);
     if (!row || !row->contains("token"))
@@ -399,7 +438,6 @@ void PeerBook::drop_token_if_matches(std::string_view authority, std::string_vie
         return;
     row->erase("token");
     row->erase("inbound");
-    std::string err;
     (void)write_doc(file, doc, err);
 }
 
@@ -411,8 +449,9 @@ void PeerBook::note_grant(std::string_view authority, int revision, const std::s
     if (file.empty())
         return;
     std::lock_guard lock(mu_);
-    nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
+    nlohmann::json doc;
+    std::string err;
+    if (!read_dial_doc(file, doc, err))
         return;
     nlohmann::json* row = row_of(doc["peers"], authority);
     if (!row)
@@ -423,7 +462,6 @@ void PeerBook::note_grant(std::string_view authority, int revision, const std::s
     if (have && revision == known && vfs == known_vfs)
         return;
     (*row)["inbound"] = {{"revision", revision}, {"vfs", vfs}};
-    std::string err;
     (void)write_doc(file, doc, err);
 }
 
@@ -436,8 +474,9 @@ void PeerBook::forget_revoked_device(std::string_view id)
         const std::filesystem::path file = peers_file();
         if (!file.empty()) {
             std::lock_guard lock(mu_);
-            nlohmann::json doc = read_doc(file);
-            if (doc.contains("peers") && doc["peers"].is_array()) {
+            nlohmann::json doc;
+            std::string err;
+            if (read_dial_doc(file, doc, err)) {
                 nlohmann::json kept = nlohmann::json::array();
                 for (auto& row : doc["peers"]) {
                     if (!row.is_object())
@@ -452,7 +491,6 @@ void PeerBook::forget_revoked_device(std::string_view id)
                 }
                 if (kept.size() != doc["peers"].size()) {
                     doc["peers"] = std::move(kept);
-                    std::string err;
                     (void)write_doc(file, doc, err);
                 }
             }
@@ -502,9 +540,9 @@ bool PeerBook::forget_peer(std::string_view authority, std::string& err)
         return false;
     }
     std::lock_guard lock(mu_);
-    nlohmann::json doc = read_doc(file);
-    if (!doc.contains("peers") || !doc["peers"].is_array())
-        return true;
+    nlohmann::json doc;
+    if (!read_dial_doc(file, doc, err))
+        return err.empty();
     nlohmann::json kept = nlohmann::json::array();
     for (auto& row : doc["peers"]) {
         if (!row.is_object() || row.value("id", std::string{}) != authority)

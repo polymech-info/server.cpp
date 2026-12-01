@@ -649,18 +649,27 @@ std::vector<SharedRoot> visible_roots(std::vector<SharedRoot> roots, const LlmVf
 }
 
 /// What the caller may do on a mount. `write` also means mkdir, move, delete, touch.
-nlohmann::json can_json(const LlmVfsAccess& access)
+nlohmann::json can_json(const LlmVfsAccess& access, std::string_view mount = {})
 {
-    if (access.full || access.write)
+    const bool write = access.full || (access.operation_allowed
+                                            ? access.operation_allowed("write", mount)
+                                            : access.write);
+    if (write)
         return nlohmann::json::array(
             {"list", "stat", "read", "write", "mkdir", "move", "delete", "touch"});
     return nlohmann::json::array({"list", "stat", "read"});
 }
 
-bool write_allowed(const LlmVfsAccess& access, httplib::Response& res)
+bool write_allowed(const LlmVfsAccess& access, httplib::Response& res, std::string_view mount = {})
 {
-    if (access.full || access.write)
+    if (access.full)
         return true;
+    if (!mount.empty() && access.operation_allowed) {
+        if (access.operation_allowed("write", mount))
+            return true;
+    } else if (access.write) {
+        return true;
+    }
     nlohmann::json body = fail_body("EGRANT", "write is not granted");
     if (access.grant_revision > 0) {
         body["vfs_revision"] = access.grant_revision;
@@ -732,7 +741,7 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
                 {"uri", vfs_uri(authority, root.name, {})},
                 {"host", authority},
                 {"kind", "folder"},
-                {"can", can_json(access)},
+                {"can", can_json(access, root.name)},
             });
         }
         send_json(res, 200, {{"ok", true}, {"mounts", std::move(mounts)}});
@@ -801,7 +810,7 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             {"ok", true},
             {"mount", loc.mount},
             {"uri", vfs_uri(authority, loc.mount, loc.path)},
-            {"can", can_json(access)},
+            {"can", can_json(access, loc.mount)},
             {"entries", std::move(entries)},
             {"total", listed.total},
         };
@@ -974,6 +983,10 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             drain();
             return;
         }
+        if (!write_allowed(access, res, loc.mount)) {
+            drain();
+            return;
+        }
         TransferGate::Slot slot(*transfers, k_transfer_wait_ms);
         if (!slot) {
             send_json(res, 503, fail_body("EBUSY", "too many transfers in progress"));
@@ -1038,6 +1051,8 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             send_store_error(res, open_err);
             return;
         }
+        if (!write_allowed(access, res, loc.mount))
+            return;
         const auto touched = store->touch(pm::vfs::Caller{}, loc.mount, loc.path, op_ctx(access));
         if (touched.error) {
             send_store_error(res, touched.error);
@@ -1074,6 +1089,8 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             send_store_error(res, open_err);
             return;
         }
+        if (!write_allowed(access, res, loc.mount))
+            return;
         const auto made = store->mkdir(pm::vfs::Caller{}, loc.mount, loc.path, op_ctx(access));
         if (made.error) {
             send_store_error(res, made.error);
@@ -1110,6 +1127,8 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             send_store_error(res, open_err);
             return;
         }
+        if (!write_allowed(access, res, loc.mount))
+            return;
         if (loc.path.empty()) {
             send_json(res, 400, fail_body("EINVAL", "path is required"));
             return;
@@ -1160,6 +1179,8 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             send_json(res, 404, fail_body("ENOENT", "unknown mount"));
             return;
         }
+        if (!write_allowed(access, res, from.mount) || !write_allowed(access, res, to.mount))
+            return;
         pm::vfs::Error open_err;
         const auto store = registry->get(roots, open_err);
         if (open_err || !store) {

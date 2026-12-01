@@ -128,6 +128,9 @@ struct PeerListener::Impl {
     int port = 0;
     std::atomic<bool> pair_open{false};
     std::string pair_secret;
+    bool pair_held = false;
+    std::uint64_t pair_generation = 0;
+    std::uint64_t pair_held_generation = 0;
     std::chrono::steady_clock::time_point pair_expires{};
     int pair_failures = 0;
     std::chrono::steady_clock::time_point pair_locked{};
@@ -291,7 +294,9 @@ bool PeerListener::open_pair_window(const std::string& name, const std::string& 
             err = "too many pairing attempts";
             return false;
         }
+        ++impl_->pair_generation;
         impl_->pair_secret = secret;
+        impl_->pair_held = false;
         impl_->pair_open = true;
         impl_->pair_expires = now + std::chrono::seconds(300);
         pin = impl_->pin;
@@ -309,6 +314,8 @@ bool PeerListener::open_pair_window(const std::string& name, const std::string& 
         std::lock_guard<std::mutex> lock(impl_->mu);
         impl_->pair_open = false;
         impl_->pair_secret.clear();
+        impl_->pair_held = false;
+        ++impl_->pair_generation;
         err = "the pairing code does not fit";
         return false;
     }
@@ -321,6 +328,8 @@ void PeerListener::close_pair_window()
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->pair_open = false;
     impl_->pair_secret.clear();
+    impl_->pair_held = false;
+    ++impl_->pair_generation;
 }
 
 void PeerListener::stop()
@@ -340,6 +349,8 @@ void PeerListener::stop()
         impl_->port = 0;
         impl_->pair_open = false;
         impl_->pair_secret.clear();
+        impl_->pair_held = false;
+        ++impl_->pair_generation;
     }
     if (watch.joinable())
         watch.join();
@@ -466,23 +477,48 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             send(res, 400, refusal("EPAIR", "The return address is not valid."));
             return;
         }
-        bool claimed = false;
+        std::uint64_t generation = 0;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
-            if (!impl_->pair_open || !same_secret(secret, impl_->pair_secret)) {
+            if (impl_->pair_held) {
+                send(res, 409, refusal("EPAIR", "Pairing is already being saved."));
+                return;
+            }
+            if (!impl_->pair_open) {
                 send(res, 404, refusal("EPAIR", "No pairing window is open."));
                 return;
             }
-            impl_->pair_open = false;
-            impl_->pair_secret.clear();
-            claimed = true;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= impl_->pair_expires) {
+                impl_->pair_open = false;
+                impl_->pair_secret.clear();
+                ++impl_->pair_generation;
+                send(res, 410, refusal("EPAIR", "The pairing window expired."));
+                return;
+            }
+            if (impl_->pair_failures >= 8 && now < impl_->pair_locked) {
+                res.set_header("Retry-After", "30");
+                send(res, 429, refusal("EPAIR", "Too many pairing attempts."));
+                return;
+            }
+            if (!same_secret(secret, impl_->pair_secret)) {
+                send(res, 404, refusal("EPAIR", "No pairing window is open."));
+                return;
+            }
+            impl_->pair_held = true;
+            impl_->pair_held_generation = impl_->pair_generation;
+            generation = impl_->pair_generation;
         }
-        if (!claimed)
-            return;
+        auto release_hold = [this, generation]() {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            if (impl_->pair_held_generation == generation)
+                impl_->pair_held = false;
+        };
         std::string sealed;
         std::string err;
         if (mutual) {
             if (!shared->host.seal_token || !shared->host.seal_token(return_token, sealed, err)) {
+                release_hold();
                 send(res, 403, refusal("EPAIR", "Pairing was refused."));
                 return;
             }
@@ -492,12 +528,20 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         const std::vector<std::string> urls = mutual ? std::vector<std::string>{listen} : std::vector<std::string>{};
         if (!shared->store.confirm_pair(device_id, device_name, mutual ? tls_fp : std::string{}, urls, sealed,
                                         token, peer, err)) {
+            release_hold();
             send(res, 403, refusal("EPAIR", "Pairing was refused."));
             return;
         }
         std::string pin;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
+            if (impl_->pair_held_generation == generation) {
+                if (same_secret(secret, impl_->pair_secret)) {
+                    impl_->pair_open = false;
+                    impl_->pair_secret.clear();
+                }
+                impl_->pair_held = false;
+            }
             pin = impl_->pin;
         }
         shared->note(false, std::string("[phone-vfs] paired ") + device_id);
@@ -555,11 +599,12 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         if (!shared->admit(req, res, peer))
             return;
         {
+            const std::string arrived = arrived_on(req);
             const pm::lan::Decision first =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "");
+                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
-                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "")
+                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived)
                     : first;
             if (decided != pm::lan::Decision::Allow) {
                 shared->note(true, shared->where(req) + " deny grant peer=" + peer.id);
@@ -657,12 +702,13 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             send(res, 403, pm::lan::mesh_grant_refusal(peer, "Folder access is off for this device."));
             return false;
         }
+        const std::string arrived = arrived_on(req);
         {
             const pm::lan::Decision first =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "");
+                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
-                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "")
+                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived)
                     : first;
             if (decided != pm::lan::Decision::Allow) {
                 shared->note(true, shared->where(req) + " deny grant peer=" + peer.id);
@@ -678,8 +724,17 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         access.device_id = peer.id;
         access.files = true;
         // A read must not ask for write. Ask stays off until a write route prompts.
-        access.write = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "write", "")
+        access.write = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "write", "", arrived)
                        == pm::lan::Decision::Allow;
+        if (pm::lan::grant_has_rules(peer.allow_peer, pm::lan::k_cap_vfs)) {
+            access.operation_allowed = [grant = peer.allow_peer, arrived](std::string_view operation,
+                                                                         std::string_view mount) {
+                const char* op = operation == "write" ? "write" : "read";
+                return pm::lan::grant_authorize(grant, pm::lan::k_cap_vfs, op,
+                                                "mount:" + std::string(mount), arrived)
+                       == pm::lan::Decision::Allow;
+            };
+        }
         const pm::lan::ResourcePolicy mounts =
             pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs);
         if (mounts == pm::lan::ResourcePolicy::Invalid) {
@@ -694,8 +749,12 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         }
         // The stream ends when the token, the vfs revision, or the grant changes.
         access.grant_revision = peer.allow_peer.vfs_revision;
+        const bool request_write = req.method == "PUT" || req.method == "POST" || req.method == "DELETE"
+                                   || req.method == "PATCH";
+        const std::string mount = req.get_param_value("mount");
+        const std::string guarded = mount.empty() ? std::string{} : "mount:" + mount;
         access.still_granted = [shared, id = peer.id, revision = peer.allow_peer.vfs_revision,
-                                credential = peer.token_sha256, write = access.write]() {
+                                credential = peer.token_sha256, request_write, guarded, arrived]() {
             pm::lan::Peer now;
             std::string err;
             if (!shared->store.find(id, now, err) || now.trust != pm::lan::Trust::Paired)
@@ -704,10 +763,11 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 return false;
             if (now.allow_peer.vfs_revision != revision)
                 return false;
-            const char* op = write ? "write" : "read";
-            if (pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, "", revision))
+            const char* op = request_write ? "write" : "read";
+            if (pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, guarded, revision)
+                || pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, "", revision))
                 return true;
-            return pm::lan::grant_authorize(now.allow_peer, pm::lan::k_cap_vfs, op, "")
+            return pm::lan::grant_authorize(now.allow_peer, pm::lan::k_cap_vfs, op, guarded, arrived)
                    == pm::lan::Decision::Allow;
         };
         shared->note(false, shared->where(req) + " allow grant="
@@ -720,10 +780,14 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             pm::lan::Peer peer;
             if (!shared->admit(req, res, peer))
                 return false;
-            const auto query = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "query", "");
-            const auto read = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "read", "");
-            const auto vfs = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "");
+            const std::string arrived = arrived_on(req);
+            const auto query =
+                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "query", "", arrived);
+            const auto read =
+                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "read", "", arrived);
+            const auto vfs = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
             caller.device_id = peer.id;
+            caller.arrived = arrived;
             caller.metadata = query == pm::lan::Decision::Allow;
             caller.content = read == pm::lan::Decision::Allow;
             caller.vfs_read = vfs == pm::lan::Decision::Allow;
@@ -749,10 +813,6 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                                 && peer.trust == pm::lan::Trust::Paired;
             if (!caller.device_id.empty() && !paired)
                 return false;
-            if (paired
-                && pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
-                       == pm::lan::ResourcePolicy::Invalid)
-                return false;
             std::error_code ec;
             const auto full = std::filesystem::weakly_canonical(file, ec);
             if (ec)
@@ -761,10 +821,9 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 if (root.path.empty())
                     continue;
                 if (paired
-                    && pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
-                           == pm::lan::ResourcePolicy::Restricted
-                    && !pm::lan::grant_resource_allowed(peer.allow_peer, pm::lan::k_cap_vfs,
-                                                       "mount:" + root.name))
+                    && pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read",
+                                                "mount:" + root.name, caller.arrived)
+                           != pm::lan::Decision::Allow)
                     continue;
                 std::error_code root_ec;
                 const auto base = std::filesystem::weakly_canonical(std::filesystem::path(root.path), root_ec);
@@ -828,6 +887,8 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                     if (impl_->pair_open && std::chrono::steady_clock::now() >= impl_->pair_expires) {
                         impl_->pair_open = false;
                         impl_->pair_secret.clear();
+                        impl_->pair_held = false;
+                        ++impl_->pair_generation;
                     }
                 }
                 const std::vector<std::string> addresses =

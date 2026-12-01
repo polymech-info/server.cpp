@@ -1,7 +1,7 @@
 # Tanit mesh
 
 **Date:** 2026-11-22  
-**Status:** the node, the pair row, and the dials are in. `tanit-cli node serve` is the listener with `llm` unmounted. `llm agent --serve` mounts the agent on the same gate. Desktop-to-desktop, phone-to-desktop, and phone-to-phone use one `PairStore` version 3 row (`allow_peer`). The phone listener terminates TLS. The desktop dials it with the certificate pin. What is still open is in section 11: E2EE for a file that a relay will hold, and the node when the tray or the built-in GUI starts it. That process still answers 401 and `invalid LAN hop`. The orchestrator suites do not start it. Live gaps and Places/capability work: `tanit-mesh-overview.md` §6.  
+**Status:** the node, the pair row, and the dials are in. `tanit-cli node serve` is the listener with `llm` unmounted. `llm agent --serve` mounts the agent on the same gate. Desktop-to-desktop, phone-to-desktop, and phone-to-phone use one `PairStore` version 4 row (`allow_peer` as `rules`). The phone listener terminates TLS. The desktop dials it with the certificate pin. What is still open is in section 11: E2EE for a file that a relay will hold, and the node when the tray or the built-in GUI starts it. That process still answers 401 and `invalid LAN hop`. The orchestrator suites do not start it. Live gaps and Places/capability work: `tanit-mesh-overview.md` §6.  
 **Reads with:** `packages/server.cpp/docs/tanit-mesh-overview.md` (what each platform actually serves and calls today), `packages/server.cpp/README.md` (module index), `packages/server.cpp/docs/node-today.md` (what compiles now), `android/vfs-next.md` (the phone-folder slice log and manual tests), `packages/llm.cpp/docs/llm-server.md` (the agent routes), `docs/phone-mesh.md` (the longer product sketch), `packages/encryption.cpp/docs/design.md`.
 
 A mesh peer is a node. It speaks the same routes, with a `vfs://` name for every shared folder and every live source. Either phone or a desktop can be the listener. Phone-to-phone uses the same pair record as phone-to-desktop. The LLM is one feature of that node. A build that leaves it out is still a node.
@@ -45,11 +45,11 @@ A row is one peer:
   "token_sha256": "<sha256 of the tn1_ token this peer presents when it dials us>",
   "trust": "paired",
   "allow_peer": {
-    "vfs": { "revision": 4, "level": "read", "conditions": { "networks": ["192.168.1.0/24"] } },
-    "audio.capture": { "revision": 1, "level": "off" },
-    "video.capture": { "revision": 1, "level": "off" },
-    "chat.turn": { "revision": 1, "level": "off" },
-    "tools.call": { "revision": 1, "level": "off" }
+    "vfs": { "revision": 4, "rules": [ { "level": "read", "conditions": { "networks": ["192.168.1.0/24"] } } ] },
+    "audio.capture": { "revision": 1, "rules": [ { "level": "off" } ] },
+    "video.capture": { "revision": 1, "rules": [ { "level": "off" } ] },
+    "chat.turn": { "revision": 1, "rules": [ { "level": "off" } ] },
+    "tools.call": { "revision": 1, "rules": [ { "level": "off" } ] }
   },
   "allow_peer_revision": 4,
   "created": "2026-11-17T12:00:00Z",
@@ -57,7 +57,7 @@ A row is one peer:
 }
 ```
 
-The file on disk is `{"version": 3, "identity", "devices"}`. `allow_peer` is what this device allows that peer to do. `vfs.level` is `off`, `read`, `write`, or `ask`. Capture / turn / call caps use `use`, `off`, or `ask`. Version 1 and 2 files, and rows that still use `outbound`, are rejected. This file is the authority for those resources. `inbound` in older sketches is not written. A request is allowed only when the serving device's own `allow_peer` says so. `urls` and `dial_token` are how this device dials that peer. `dial_token` is wrapped. It is not `token_sha256`. Desktop-to-desktop stores both directions on this row. A phone announce stores the same fields on the caller's row. Places prefers dialable rows from `devices.json`; `lan/peers.json` is fallback.
+The file on disk is `{"version": 4, "identity", "devices"}`. `allow_peer` is what this device allows that peer to do. Each known capability is `rules`. A vfs rule level is `off`, `read`, `write`, or `ask`. Capture / turn / call rules use `use`, `off`, or `ask`. Versions 1, 2, and 3, and rows that still use `outbound`, are rejected. This file is the authority for those resources. `inbound` in older sketches is not written. A request is allowed only when the serving device's own `allow_peer` says so. `urls` and `dial_token` are how this device dials that peer. `dial_token` is wrapped. It is not `token_sha256`. Desktop-to-desktop stores both directions on this row. A phone announce stores the same fields on the caller's row. Places prefers dialable rows from `devices.json`; `lan/peers.json` is fallback.
 
 The token authenticates the peer. It does not carry the grant. `GET /v1/lan/grant` returns the caller's `allow_peer` (and flat `grant.*` for older clients). The user edits grants on the device that owns the resource. That edit is local. There is no route a peer can call to raise what they are allowed to do.
 
@@ -327,7 +327,7 @@ A peer that presents a token whose hash matches a `revoked` row gets 401. A peer
 |---|---|---|
 | 1 | Feature struct on `AgentServerOptions`. Desktop serve with no override keeps today's routes | Done. A feature that is off answers 404 before the handler. An unknown `/v1/` path is 404. It is not `llm` |
 | 2 | Keep the device id as a label, and record the TLS pin of the peer's listener in the same pair row. No second pairing protocol. A long-term device key waits until Windows and Android can both hold one | The id stays a label. The desktop dial book stores the phone pin. The phone's row for the desktop pin waits on the QR exchange. No second pairing protocol. Ed25519 is not assumed |
-| 3 | Move scope checks for `files`, `audio`, and `video` off the frozen ticket and onto `allow_peer`, so a desktop can narrow them without a re-pair. `chat` and `tools` stay as they are | Done. `PairStore` version 3 is the desktop file. `files` is vfs write. Caps are nested under `allow_peer` |
+| 3 | Move scope checks for `files`, `audio`, and `video` off the frozen ticket and onto `allow_peer`, so a desktop can narrow them without a re-pair. `chat` and `tools` stay as they are | Done. `PairStore` version 4 is the desktop file. `files` is vfs write. Caps are nested under `allow_peer` as `rules` |
 | 4 | Phone listener with `llm`, `tools`, and `video_control` off. Grant, vfs mounts, `vfs://phone-<id>/...` | Done: `pm::node::PeerListener`, `PairStore`, per-network grants, TLS on the public port. `/health` has no authority. The phone id is random hex |
 | 5 | Desktop browser for that URI, dialing the phone with the token the phone issued | Done: Places, `cp`, `lan/peers.json`. The dial is pinned HTTPS. A wrong pin sends no token |
 | 6 | Phone-to-phone on the same LAN, same records | Done: the phone TLS client and the pair row. An announce stores that row. `test:phone-peer`. Places reads `lan/peers.json` |
@@ -487,7 +487,7 @@ The verb is `node`. `serve` is taken by the Drogon REST server (`src/cli/pm_imag
 
 ## 11. What is left
 
-Phases 1 through 4 and the pair-row half of phase 6 are in the tree. `PairStore` version 3 is the only pair file. `node serve` mounts lan, vfs, audio, and video when the binary has capture. The phone listener, the desktop dial, desktop-to-desktop, and phone-to-phone use that row. `peer_fp` stays empty. Both-pin QR exchange stays parked. `encryption.cpp` is not linked.
+Phases 1 through 4 and the pair-row half of phase 6 are in the tree. `PairStore` version 4 is the only pair file. `node serve` mounts lan, vfs, audio, and video when the binary has capture. The phone listener, the desktop dial, desktop-to-desktop, and phone-to-phone use that row. `peer_fp` stays empty. Both-pin QR exchange stays parked. `encryption.cpp` is not linked.
 
 Rows 1 through 6 are in the tree and covered by the suite on that row. E2EE stays after this list. The tray node no longer passes `--pair`.
 

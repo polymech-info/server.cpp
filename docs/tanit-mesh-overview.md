@@ -3,7 +3,7 @@
 **Date:** 2026-11-22  
 **Status:** a map of what is wired, which direction it runs, and what is still a stand-in. The pair-row contract stays in `tanit-mesh.md`. This file is the boundary list.
 
-One pair protocol. One `PairStore` version 3 row (`allow_peer`). The device id is a `vfs://` label. The TLS pin is separate. `peer_fp` stays empty. `encryption.cpp` stays unlinked.
+One pair protocol. One `PairStore` version 4 row (`allow_peer` as `rules`). The device id is a `vfs://` label. The TLS pin is separate. `peer_fp` stays empty. `encryption.cpp` stays unlinked.
 
 ## 1. Capabilities
 
@@ -130,18 +130,18 @@ Use stable, namespaced capability ids and typed JSON values. The store preserves
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "allow_peer": {
     "vfs": {
       "revision": 4,
-      "level": "read",
-      "resources": ["mount:photos", "mount:recordings"],
-      "conditions": { "networks": ["192.168.1.0/24"] }
+      "rules": [
+        { "level": "read", "resources": ["mount:photos", "mount:recordings"],
+          "conditions": { "networks": ["192.168.1.0/24"] } }
+      ]
     },
     "audio.capture": {
       "revision": 2,
-      "level": "use",
-      "resources": ["mic:*", "loopback:*"]
+      "rules": [ { "level": "use", "resources": ["mic:*", "loopback:*"] } ]
     },
     "audio.playback": {
       "revision": 1,
@@ -149,17 +149,15 @@ Use stable, namespaced capability ids and typed JSON values. The store preserves
     },
     "video.capture": {
       "revision": 3,
-      "level": "use",
-      "resources": ["camera:front"]
+      "rules": [ { "level": "use", "resources": ["camera:front"] } ]
     },
     "chat.turn": {
       "revision": 5,
-      "level": "use"
+      "rules": [ { "level": "use" } ]
     },
     "tools.call": {
       "revision": 7,
-      "level": "ask",
-      "resources": ["filesystem.read", "calendar.*"]
+      "rules": [ { "level": "ask", "resources": ["filesystem.read", "calendar.*"] } ]
     }
   }
 }
@@ -642,7 +640,7 @@ Rows 1–6 in `tanit-mesh.md` §11 are done. These are the gaps this map still s
 | 13 | Windows remote rows expose only Open/Download | done | `/v1/vfs/mounts` and `/v1/vfs/list` return `can` (`list`, `stat`, `read`, and with write `write`, `mkdir`, `move`, `delete`). `phone_client` routes those ops (`mkdir`, `write`/`touch`, `move`/`rename`, `delete`) and keeps them in `can`; `ensure_dir` / `create_empty_file` / `remove_uri` / `rename_uri` and `RemoteVfsFolderModel::DeleteUris` use them. `CapabilitiesFromCan` maps write→Upload, move→Rename, delete→Delete. Covered by `tanit-cli test-core phone-vfs` when the phone grant is `write` |
 | 14 | Android and Windows Places models diverge | partial | Windows has the formal descriptor header (`PlaceDescriptor.hpp`: `Place`, `PlaceKind`, `PlaceGroupKind`, `PlaceAvailability`) and `FilePanelSource` carries `id`, `groupKind`, `groupId`, `detail`, `capabilities`, with `ToPlace`. Android `PlaceRow` mirrors `deviceId`, `availability`, `action`. Open: one shared C++ type for both platforms, `groupKind` and `detail` on Android, and an Android "No shared folders" / offline state from the same snapshot |
 | 15 | `AddPhonePicturePlaces` obsolete name | done | Renamed to `AddPairedDevicePlaces` |
-| 16 | `Grant` is a closed struct | done | PairStore version 3 writes nested `allow_peer`. Unknown capabilities round-trip |
+| 16 | `Grant` is a closed struct | done | PairStore version 4 writes nested `allow_peer` as `rules`. Unknown capabilities round-trip |
 | 17 | `outbound` naming | done | C++ and JSON use `allow_peer`. Version 2 / `outbound` files are rejected |
 | 18 | One global grant revision | done | Per-capability revisions. VFS live guard watches `vfs_revision` |
 | 19 | Audio/video/chat/tools combine distinct operations | partial | `audio.playback`, `video.control`, `chat.realtime`, `speech.stt`, `speech.tts`, `host.open` are registered ids (`capability_reserved`). They round-trip like unknown ids and `grant_authorize` answers `Unsupported` for them whatever level the file says. They stay off until a route registers them and `Grant` models them. Routes still gate on the combined `RouteGrant` (`/v1/audio` for both capture and playback, `/v1/video/control` as `video`) |
