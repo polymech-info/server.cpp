@@ -87,6 +87,11 @@ bool revoke_paired_device(const std::string&, std::string& err)
     err = k_unsupported;
     return false;
 }
+bool rename_paired_device(const std::string&, const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
 bool set_paired_device_grant(const std::string&, const std::string&, bool, bool, bool, bool,
                              std::string& err)
 {
@@ -95,10 +100,15 @@ bool set_paired_device_grant(const std::string&, const std::string&, bool, bool,
 }
 bool set_paired_device_grant(const std::string&, const std::string&, const std::string&,
                              const std::string&, const std::string&, const std::string&,
-                             std::string& err)
+                             std::string& err, const std::vector<std::string>*)
 {
     err = k_unsupported;
     return false;
+}
+bool list_shared_folder_mounts(std::vector<SharedFolderMount>& out, std::string&)
+{
+    out.clear();
+    return true;
 }
 bool set_paired_device_search(const std::string&, const std::string&, std::string& err)
 {
@@ -115,7 +125,7 @@ bool accept_pairing_link(const std::string&, std::string& err)
     err = k_unsupported;
     return false;
 }
-bool submit_pair_edit(const std::string&, const std::string&, std::string&, std::string& err)
+bool submit_pair_edit(const std::string&, const std::string&, std::string&, std::string& err, int)
 {
     err = k_unsupported;
     return false;

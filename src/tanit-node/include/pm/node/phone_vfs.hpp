@@ -55,7 +55,16 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
                           const std::string& video, const std::string& search, std::string& json,
                           std::string& err);
 
+/// Replaces one paired computer's folder list. @p mounts_json is a JSON array of
+/// mount tokens. An empty array shares no folder. Other grants stay.
+bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
+                          const std::string& mounts_json, std::string& json, std::string& err);
+
 bool phone_lan_revoke(const std::string& profile_dir, const std::string& id, std::string& err);
+
+/// Display name on this phone. The id and the grants stay. A blank name is refused.
+bool phone_lan_rename(const std::string& profile_dir, const std::string& id, const std::string& name,
+                      std::string& json, std::string& err);
 
 /// Deletes the pair row. A missing id succeeds so the card can go away.
 bool phone_lan_forget(const std::string& profile_dir, const std::string& id, std::string& err);

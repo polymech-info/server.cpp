@@ -257,6 +257,15 @@ std::vector<media_cli::VfsRoot> roots_for_profile(const std::string& profile)
 
 nlohmann::json peer_json(const pm::lan::Peer& peer)
 {
+    const bool all_mounts = pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
+                            != pm::lan::ResourcePolicy::Restricted;
+    nlohmann::json mounts = nlohmann::json::array();
+    if (!all_mounts) {
+        for (const auto& entry : pm::lan::grant_resources(peer.allow_peer, pm::lan::k_cap_vfs)) {
+            if (entry.rfind("mount:", 0) == 0)
+                mounts.push_back(entry.substr(6));
+        }
+    }
     return {
         {"id", peer.id},
         {"name", peer.name},
@@ -265,6 +274,8 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"audio", peer.allow_peer.audio.empty() ? "off" : peer.allow_peer.audio},
         {"video", peer.allow_peer.video.empty() ? "off" : peer.allow_peer.video},
         {"search", peer.allow_peer.search.empty() ? "off" : peer.allow_peer.search},
+        {"mounts", std::move(mounts)},
+        {"allMounts", all_mounts},
         {"revision", peer.allow_peer.revision},
         {"vfs_revision", peer.allow_peer.vfs_revision},
         {"networks", peer.allow_peer.networks},
@@ -463,6 +474,63 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
         return false;
     note(false, "[phone-vfs] access peer=" + peer.id + " audio=" + peer.allow_peer.audio
                     + " video=" + peer.allow_peer.video + " search=" + peer.allow_peer.search);
+    json = peer_json(peer).dump();
+    return true;
+}
+
+bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
+                          const std::string& mounts_json, std::string& json, std::string& err)
+{
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    const nlohmann::json parsed = nlohmann::json::parse(mounts_json.empty() ? "[]" : mounts_json, nullptr, false);
+    if (!parsed.is_array()) {
+        err = "folders must be a list";
+        return false;
+    }
+    std::vector<std::string> mounts;
+    for (const auto& row : parsed) {
+        if (!row.is_string()) {
+            err = "folder name is not valid";
+            return false;
+        }
+        mounts.push_back(row.get<std::string>());
+    }
+    pm::lan::PairStore store(pair_file(profile_dir));
+    pm::lan::Peer current;
+    if (!store.find(id, current, err) || current.trust != pm::lan::Trust::Paired) {
+        err = "this device is not paired";
+        return false;
+    }
+    pm::lan::Peer peer;
+    if (!store.set_grant(id, current.allow_peer.vfs, current.allow_peer.networks, peer, err,
+                         current.allow_peer.revision, {}, &mounts))
+        return false;
+    note(false, "[phone-vfs] mounts peer=" + peer.id + " folders=" + std::to_string(mounts.size())
+                    + " revision=" + std::to_string(peer.allow_peer.revision));
+    json = peer_json(peer).dump();
+    return true;
+}
+
+bool phone_lan_rename(const std::string& profile_dir, const std::string& id, const std::string& name,
+                      std::string& json, std::string& err)
+{
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    pm::lan::PairStore store(pair_file(profile_dir));
+    pm::lan::Peer current;
+    if (!store.find(id, current, err)) {
+        err = "this device is not paired";
+        return false;
+    }
+    pm::lan::Peer peer;
+    if (!store.rename(id, name, peer, err, current.allow_peer.revision))
+        return false;
+    note(false, "[phone-vfs] rename peer=" + peer.id);
     json = peer_json(peer).dump();
     return true;
 }

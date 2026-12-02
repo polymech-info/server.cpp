@@ -201,15 +201,19 @@ bool rules_editable(const Grant& grant, const char* id, std::string& err)
 
 /// One rule in `capability_extra`. A later edit replaces that capability's rules.
 void store_rule(Grant& grant, const char* id, const char* level, const std::vector<std::string>* networks,
-                std::string_view resource = {})
+                std::string_view resource = {}, const std::vector<std::string>* resources = nullptr)
 {
     nlohmann::json rule = {{"level", level}};
-    if (!resource.empty())
+    // An explicit list, including an empty one, replaces the rule. One resource
+    // string is the consent path. Neither one keeps whatever the rule already named.
+    if (resources)
+        rule["resources"] = *resources;
+    else if (!resource.empty())
         rule["resources"] = nlohmann::json::array({std::string(resource)});
     if (networks && !networks->empty())
         rule["conditions"] = {{"networks", *networks}};
     const auto found = grant.capability_extra.find(id);
-    if (resource.empty() && found != grant.capability_extra.end() && found->second.is_object()
+    if (!resources && resource.empty() && found != grant.capability_extra.end() && found->second.is_object()
         && found->second.contains("rules") && found->second["rules"].is_array()
         && found->second["rules"].size() == 1 && found->second["rules"][0].is_object()
         && found->second["rules"][0].contains("resources"))
@@ -1631,8 +1635,60 @@ bool expected_holds(int current, int expected, std::string& err)
 
 } // namespace
 
+namespace {
+
+bool mount_token_ok(std::string_view name)
+{
+    if (name.empty() || name.size() > 64)
+        return false;
+    const unsigned char first = static_cast<unsigned char>(name.front());
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')))
+        return false;
+    for (unsigned char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+            continue;
+        return false;
+    }
+    return true;
+}
+
+/// `photos` and `mount:photos` both store `mount:photos`. Empty is a real list.
+bool normalize_mount_resources(const std::vector<std::string>& in, std::vector<std::string>& out,
+                               std::string& err)
+{
+    out.clear();
+    for (const auto& raw : in) {
+        std::string name = raw;
+        if (name.rfind("mount:", 0) == 0)
+            name.erase(0, 6);
+        if (!mount_token_ok(name)) {
+            err = "folder name is not valid";
+            return false;
+        }
+        const std::string stored = "mount:" + name;
+        if (std::find(out.begin(), out.end(), stored) == out.end())
+            out.push_back(stored);
+    }
+    if (out.size() > 32) {
+        err = "at most 32 folders per device";
+        return false;
+    }
+    return true;
+}
+
+/// A missing resources list is every published folder, so it never matches an explicit list.
+bool mount_resources_match(const Grant& grant, const std::vector<std::string>& stored)
+{
+    if (grant_resource_policy(grant, k_cap_vfs) != ResourcePolicy::Restricted)
+        return false;
+    return grant_resources(grant, k_cap_vfs) == stored;
+}
+
+} // namespace
+
 bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
-                          Peer& out, std::string& err, int expected, std::string_view resource) const
+                          Peer& out, std::string& err, int expected, std::string_view resource,
+                          const std::vector<std::string>* mounts) const
 {
     std::vector<std::string> clean;
     for (const auto& cidr : networks) {
@@ -1652,6 +1708,9 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         err = "at most 16 networks per device";
         return false;
     }
+    std::vector<std::string> stored_mounts;
+    if (mounts && !normalize_mount_resources(*mounts, stored_mounts, err))
+        return false;
     StoreGate gate(file_, err);
     if (!gate)
         return false;
@@ -1668,7 +1727,8 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         return false;
     if (!rules_editable(row->allow_peer, k_cap_vfs, err))
         return false;
-    if (row->allow_peer.vfs != vfs || row->allow_peer.networks != clean) {
+    const bool mounts_changed = mounts && !mount_resources_match(row->allow_peer, stored_mounts);
+    if (row->allow_peer.vfs != vfs || row->allow_peer.networks != clean || mounts_changed) {
         row->allow_peer.vfs = vfs;
         if (vfs != VfsGrant::Off)
             row->allow_peer.vfs_ask = false;
@@ -1677,7 +1737,8 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
         ++row->allow_peer.vfs_revision;
         ++row->allow_peer.revision;
         const char* vfs_level = row->allow_peer.vfs_ask ? "ask" : vfs_grant_name(row->allow_peer.vfs);
-        store_rule(row->allow_peer, k_cap_vfs, vfs_level, &row->allow_peer.networks, resource);
+        store_rule(row->allow_peer, k_cap_vfs, vfs_level, &row->allow_peer.networks, resource,
+                   mounts ? &stored_mounts : nullptr);
         if (!write_doc(file_, identity, rows, err))
             return false;
         pm::node::sessions_cancel(id, "files");
@@ -1700,7 +1761,7 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, bool audio, bool vid
 bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view audio,
                          std::string_view video, std::string_view chat, std::string_view tools,
                          Peer& out, std::string& err, int expected, std::string_view resource_capability,
-                         std::string_view resource) const
+                         std::string_view resource, const std::vector<std::string>* mounts) const
 {
     auto normalize = [](std::string_view level, std::string& out_level, std::string& err_out) {
         if (level == "on" || level == "use") {
@@ -1725,6 +1786,9 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     if (!normalize(audio, audio_flag, err) || !normalize(video, video_flag, err)
         || !normalize(chat, chat_flag, err) || !normalize(tools, tools_flag, err))
         return false;
+    std::vector<std::string> stored_mounts;
+    if (mounts && !normalize_mount_resources(*mounts, stored_mounts, err))
+        return false;
     StoreGate gate(file_, err);
     if (!gate)
         return false;
@@ -1745,9 +1809,10 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
         || !rules_editable(row->allow_peer, k_cap_chat_turn, err)
         || !rules_editable(row->allow_peer, k_cap_tools_call, err))
         return false;
+    const bool mounts_changed = mounts && !mount_resources_match(row->allow_peer, stored_mounts);
     const bool same = row->allow_peer.vfs == vfs && row->allow_peer.audio == audio_flag
                       && row->allow_peer.video == video_flag && row->allow_peer.chat == chat_flag
-                      && row->allow_peer.tools == tools_flag;
+                      && row->allow_peer.tools == tools_flag && !mounts_changed;
     if (same) {
         out = *row;
         return true;
@@ -1755,7 +1820,7 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     // A capability revision moves only when that capability's switch changed.
     Grant& grant = row->allow_peer;
     std::vector<std::string> dropped;
-    const bool vfs_changed = grant.vfs != vfs;
+    const bool vfs_changed = grant.vfs != vfs || mounts_changed;
     const bool audio_changed = grant.audio != audio_flag;
     const bool video_changed = grant.video != video_flag;
     const bool chat_changed = grant.chat != chat_flag;
@@ -1797,7 +1862,7 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     };
     if (vfs_changed)
         store_rule(grant, k_cap_vfs, grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs), &grant.networks,
-                   kept(k_cap_vfs));
+                   kept(k_cap_vfs), mounts ? &stored_mounts : nullptr);
     if (audio_changed)
         store_rule(grant, k_cap_audio_capture, audio_flag == "on" ? "use" : audio_flag.c_str(), nullptr,
                    kept(k_cap_audio_capture));
@@ -1874,7 +1939,7 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
 
 bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
                            std::string_view audio, std::string_view video, std::string_view search, Peer& out,
-                           std::string& err) const
+                           std::string& err, const std::vector<std::string>* mounts) const
 {
     std::vector<std::string> clean;
     for (const auto& cidr : networks) {
@@ -1931,6 +1996,9 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
             return 1;
         return 0;
     };
+    std::vector<std::string> stored_mounts;
+    if (mounts && !normalize_mount_resources(*mounts, stored_mounts, err))
+        return false;
 
     StoreGate gate(file_, err);
     if (!gate)
@@ -1951,7 +2019,8 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
         return false;
     Grant& grant = row->allow_peer;
     std::vector<std::string> dropped;
-    const bool vfs_changed = grant.vfs != vfs || grant.networks != clean;
+    const bool mounts_changed = mounts && !mount_resources_match(grant, stored_mounts);
+    const bool vfs_changed = grant.vfs != vfs || grant.networks != clean || mounts_changed;
     const bool audio_changed = grant.audio != audio_flag;
     const bool video_changed = grant.video != video_flag;
     const bool search_changed = grant.search != search_flag;
@@ -1987,7 +2056,8 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
     }
     ++grant.revision;
     if (vfs_changed)
-        store_rule(grant, k_cap_vfs, grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs), &grant.networks);
+        store_rule(grant, k_cap_vfs, grant.vfs_ask ? "ask" : vfs_grant_name(grant.vfs), &grant.networks, {},
+                   mounts ? &stored_mounts : nullptr);
     if (audio_changed)
         store_rule(grant, k_cap_audio_capture, grant.audio == "on" ? "use" : grant.audio.c_str(), nullptr);
     if (video_changed)
@@ -2025,6 +2095,40 @@ bool PairStore::revoke(std::string_view id, std::string& err, int expected) cons
     if (!write_doc(file_, identity, rows, err))
         return false;
     pm::node::sessions_cancel(id, "");
+    return true;
+}
+
+bool PairStore::rename(std::string_view id, std::string_view name, Peer& out, std::string& err,
+                       int expected) const
+{
+    const std::string label = media::strutil::clip_text(media::strutil::trim(std::string(name)), 80);
+    if (label.empty()) {
+        err = "the name is empty";
+        return false;
+    }
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row) {
+        err = "this device is not paired";
+        return false;
+    }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
+    if (row->name == label) {
+        out = *row;
+        return true;
+    }
+    row->name = label;
+    ++row->allow_peer.revision;
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    out = *row;
     return true;
 }
 

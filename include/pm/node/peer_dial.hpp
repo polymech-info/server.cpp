@@ -94,10 +94,15 @@ inline bool pair_with(const std::string& base, const std::string& pin, const std
     }
     const nlohmann::json json = nlohmann::json::parse(response, nullptr, false);
     if (http != 200 || !json.is_object()) {
-        if (json.is_object() && json.contains("error") && json["error"].is_object())
+        if (json.is_object() && json.contains("error") && json["error"].is_string())
+            err = json["error"].get<std::string>();
+        else if (json.is_object() && json.contains("error") && json["error"].is_object())
             err = json["error"].value("message", std::string{"pairing refused"});
         else
             err = "pairing refused";
+        if (err.empty())
+            err = "pairing refused";
+        logger::warn("[peer] pair " + base + " http=" + std::to_string(http) + " " + err);
         return false;
     }
     if (lower_hex(json.value("fingerprint", std::string{})) != lower_hex(pin)) {

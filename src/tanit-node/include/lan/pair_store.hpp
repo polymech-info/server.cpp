@@ -295,18 +295,23 @@ public:
     /// generation) move, and only when something changed.
     /// @p expected is that peer's generation when the editor last read it.
     /// `-1` skips the check. A mismatch writes nothing.
+    /// @p mounts replaces the vfs rule's folder list when non-null. Names are
+    /// mount tokens (`photos` or `mount:photos`). An empty list shares no folder.
+    /// Null keeps the stored list, and a missing list still means every published folder.
     bool set_grant(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
                    Peer& out, std::string& err, int expected = -1,
-                   std::string_view resource = {}) const;
+                   std::string_view resource = {},
+                   const std::vector<std::string>* mounts = nullptr) const;
 
     /// Replaces vfs and the audio, video, chat, and tools switches. Networks stay.
     /// Each capability revision moves only when that capability changed. A
     /// capability that leaves `on` cancels that peer's live calls for it.
-    /// Cap levels are `off`, `ask`, or `on`.
+    /// Cap levels are `off`, `ask`, or `on`. @p mounts is the same folder list as set_grant.
     bool set_caps(std::string_view id, VfsGrant vfs, std::string_view audio, std::string_view video,
                   std::string_view chat, std::string_view tools, Peer& out, std::string& err,
                   int expected = -1, std::string_view resource_capability = {},
-                  std::string_view resource = {}) const;
+                  std::string_view resource = {},
+                  const std::vector<std::string>* mounts = nullptr) const;
 
     /// Bool form: true → `on`, false → `off`. Prefer the string overload for `ask`.
     bool set_caps(std::string_view id, VfsGrant vfs, bool audio, bool video, bool chat, bool tools,
@@ -318,13 +323,19 @@ public:
                     int expected = -1) const;
 
     /// One write for vfs, its networks, audio, video, and search. Chat and tools
-    /// stay as stored. A failure leaves the previous grant.
+    /// stay as stored. A failure leaves the previous grant. @p mounts replaces the
+    /// vfs folder list when non-null; null keeps it.
     bool set_access(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
                     std::string_view audio, std::string_view video, std::string_view search, Peer& out,
-                    std::string& err) const;
+                    std::string& err, const std::vector<std::string>* mounts = nullptr) const;
 
     /// The token stops working. The row stays so the UI can name the peer.
     bool revoke(std::string_view id, std::string& err, int expected = -1) const;
+
+    /// Local display name. The id, grants, and token stay. A blank name is refused.
+    /// The same name writes nothing. @p expected matches revoke.
+    bool rename(std::string_view id, std::string_view name, Peer& out, std::string& err,
+                int expected = -1) const;
 
     /// Deletes the row and cancels that peer's sessions. A missing id succeeds.
     bool forget(std::string_view id, std::string& err) const;

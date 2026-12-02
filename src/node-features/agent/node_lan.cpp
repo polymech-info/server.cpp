@@ -134,18 +134,19 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
     });
 
     svr.Post("/v1/lan/pair", [lan_off](const httplib::Request& req, httplib::Response& res) {
+        auto refuse_pair = [&](int status, const std::string& text) {
+            logger::warn("lan pair: refused " + std::to_string(status) + " from=" + req.remote_addr +
+                         " hop=" + (lan_hop_present(req) ? "1" : "0") + " " + text);
+            res.status = status;
+            res.set_content(route_error(text).dump(), "application/json");
+        };
         if (lan_hop_present(req) && !lan_hop_ok(req)) {
-            res.status = 400;
-            res.set_content(route_error("invalid LAN hop").dump(), "application/json");
+            refuse_pair(400, "invalid LAN hop");
             return;
         }
         const bool via_tls = lan_hop_ok(req);
         if (!via_tls && !machine_local_request(req)) {
-            res.status = 403;
-            res.set_content(
-                route_error("send the pairing secret over TLS after checking the fingerprint")
-                    .dump(),
-                "application/json");
+            refuse_pair(403, "send the pairing secret over TLS after checking the fingerprint");
             return;
         }
         if (!g_lan) {
@@ -180,15 +181,14 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
             body.value("device_name", std::string{}), scopes, peer_tls_fp, listen_url, return_token,
             grant, err);
         if (st != lan::PairError::Ok) {
-            res.status = st == lan::PairError::BadSecret ? 401
-                         : st == lan::PairError::Expired ? 410
-                         : st == lan::PairError::Locked  ? 429
-                         : st == lan::PairError::NoSession ? 404
-                                                           : 403;
+            const int status = st == lan::PairError::BadSecret ? 401
+                               : st == lan::PairError::Expired ? 410
+                               : st == lan::PairError::Locked  ? 429
+                               : st == lan::PairError::NoSession ? 404
+                                                                 : 403;
             if (st == lan::PairError::Locked)
                 res.set_header("Retry-After", "30");
-            res.set_content(route_error(err.empty() ? "pairing refused" : err).dump(),
-                            "application/json");
+            refuse_pair(status, err.empty() ? "pairing refused" : err);
             return;
         }
         res.status = 200;
@@ -363,7 +363,9 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                     const bool bad_input = err.find("not valid") != std::string::npos
                                            || err.find("not usable") != std::string::npos
                                            || err.find("revoked") != std::string::npos;
-                    refuse(bad_input ? 400 : 500, err.empty() ? "could not store the phone" : err);
+                    const std::string why = err.empty() ? "could not store the phone" : err;
+                    logger::warn(std::string("[phone-vfs] announce failed ") + authority + " " + why);
+                    refuse(bad_input ? 400 : 500, why);
                     return;
                 }
             }

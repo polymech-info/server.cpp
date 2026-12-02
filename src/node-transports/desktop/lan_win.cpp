@@ -51,6 +51,7 @@
 
 #include "core/settings_store.hpp"
 #include "logging/logger.h"
+#include "pm/server/shared_folder.hpp"
 #if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
 #include "core/cmd_ipc.hpp"
 #endif
@@ -2249,6 +2250,14 @@ std::vector<DeviceInfo> Service::devices()
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
         info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
+        info.all_mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs)
+                          != pm::lan::ResourcePolicy::Restricted;
+        if (!info.all_mounts) {
+            for (const auto& entry : pm::lan::grant_resources(d.allow_peer, pm::lan::k_cap_vfs)) {
+                if (entry.rfind("mount:", 0) == 0)
+                    info.mounts.push_back(entry.substr(6));
+            }
+        }
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
@@ -2293,11 +2302,32 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
         info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
+        info.all_mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs)
+                          != pm::lan::ResourcePolicy::Restricted;
+        if (!info.all_mounts) {
+            for (const auto& entry : pm::lan::grant_resources(d.allow_peer, pm::lan::k_cap_vfs)) {
+                if (entry.rfind("mount:", 0) == 0)
+                    info.mounts.push_back(entry.substr(6));
+            }
+        }
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
         info.revoked = d.trust != pm::lan::Trust::Paired;
         out.push_back(std::move(info));
+    }
+    return true;
+}
+
+bool list_shared_folder_mounts(std::vector<SharedFolderMount>& out, std::string& err)
+{
+    out.clear();
+    err.clear();
+    for (const auto& root : pm::server::shared_folder_roots()) {
+        SharedFolderMount folder;
+        folder.name = root.name;
+        folder.label = root.label.empty() ? root.name : root.label;
+        out.push_back(std::move(folder));
     }
     return true;
 }
@@ -2578,9 +2608,34 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         reply["revision"] = peer.allow_peer.revision;
         return true;
     }
+    if (action == "pair.rename") {
+        if (!store.rename(id, edit.value("name", std::string{}), peer, err, expected))
+            return false;
+        reply["ok"] = true;
+        reply["id"] = id;
+        reply["name"] = peer.name;
+        reply["revision"] = peer.allow_peer.revision;
+        return true;
+    }
     if (action != "grant.set") {
         err = "unknown pair edit";
         return false;
+    }
+    std::vector<std::string> mounts;
+    const std::vector<std::string>* mounts_ptr = nullptr;
+    if (edit.contains("mounts")) {
+        if (!edit["mounts"].is_array()) {
+            err = "folders must be a list";
+            return false;
+        }
+        for (const auto& row : edit["mounts"]) {
+            if (!row.is_string()) {
+                err = "folder name is not valid";
+                return false;
+            }
+            mounts.push_back(row.get<std::string>());
+        }
+        mounts_ptr = &mounts;
     }
     const std::string kind = edit.value("kind", std::string{});
     bool ok = false;
@@ -2597,14 +2652,15 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
                     networks.push_back(row.get<std::string>());
             }
         }
-        ok = store.set_grant(id, vfs, networks, peer, err, expected);
+        ok = store.set_grant(id, vfs, networks, peer, err, expected, {}, mounts_ptr);
     } else if (kind == "caps") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
             err = "folder access is off, read, or write";
             return false;
         }
-        ok = store.set_caps(id, vfs, false, false, false, false, peer, err, expected);
+        const std::string_view off{"off"};
+        ok = store.set_caps(id, vfs, off, off, off, off, peer, err, expected, {}, {}, mounts_ptr);
     } else if (kind == "levels") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
@@ -2613,7 +2669,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         }
         ok = store.set_caps(id, vfs, edit.value("audio", std::string{"off"}),
                             edit.value("video", std::string{"off"}), edit.value("chat", std::string{"off"}),
-                            edit.value("tools", std::string{"off"}), peer, err, expected);
+                            edit.value("tools", std::string{"off"}), peer, err, expected, {}, {}, mounts_ptr);
     } else if (kind == "search") {
         ok = store.set_search(id, edit.value("search", std::string{}), peer, err, expected);
     } else {
@@ -2690,7 +2746,7 @@ bool find_node_owner(const std::string& identity, media::cmd_ipc::InstanceDescri
 #endif
 
 bool submit_pair_edit(const std::string& devices_file, const std::string& edit_json,
-                      std::string& reply_json, std::string& err)
+                      std::string& reply_json, std::string& err, int timeout_ms)
 {
     const nlohmann::json edit = nlohmann::json::parse(edit_json, nullptr, false);
     if (!edit.is_object() || !edit.contains("action")) {
@@ -2711,7 +2767,7 @@ bool submit_pair_edit(const std::string& devices_file, const std::string& edit_j
         nlohmann::json body = edit;
         body["identity"] = identity;
         nlohmann::json ipc;
-        if (!media::cmd_ipc::send_action(owner, edit.value("action", std::string{}), body, ipc, err, 8000))
+        if (!media::cmd_ipc::send_action(owner, edit.value("action", std::string{}), body, ipc, err, timeout_ms))
             return false;
         if (!ipc.value("ok", false)) {
             err = ipc.value("error", std::string{"the edit was rejected"});
@@ -2765,7 +2821,8 @@ bool accept_pairing_link(const std::string& link, std::string& err)
         return false;
     const nlohmann::json edit{{"action", "pair.apply"}, {"link", link}};
     std::string reply;
-    return submit_pair_edit(media::path::path_to_utf8(dir / "devices.json"), edit.dump(), reply, err);
+    // The dial's connect budget is 30s. An 8s IPC wait reports a dead node while the dial is still open.
+    return submit_pair_edit(media::path::path_to_utf8(dir / "devices.json"), edit.dump(), reply, err, 45000);
 }
 
 bool list_paired_devices(std::string& text, std::string& err)
@@ -2848,6 +2905,36 @@ bool revoke_paired_device(const std::string& id, std::string& err)
     return true;
 }
 
+bool rename_paired_device(const std::string& id, const std::string& name, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err)) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "pair.rename"},
+                              {"id", id},
+                              {"name", name},
+                              {"expected", peer.allow_peer.revision}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    logger::info("lan pair: renamed " + id);
+    return true;
+}
+
 bool set_paired_device_grant(const std::string& id, const std::string& vfs, bool audio, bool video,
                              bool chat, bool tools, std::string& err)
 {
@@ -2861,7 +2948,8 @@ bool set_paired_device_grant(const std::string& id, const std::string& vfs, bool
 
 bool set_paired_device_grant(const std::string& id, const std::string& vfs, const std::string& audio,
                              const std::string& video, const std::string& chat,
-                             const std::string& tools, std::string& err)
+                             const std::string& tools, std::string& err,
+                             const std::vector<std::string>* mounts)
 {
     if (!device_id_ok(id)) {
         err = "device id is empty or not usable";
@@ -2877,15 +2965,17 @@ bool set_paired_device_grant(const std::string& id, const std::string& vfs, cons
         err = "no paired device with that id";
         return false;
     }
-    const nlohmann::json edit{{"action", "grant.set"},
-                              {"kind", "levels"},
-                              {"id", id},
-                              {"expected", peer.allow_peer.revision},
-                              {"vfs", vfs},
-                              {"audio", audio},
-                              {"video", video},
-                              {"chat", chat},
-                              {"tools", tools}};
+    nlohmann::json edit{{"action", "grant.set"},
+                        {"kind", "levels"},
+                        {"id", id},
+                        {"expected", peer.allow_peer.revision},
+                        {"vfs", vfs},
+                        {"audio", audio},
+                        {"video", video},
+                        {"chat", chat},
+                        {"tools", tools}};
+    if (mounts)
+        edit["mounts"] = *mounts;
     std::string reply;
     if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
         if (err.empty())

@@ -85,6 +85,9 @@ struct Shared {
         const std::string mount = req.get_param_value("mount");
         if (!mount.empty())
             line += " mount=" + mount;
+        const std::string path = req.get_param_value("path");
+        if (!path.empty())
+            line += " path=" + path.substr(0, 160);
         line += " from=" + req.remote_addr + " on=" + arrived_on(req);
         return line;
     }
@@ -519,7 +522,9 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         if (mutual) {
             if (!shared->host.seal_token || !shared->host.seal_token(return_token, sealed, err)) {
                 release_hold();
-                send(res, 403, refusal("EPAIR", "Pairing was refused."));
+                const std::string why = err.empty() ? "Pairing was refused." : err;
+                shared->note(true, shared->where(req) + " pair refuse seal " + why);
+                send(res, 403, refusal("EPAIR", why));
                 return;
             }
         }
@@ -529,7 +534,9 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         if (!shared->store.confirm_pair(device_id, device_name, mutual ? tls_fp : std::string{}, urls, sealed,
                                         token, peer, err)) {
             release_hold();
-            send(res, 403, refusal("EPAIR", "Pairing was refused."));
+            const std::string why = err.empty() ? "Pairing was refused." : err;
+            shared->note(true, shared->where(req) + " pair refuse " + why);
+            send(res, 403, refusal("EPAIR", why));
             return;
         }
         std::string pin;
