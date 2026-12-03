@@ -219,6 +219,8 @@ nlohmann::json node_json(const pm::vfs::Node& node)
 void send_store_error(httplib::Response& res, const pm::vfs::Error& err)
 {
     const int status = err.status ? err.status : pm::vfs::vfs_errno_status(err.code);
+    if (err.code == "EIO" || err.code == "EACCES" || err.code == "EBUSY")
+        logger::warn(std::string("[vfs] ") + err.code + " " + err.message);
     send_json(res, status, fail_body(
         pm::vfs::canonical_vfs_errno(err.code),
         err.message.empty() ? pm::vfs::default_vfs_message(err.code) : err.message));
