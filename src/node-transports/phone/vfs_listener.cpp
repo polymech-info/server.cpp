@@ -23,13 +23,16 @@
 #include <android/log.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cstdint>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
 #include <ifaddrs.h>
+#include <chrono>
 #include <mutex>
+#include <unordered_map>
 #include <net/if.h>
 #include <string_view>
 #include <netinet/in.h>
@@ -335,35 +338,78 @@ bool same_octets(std::string_view a, std::string_view b, int groups)
 
 /// On-link first, then a host that shares a /16, then the stored order.
 /// A CGNAT or VPN address is another candidate. It is not preferred by prefix.
-std::string pick_dial_url(const std::vector<std::string>& urls)
+int dial_score(const std::string& url, const std::vector<LocalNetwork>& nets)
 {
-    if (urls.empty())
-        return {};
-    const std::vector<LocalNetwork> nets = local_networks();
-    auto score = [&](const std::string& url) {
-        const std::string host = dial_host(url);
-        if (host.empty())
-            return 3;
-        for (const auto& net : nets) {
-            if (same_octets(host, net.address, 3))
-                return 0;
-        }
-        for (const auto& net : nets) {
-            if (same_octets(host, net.address, 2))
-                return 1;
-        }
-        return 2;
-    };
-    const std::string* best = &urls.front();
-    int best_score = score(*best);
-    for (const auto& url : urls) {
-        const int next = score(url);
-        if (next < best_score) {
-            best = &url;
-            best_score = next;
-        }
+    const std::string host = dial_host(url);
+    if (host.empty())
+        return 3;
+    for (const auto& net : nets) {
+        if (same_octets(host, net.address, 3))
+            return 0;
     }
-    return *best;
+    for (const auto& net : nets) {
+        if (same_octets(host, net.address, 2))
+            return 1;
+    }
+    return 2;
+}
+
+struct DialHealth {
+    std::mutex mu;
+    /// peer id → url → last successful dial, milliseconds.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> ok_ms;
+};
+
+DialHealth& dial_health()
+{
+    static DialHealth health;
+    return health;
+}
+
+std::string dial_key(std::string url)
+{
+    while (!url.empty() && url.back() == '/')
+        url.pop_back();
+    return url;
+}
+
+std::vector<std::string> order_dial_urls(const std::string& id, const std::vector<std::string>& urls)
+{
+    const std::vector<LocalNetwork> nets = local_networks();
+    std::unordered_map<std::string, std::int64_t> success;
+    {
+        std::lock_guard<std::mutex> lock(dial_health().mu);
+        const auto found = dial_health().ok_ms.find(id);
+        if (found != dial_health().ok_ms.end())
+            success = found->second;
+    }
+    struct Item {
+        std::string url;
+        int score = 2;
+        std::int64_t success = 0;
+        std::size_t index = 0;
+    };
+    std::vector<Item> items;
+    items.reserve(urls.size());
+    for (std::size_t i = 0; i < urls.size(); ++i) {
+        const auto hit = success.find(dial_key(urls[i]));
+        items.push_back(Item{urls[i], dial_score(urls[i], nets),
+                             hit == success.end() ? 0 : hit->second, i});
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if ((a.success != 0) != (b.success != 0))
+            return a.success != 0;
+        if (a.success != b.success)
+            return a.success > b.success;
+        if (a.score != b.score)
+            return a.score < b.score;
+        return a.index < b.index;
+    });
+    std::vector<std::string> ordered;
+    ordered.reserve(items.size());
+    for (const auto& item : items)
+        ordered.push_back(item.url);
+    return ordered;
 }
 
 } // namespace
@@ -669,20 +715,32 @@ bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, 
         err = "could not read the saved key";
         return false;
     }
-    const std::string url = pick_dial_url(peer.urls);
-    if (url.empty()) {
+    const std::vector<std::string> urls = order_dial_urls(id, peer.urls);
+    if (urls.empty()) {
         err = "that device has not shared a folder address";
         return false;
     }
-    if (url != peer.urls.front())
-        note(false, "[phone-vfs] dial " + dial_host(url));
+    if (urls.front() != peer.urls.front())
+        note(false, "[phone-vfs] dial " + dial_host(urls.front()));
     json = nlohmann::json{
-        {"url", url},
+        {"url", urls.front()},
+        {"urls", urls},
         {"pin", peer.tls_fp},
         {"token", token},
         {"name", peer.name},
     }.dump();
     return true;
+}
+
+void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok)
+{
+    if (!ok || id.empty() || url.empty())
+        return;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    std::lock_guard<std::mutex> lock(dial_health().mu);
+    dial_health().ok_ms[id][dial_key(url)] = now;
 }
 
 bool installation_id(std::string_view id)

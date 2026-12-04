@@ -1014,6 +1014,21 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             return;
         }
         std::int64_t mtime_ms = 0;
+        const bool create_only = req.has_param("create") && req.get_param_value("create") == "1";
+        pm::vfs::CommitGuard guard;
+        if (create_only) {
+            guard.condition = pm::vfs::CommitCondition::MustNotExist;
+        } else if (req.has_param("if_size") && req.has_param("if_mtime")) {
+            try {
+                guard.size = static_cast<std::uint64_t>(std::stoull(req.get_param_value("if_size")));
+                guard.mtime_ms = std::stoll(req.get_param_value("if_mtime"));
+                guard.condition = pm::vfs::CommitCondition::MustMatchVersion;
+            } catch (...) {
+                send_json(res, 400, fail_body("EINVAL", "if_size and if_mtime must be numbers"));
+                drain();
+                return;
+            }
+        }
         if (req.has_param("mtime") && !parse_mtime_ms(req.get_param_value("mtime"), mtime_ms)) {
             send_json(res, 400, fail_body("EINVAL", "mtime must be Unix milliseconds"));
             drain();
@@ -1053,7 +1068,8 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
                 }
                 return content_reader([&](const char* data, size_t n) { return accept(data, n); });
             },
-            op_ctx(access));
+            op_ctx(access),
+            guard);
         if (written.error) {
             send_store_error(res, written.error);
             return;

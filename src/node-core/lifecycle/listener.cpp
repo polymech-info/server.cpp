@@ -55,6 +55,21 @@ std::string arrived_on(const httplib::Request& req)
     return req.local_addr;
 }
 
+pm::lan::ConnectionContext connection_of(const httplib::Request& req)
+{
+    pm::lan::ConnectionContext ctx;
+    ctx.local_address = arrived_on(req);
+    const bool loopback = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1";
+    if (loopback) {
+        const std::string from = req.get_header_value("X-Tanit-From");
+        if (!from.empty() && from.size() <= 64 && from.find(' ') == std::string::npos)
+            ctx.remote_address = from;
+    }
+    if (ctx.remote_address.empty())
+        ctx.remote_address = req.remote_addr;
+    return ctx;
+}
+
 namespace {
 
 void send(httplib::Response& res, int status, const nlohmann::json& body)
@@ -609,7 +624,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         {
             const std::string arrived = arrived_on(req);
             const pm::lan::Decision first =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
+                pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "read", arrived);
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
                     ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived)
@@ -711,12 +726,19 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             return false;
         }
         const std::string arrived = arrived_on(req);
+        const pm::lan::ConnectionContext connection = connection_of(req);
+        const std::string mount = req.get_param_value("mount");
+        const std::string guarded = mount.empty() ? std::string{} : "mount:" + mount;
         {
             const pm::lan::Decision first =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
+                guarded.empty()
+                    ? pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "read", arrived)
+                    : pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", guarded,
+                                               connection);
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
-                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived)
+                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", guarded,
+                                              arrived)
                     : first;
             if (decided != pm::lan::Decision::Allow) {
                 shared->note(true, shared->where(req) + " deny grant peer=" + peer.id);
@@ -732,7 +754,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         access.device_id = peer.id;
         access.files = true;
         // A read must not ask for write. Ask stays off until a write route prompts.
-        access.write = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "write", "", arrived)
+        access.write = pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "write", arrived)
                        == pm::lan::Decision::Allow;
         if (pm::lan::grant_has_rules(peer.allow_peer, pm::lan::k_cap_vfs)) {
             access.operation_allowed = [grant = peer.allow_peer, arrived](std::string_view operation,
@@ -759,8 +781,6 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         access.grant_revision = peer.allow_peer.vfs_revision;
         const bool request_write = req.method == "PUT" || req.method == "POST" || req.method == "DELETE"
                                    || req.method == "PATCH";
-        const std::string mount = req.get_param_value("mount");
-        const std::string guarded = mount.empty() ? std::string{} : "mount:" + mount;
         access.still_granted = [shared, id = peer.id, revision = peer.allow_peer.vfs_revision,
                                 credential = peer.token_sha256, request_write, guarded, arrived]() {
             pm::lan::Peer now;
@@ -772,8 +792,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             if (now.allow_peer.vfs_revision != revision)
                 return false;
             const char* op = request_write ? "write" : "read";
-            if (pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, guarded, revision)
-                || pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, "", revision))
+            if (pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, guarded, revision))
                 return true;
             return pm::lan::grant_authorize(now.allow_peer, pm::lan::k_cap_vfs, op, guarded, arrived)
                    == pm::lan::Decision::Allow;
@@ -790,10 +809,10 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 return false;
             const std::string arrived = arrived_on(req);
             const auto query =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "query", "", arrived);
+                pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_search, "query", arrived);
             const auto read =
-                pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_search, "read", "", arrived);
-            const auto vfs = pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", "", arrived);
+                pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_search, "read", arrived);
+            const auto vfs = pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "read", arrived);
             caller.device_id = peer.id;
             caller.arrived = arrived;
             caller.metadata = query == pm::lan::Decision::Allow;

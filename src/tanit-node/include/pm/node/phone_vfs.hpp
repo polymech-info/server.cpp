@@ -71,10 +71,16 @@ bool phone_lan_forget(const std::string& profile_dir, const std::string& id, std
 
 /// Dial for a paired peer. Folder grants do not gate this: a computer
 /// remembered from its QR is still the chat, folder, and audio dial.
-/// The chosen `url` is one this device can reach (on-link, else Tailscale).
-/// @p json is `{url, pin, token, name}`. Callers must not log @p json.
+/// `url` is the first candidate: last success, then on-link, then stored order.
+/// `urls` is that order. A caller that cannot connect tries the next one and
+/// reports the result with `phone_lan_note_dial`. An observed address is not
+/// stored here.
+/// @p json is `{url, urls, pin, token, name}`. Callers must not log @p json.
 bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, std::string& json,
                          std::string& err);
+
+/// Remembers that @p url connected. The pair file is not rewritten.
+void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok);
 
 /// Dial for the paired computer a sync should write to.
 /// Empty @p id picks the chat computer: its pair row, then any paired

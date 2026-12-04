@@ -133,28 +133,41 @@ enum class Decision {
     Unsupported,
 };
 
-/// The semantic policy query: one capability, one operation, and the concrete
-/// resource the handler parsed (`mount:photos`; empty when the route has not
-/// parsed one yet). Operations under `vfs`: `list`, `stat`, `read`, `resolve`
-/// need read; `write`, `mkdir`, `move`, `delete` need write. Under the other
-/// known capabilities every operation needs `use` (memory still says `on`).
+/// The interface that accepted the connection, and the peer that opened it.
+/// `conditions.networks` matches @p local_address. @p remote_address does not
+/// grant anything by itself.
+struct ConnectionContext {
+    std::string local_address;
+    std::string remote_address;
+    std::string interface_id;
+    std::string peer_id;
+};
+
+/// Execution check. One capability, one operation, and the concrete resource
+/// (`mount:photos`). Operations under `vfs`: `list`, `stat`, `read`, `resolve`
+/// need read; `write`, `mkdir`, `move`, `delete` need write. `audio.capture`
+/// and `video.capture` take `start`. `chat.turn` takes `turn`. `tools.call`
+/// takes `call`. `search` takes `query` or `read`.
 ///
-/// A non-empty `resources` list on a rule narrows it: a non-empty
-/// @p resource must match an entry (exact, `prefix*`, or `*`). A missing list
-/// means every resource the capability publishes. An empty or malformed list
+/// A non-empty `resources` list narrows the rule. An empty @p resource does
+/// not satisfy that list. A missing list means every resource. An empty list
 /// allows none.
 ///
-/// Each rule is checked on its own. A read on one resource and a write on
-/// another do not combine. A capability with no rules allows nothing.
-/// An `off` rule is inactive. It does not override another rule that allows.
-/// @p local_ipv4 narrows a rule that names `conditions.networks`. An empty
-/// address does not satisfy that rule. A rule with an empty network list
-/// matches no address. A rule that omits `conditions` is not limited by network.
-/// An empty @p resource asks whether the rule's resource list is usable. A
-/// handler that is about to run must pass the resource it is touching.
+/// Each rule is checked on its own. An `off` rule does not override an allow.
+/// @p local_ipv4 matches `conditions.networks` against the arrival address.
+/// An empty address does not satisfy that rule. An empty network list matches
+/// no address. A rule that omits `conditions` is not limited by network.
 [[nodiscard]] Decision grant_authorize(const Grant& grant, std::string_view capability,
                                        std::string_view operation, std::string_view resource,
                                        std::string_view local_ipv4 = {});
+[[nodiscard]] Decision grant_authorize(const Grant& grant, std::string_view capability,
+                                       std::string_view operation, std::string_view resource,
+                                       const ConnectionContext& connection);
+/// Whether the capability can be used at all. An empty resource matches a
+/// non-empty resource list. An empty address matches a network condition.
+/// This is not permission to touch a resource.
+[[nodiscard]] Decision grant_describe(const Grant& grant, std::string_view capability,
+                                      std::string_view operation, std::string_view local_ipv4 = {});
 /// True when this capability stores a `rules` array. The array is the policy.
 [[nodiscard]] bool grant_has_rules(const Grant& grant, std::string_view capability) noexcept;
 /// `resources` of a known capability. Empty when the file names none.
@@ -164,7 +177,7 @@ enum class Decision {
 enum class ResourcePolicy { Unrestricted, Restricted, Invalid };
 [[nodiscard]] ResourcePolicy grant_resource_policy(const Grant& grant, std::string_view capability) noexcept;
 /// A missing list allows @p resource. An empty or malformed list allows none.
-/// An empty @p resource asks only whether the list itself is usable.
+/// An empty @p resource allows none when the list is restricted.
 [[nodiscard]] bool grant_resource_allowed(const Grant& grant, std::string_view capability,
                                           std::string_view resource);
 /// Revision of one capability. @p name is a capability id or a session scope
@@ -239,9 +252,9 @@ struct Access {
 /// `files` becomes vfs write. The others become `on`.
 bool grant_set_scope(Grant& grant, std::string_view scope);
 /// Flat scope names kept for API compatibility and `RouteGrant`. This is a
-/// projection of `grant_authorize`: a scope is listed when its capability
+/// projection of `grant_describe`: a scope is listed when its capability
 /// answers Allow. `ask` and reserved capabilities never appear. Route code
-/// that can name an operation and a resource should call `grant_authorize`.
+/// that is about to run should call `grant_authorize` with the resource.
 [[nodiscard]] std::vector<std::string> grant_scopes(const Grant& grant);
 
 class PairStore {
@@ -260,8 +273,9 @@ public:
     bool write(std::string_view identity, const std::vector<Peer>& rows, std::string& err) const;
     bool find(std::string_view id, Peer& out, std::string& err) const;
 
-    /// Adds the row when it is missing: paired, vfs off, no network, revision 1.
-    /// An existing row keeps its trust and its grant.
+/// Adds the row when it is missing: verifying, vfs off, no network, revision 1.
+/// Verifying is not a paired device. `set_dial`, `confirm_pair`, `issue_token`,
+/// and a local grant edit promote it. An existing row keeps its trust and its grant.
     bool ensure_peer(std::string_view id, std::string_view name, std::string_view tls_fp,
                      Peer& out, std::string& err) const;
 

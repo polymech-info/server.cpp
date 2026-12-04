@@ -151,22 +151,27 @@ inline bool read_path(const std::string& id, const std::string& path, const std:
         err = "this peer has no address";
         return false;
     }
-    const std::string base = row.urls.front();
-    pm::commons::net::Request req;
-    req.method = "GET";
-    req.url = join_origin_path(base, path);
-    req.bearer = token;
-    req.spki_sha256_hex = pin;
-    req.timeout_ms = 20'000;
-    req.connect_timeout_ms = 8'000;
-    const auto resp = pm::commons::net::request(req);
-    http = resp.status;
-    body = resp.body;
-    err = resp.error;
-    const bool got = resp.ok;
-    logger::info(std::string("[peer] GET ") + base + path + " http=" + std::to_string(http)
-                 + (err.empty() ? std::string{} : " err=" + err));
-    return got;
+    bool reached = false;
+    for (const auto& base : row.urls) {
+        pm::commons::net::Request req;
+        req.method = "GET";
+        req.url = join_origin_path(base, path);
+        req.bearer = token;
+        req.spki_sha256_hex = pin;
+        req.timeout_ms = 20'000;
+        req.connect_timeout_ms = 8'000;
+        const auto resp = pm::commons::net::request(req);
+        http = resp.status;
+        body = resp.body;
+        err = resp.error;
+        reached = resp.ok;
+        logger::info(std::string("[peer] GET ") + base + path + " http=" + std::to_string(http)
+                     + (err.empty() ? std::string{} : " err=" + err));
+        // An HTTP answer is this peer. A dead address is the next URL.
+        if (resp.status != 0 || resp.ok)
+            return reached;
+    }
+    return reached;
 }
 
 } // namespace pm::vfs::peer

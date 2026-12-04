@@ -210,41 +210,70 @@ public:
         }
 
         pm::vfs::phone::ListOptions opts;
-        // Runtime list has no ListOptions yet — request a full details page from
-        // the phone. Protocol paging/detail land with the client ListOptions work.
         opts.detail = "details";
-        const auto listed = pm::vfs::phone::list(device, browse_path, opts);
-        if (!listed.ok) {
-            out.error = phone_error("Unable to list this phone folder.", listed.err);
-            return out;
-        }
-        out.can = listed.can;
-        out.next = listed.next;
-        for (const auto& entry : listed.entries) {
+        std::string snapshot;
+        std::size_t expected = 0;
+        for (int page = 0; page < 10000; ++page) {
             if (stopped(ctx)) {
                 out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
                 out.entries.clear();
                 return out;
             }
-            pm::vfs::Node node;
-            node.name = entry.name;
-            node.path = join_child_path(browse_path, entry.name);
-            node.type = entry.is_dir ? "dir" : "file";
-            node.metadata_valid = pm::vfs::META_TYPE;
-            if (entry.size_known) {
-                node.size = entry.size;
-                node.metadata_valid |= pm::vfs::META_SIZE;
+            const auto listed = pm::vfs::phone::list(device, browse_path, opts);
+            if (!listed.ok) {
+                out.error = phone_error("Unable to list this phone folder.", listed.err);
+                out.entries.clear();
+                return out;
             }
-            if (entry.mtime_known) {
-                node.mtime = entry.mtime_ms;
-                node.metadata_valid |= pm::vfs::META_MTIME;
+            if (snapshot.empty())
+                snapshot = listed.snapshot;
+            else if (!listed.snapshot.empty() && listed.snapshot != snapshot) {
+                out.error = pm::vfs::Error::make("EIO", "the scan did not finish");
+                out.entries.clear();
+                return out;
             }
-            if (!entry.mime.empty()) {
-                node.mime = entry.mime;
-                node.metadata_valid |= pm::vfs::META_MIME;
+            if (page == 0)
+                out.can = listed.can;
+            if (listed.total > 0)
+                expected = listed.total;
+            for (const auto& entry : listed.entries) {
+                pm::vfs::Node node;
+                node.name = entry.name;
+                node.path = join_child_path(browse_path, entry.name);
+                node.type = entry.is_dir ? "dir" : "file";
+                node.metadata_valid = pm::vfs::META_TYPE;
+                if (entry.size_known) {
+                    node.size = entry.size;
+                    node.metadata_valid |= pm::vfs::META_SIZE;
+                }
+                if (entry.mtime_known) {
+                    node.mtime = entry.mtime_ms;
+                    node.metadata_valid |= pm::vfs::META_MTIME;
+                }
+                if (!entry.mime.empty()) {
+                    node.mime = entry.mime;
+                    node.metadata_valid |= pm::vfs::META_MIME;
+                }
+                out.entries.push_back(std::move(node));
             }
-            out.entries.push_back(std::move(node));
+            if (listed.next.empty()) {
+                if (expected > 0 && out.entries.size() != expected) {
+                    out.error = pm::vfs::Error::make("EIO", "the scan did not finish");
+                    out.entries.clear();
+                    return out;
+                }
+                out.snapshot = snapshot;
+                return out;
+            }
+            if (listed.next == opts.after) {
+                out.error = pm::vfs::Error::make("EIO", "the scan did not finish");
+                out.entries.clear();
+                return out;
+            }
+            opts.after = listed.next;
         }
+        out.error = pm::vfs::Error::make("EIO", "the scan did not finish");
+        out.entries.clear();
         return out;
     }
 

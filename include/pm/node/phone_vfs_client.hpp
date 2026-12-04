@@ -207,6 +207,7 @@ struct ReadOptions {
 struct OpResult {
     bool ok = false;
     std::string err;
+    long http = 0;
 };
 
 namespace detail {
@@ -1295,7 +1296,8 @@ struct GrantResult {
 [[nodiscard]] inline OpResult write_file(
     std::string_view device, std::string_view browse_path, const std::filesystem::path& local_path,
     pm::commons::net::Progress on_progress = {}, pm::commons::net::CancelCheck cancel = {},
-    std::int64_t mtime_ms = 0)
+    std::int64_t mtime_ms = 0, bool create_only = false,
+    bool match_dest = false, std::uint64_t expect_size = 0, std::int64_t expect_mtime_ms = 0)
 {
     OpResult out;
     std::string mount;
@@ -1319,10 +1321,17 @@ struct GrantResult {
     path = detail::append_query_param(path, "path", rel);
     if (mtime_ms > 0)
         path = detail::append_query_param(path, "mtime", std::to_string(mtime_ms));
+    if (create_only)
+        path = detail::append_query_param(path, "create", "1");
+    if (match_dest) {
+        path = detail::append_query_param(path, "if_size", std::to_string(expect_size));
+        path = detail::append_query_param(path, "if_mtime", std::to_string(expect_mtime_ms));
+    }
     long http = 0;
     std::string response;
     if (!detail::put_file(device, path, local_path, size, on_progress, cancel, http, response, out.err))
         return out;
+    out.http = http;
     if (http < 200 || http >= 300) {
         out.err = detail::refusal_text(std::string(device), response, http);
         return out;

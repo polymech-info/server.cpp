@@ -2037,7 +2037,7 @@ void fill_device_auth(const pm::lan::Peer& d, DeviceAuth& out, std::string_view 
     out.credential = d.token_sha256;
     out.name = d.name;
     out.scopes = pm::lan::grant_scopes(d.allow_peer);
-    out.write = pm::lan::grant_authorize(d.allow_peer, pm::lan::k_cap_vfs, "write", "", local_ipv4)
+    out.write = pm::lan::grant_describe(d.allow_peer, pm::lan::k_cap_vfs, "write", local_ipv4)
                     == pm::lan::Decision::Allow
                 || pm::lan::mesh_consent_ticket_allows(d.id, pm::lan::k_cap_vfs, "write", "",
                                                       d.allow_peer.vfs_revision);
