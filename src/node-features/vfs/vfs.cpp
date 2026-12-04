@@ -7,7 +7,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -37,6 +39,38 @@ constexpr std::size_t k_store_cache_max = 16;
 constexpr int k_transfer_max = 8;
 constexpr int k_transfer_waiters = 8;
 constexpr int k_transfer_wait_ms = 30'000;
+
+bool parse_mtime_ms(const std::string& text, std::int64_t& ms)
+{
+    if (text.empty())
+        return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long value = std::strtoll(text.c_str(), &end, 10);
+    if (errno != 0 || end == text.c_str() || *end != '\0' || value <= 0)
+        return false;
+    ms = static_cast<std::int64_t>(value);
+    return true;
+}
+
+bool json_mtime_ms(const nlohmann::json& body, std::int64_t& ms, bool& present)
+{
+    present = body.contains("mtime") && !body["mtime"].is_null();
+    if (!present)
+        return true;
+    if (body["mtime"].is_number_unsigned()) {
+        const auto value = body["mtime"].get<std::uint64_t>();
+        if (value == 0 || value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return false;
+        ms = static_cast<std::int64_t>(value);
+        return true;
+    }
+    if (body["mtime"].is_number_integer()) {
+        ms = body["mtime"].get<std::int64_t>();
+        return ms > 0;
+    }
+    return false;
+}
 
 using SharedRoot = VfsRoot;
 
@@ -979,6 +1013,12 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             drain();
             return;
         }
+        std::int64_t mtime_ms = 0;
+        if (req.has_param("mtime") && !parse_mtime_ms(req.get_param_value("mtime"), mtime_ms)) {
+            send_json(res, 400, fail_body("EINVAL", "mtime must be Unix milliseconds"));
+            drain();
+            return;
+        }
         const auto roots = visible_roots(shared_roots(), access);
         if (!find_root(roots, loc.mount)) {
             send_json(res, 404, fail_body("ENOENT", "unknown mount"));
@@ -1018,6 +1058,16 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             send_store_error(res, written.error);
             return;
         }
+        if (mtime_ms > 0) {
+            const auto stamped = store->set_mtime(
+                pm::vfs::Caller{}, loc.mount, loc.path, mtime_ms, op_ctx(access));
+            if (stamped.error) {
+                send_store_error(res, stamped.error);
+                return;
+            }
+            send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(stamped.node)}});
+            return;
+        }
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(written.node)}});
     });
 
@@ -1055,6 +1105,22 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         }
         if (!write_allowed(access, res, loc.mount))
             return;
+        std::int64_t mtime_ms = 0;
+        bool mtime_present = false;
+        if (!json_mtime_ms(body, mtime_ms, mtime_present)) {
+            send_json(res, 400, fail_body("EINVAL", "mtime must be Unix milliseconds"));
+            return;
+        }
+        if (mtime_present) {
+            const auto stamped = store->set_mtime(
+                pm::vfs::Caller{}, loc.mount, loc.path, mtime_ms, op_ctx(access));
+            if (stamped.error) {
+                send_store_error(res, stamped.error);
+                return;
+            }
+            send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(stamped.node)}});
+            return;
+        }
         const auto touched = store->touch(pm::vfs::Caller{}, loc.mount, loc.path, op_ctx(access));
         if (touched.error) {
             send_store_error(res, touched.error);

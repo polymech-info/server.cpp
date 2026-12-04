@@ -74,13 +74,16 @@ inline constexpr std::size_t k_max_write_memory = 8u * 1024u * 1024u;
     return true;
 }
 
+/// Defined below. `phone-` ids, or a paired computer the host lookup can dial.
+[[nodiscard]] inline bool client_authority(std::string_view authority);
+
 [[nodiscard]] inline bool split(
     std::string_view device,
     std::string_view browse_path,
     std::string& server_mount,
     std::string& rel)
 {
-    if (!pm::node::is_device_mount(device))
+    if (!client_authority(device))
         return false;
     std::string path(browse_path);
     while (!path.empty() && path.front() == '/')
@@ -175,6 +178,9 @@ struct StatResult {
     bool exists = false;
     bool is_dir = false;
     std::uint64_t size = 0;
+    /// Milliseconds since Unix epoch. Same clock as a list entry.
+    std::int64_t mtime_ms = 0;
+    bool mtime_known = false;
     std::string err;
 };
 
@@ -205,6 +211,37 @@ struct OpResult {
 
 namespace detail {
 
+using ExtraPeerLookup = std::function<std::optional<Peer>(std::string_view)>;
+
+inline ExtraPeerLookup& extra_peer_lookup()
+{
+    static ExtraPeerLookup fn;
+    return fn;
+}
+
+inline bool authority_chars(std::string_view device) noexcept
+{
+    if (device.size() < 7 || device.size() > 64)
+        return false;
+    for (unsigned char c : device) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/// `phone-…` always. Any other id only when the host lookup can dial it.
+/// A CMS mount name that is not a paired computer stays a CMS mount.
+inline bool client_authority(std::string_view device)
+{
+    if (pm::node::is_device_mount(device))
+        return true;
+    if (!extra_peer_lookup() || !authority_chars(device))
+        return false;
+    return extra_peer_lookup()(device).has_value();
+}
+
 inline void ensure_dial_book()
 {
     pm::node::install_desktop_peer_book_defaults();
@@ -225,7 +262,11 @@ inline void ensure_dial_book()
 [[nodiscard]] inline std::optional<Peer> find_peer(std::string_view authority)
 {
     ensure_dial_book();
-    return pm::node::find_peer(authority);
+    if (auto peer = pm::node::find_peer(authority))
+        return peer;
+    if (extra_peer_lookup())
+        return extra_peer_lookup()(authority);
+    return std::nullopt;
 }
 
 inline void drop_token_if_matches(std::string_view authority, std::string_view expected)
@@ -1008,6 +1049,17 @@ struct GrantResult {
         out.is_dir = type == "dir";
         if (const auto size = detail::json_uint64(node, "size"))
             out.size = *size;
+        if (node.contains("mtime") && node["mtime"].is_number() && !node["mtime"].is_null()) {
+            std::int64_t ms = 0;
+            if (node["mtime"].is_number_unsigned())
+                ms = static_cast<std::int64_t>(node["mtime"].get<std::uint64_t>());
+            else if (node["mtime"].is_number_integer())
+                ms = node["mtime"].get<std::int64_t>();
+            if (ms > 0) {
+                out.mtime_ms = ms;
+                out.mtime_known = true;
+            }
+        }
     } catch (const std::exception& ex) {
         out.ok = false;
         out.err = ex.what();
@@ -1242,7 +1294,8 @@ struct GrantResult {
 /// Stream a local file to the phone (no full-file RAM buffer). Cap @ref k_max_write.
 [[nodiscard]] inline OpResult write_file(
     std::string_view device, std::string_view browse_path, const std::filesystem::path& local_path,
-    pm::commons::net::Progress on_progress = {}, pm::commons::net::CancelCheck cancel = {})
+    pm::commons::net::Progress on_progress = {}, pm::commons::net::CancelCheck cancel = {},
+    std::int64_t mtime_ms = 0)
 {
     OpResult out;
     std::string mount;
@@ -1264,6 +1317,8 @@ struct GrantResult {
     std::string path = "/v1/vfs/write";
     path = detail::append_query_param(path, "mount", mount);
     path = detail::append_query_param(path, "path", rel);
+    if (mtime_ms > 0)
+        path = detail::append_query_param(path, "mtime", std::to_string(mtime_ms));
     long http = 0;
     std::string response;
     if (!detail::put_file(device, path, local_path, size, on_progress, cancel, http, response, out.err))
@@ -1287,6 +1342,35 @@ struct GrantResult {
         return out;
     }
     const nlohmann::json body{{"mount", mount}, {"path", rel}};
+    long http = 0;
+    std::string response;
+    if (!detail::post_json(device, "/v1/vfs/touch", body.dump(), http, response, out.err))
+        return out;
+    if (http < 200 || http >= 300) {
+        out.err = detail::refusal_text(std::string(device), response, http);
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
+/// Set an existing phone file or folder modification time. Unix milliseconds.
+/// Does not create the path. A missing path is an error.
+[[nodiscard]] inline OpResult set_mtime(
+    std::string_view device, std::string_view browse_path, std::int64_t mtime_ms)
+{
+    OpResult out;
+    if (mtime_ms <= 0) {
+        out.err = "Could not keep the source timestamps.";
+        return out;
+    }
+    std::string mount;
+    std::string rel;
+    if (!split(device, browse_path, mount, rel) || rel.empty()) {
+        out.err = "Phone touch needs a file inside a shared folder.";
+        return out;
+    }
+    const nlohmann::json body{{"mount", mount}, {"path", rel}, {"mtime", mtime_ms}};
     long http = 0;
     std::string response;
     if (!detail::post_json(device, "/v1/vfs/touch", body.dump(), http, response, out.err))
@@ -1374,6 +1458,19 @@ struct GrantResult {
 [[nodiscard]] inline bool is_device_mount(std::string_view mount) noexcept
 {
     return pm::node::is_device_mount(mount);
+}
+
+/// Phone ids, plus a paired computer while [set_extra_peer_lookup] is installed.
+[[nodiscard]] inline bool client_authority(std::string_view authority)
+{
+    return detail::client_authority(authority);
+}
+
+/// Hosts that dial a paired computer (the phone's pair file) install this for
+/// the duration of a transfer. Desktop leaves it empty, so only `phone-` ids match.
+inline void set_extra_peer_lookup(detail::ExtraPeerLookup lookup)
+{
+    detail::extra_peer_lookup() = std::move(lookup);
 }
 
 [[nodiscard]] inline bool seal_dial_token(const std::string& token, std::string& stored, std::string& err)

@@ -69,10 +69,28 @@ bool phone_lan_rename(const std::string& profile_dir, const std::string& id, con
 /// Deletes the pair row. A missing id succeeds so the card can go away.
 bool phone_lan_forget(const std::string& profile_dir, const std::string& id, std::string& err);
 
-/// Dial for a paired peer whose folder access is read or write.
+/// Dial for a paired peer. Folder grants do not gate this: a computer
+/// remembered from its QR is still the chat, folder, and audio dial.
+/// The chosen `url` is one this device can reach (on-link, else Tailscale).
 /// @p json is `{url, pin, token, name}`. Callers must not log @p json.
 bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, std::string& json,
                          std::string& err);
+
+/// Dial for the paired computer a sync should write to.
+/// Empty @p id picks the chat computer: its pair row, then any paired
+/// installation, then the legacy LAN server (`id` is `lan-computer`).
+/// @p json is `{id, url, pin, token, name}`. Callers must not log @p json.
+bool phone_lan_desktop_dial(const std::string& profile_dir, const std::string& id, std::string& json,
+                            std::string& err);
+
+/// Lets a transfer reach the paired computer. Cleared when the run finishes.
+void phone_lan_install_desktop_lookup(const std::string& profile_dir);
+void phone_lan_clear_desktop_lookup();
+
+/// Adds `https://` dial addresses to a paired row. The token stays.
+/// @p urls_json is a JSON array of URL strings.
+bool phone_lan_add_dial_urls(const std::string& profile_dir, const std::string& id,
+                             const std::string& urls_json, std::string& err);
 
 /// A revoked computer becomes paired again, with nothing granted.
 bool phone_lan_repair(const std::string& profile_dir, const std::string& id, std::string& err);

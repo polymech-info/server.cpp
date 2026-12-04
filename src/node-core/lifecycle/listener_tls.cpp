@@ -201,6 +201,26 @@ std::string local_address(const mbedtls_net_context& client)
     return text;
 }
 
+std::string peer_address(const mbedtls_net_context& client)
+{
+    sockaddr_storage ss{};
+#if defined(_WIN32)
+    int len = sizeof ss;
+    if (getpeername(static_cast<SOCKET>(client.fd), reinterpret_cast<sockaddr*>(&ss), &len) != 0)
+        return {};
+#else
+    socklen_t len = sizeof ss;
+    if (getpeername(client.fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0)
+        return {};
+#endif
+    if (ss.ss_family != AF_INET)
+        return {};
+    char text[64] = {};
+    if (!inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(&ss)->sin_addr, text, sizeof text))
+        return {};
+    return text;
+}
+
 std::size_t content_length(const std::string& head)
 {
     const std::string key = "content-length:";
@@ -220,7 +240,8 @@ std::size_t content_length(const std::string& head)
     }
 }
 
-void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std::string& arrived)
+void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std::string& arrived,
+               const std::string& peer)
 {
     std::string acc;
     unsigned char buf[4096];
@@ -251,8 +272,9 @@ void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std
                 c = static_cast<char>(c - 'A' + 'a');
         const bool connection = lower.rfind("connection:", 0) == 0;
         const bool arrived_header = lower.rfind("x-tanit-arrived:", 0) == 0;
+        const bool from_header = lower.rfind("x-tanit-from:", 0) == 0;
         const bool hop_header = lower.rfind("x-tanit-lan-hop:", 0) == 0;
-        if (first || (!connection && !arrived_header && !hop_header))
+        if (first || (!connection && !arrived_header && !from_header && !hop_header))
             head += row + "\r\n";
         first = false;
         if (next == raw_head.size())
@@ -262,7 +284,11 @@ void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std
     const auto line = head.find("\r\n");
     if (line == std::string::npos)
         return;
-    head.insert(line + 2, "X-Tanit-Arrived: " + arrived + "\r\nConnection: close\r\n");
+    std::string stamp = "X-Tanit-Arrived: " + arrived + "\r\n";
+    if (!peer.empty() && peer.find(' ') == std::string::npos && peer.find(':') == std::string::npos)
+        stamp += "X-Tanit-From: " + peer + "\r\n";
+    stamp += "Connection: close\r\n";
+    head.insert(line + 2, stamp);
     head += "\r\n";
     constexpr std::size_t k_payload_max = 9u * 1024u * 1024u;
     const std::size_t need = content_length(head);
@@ -374,8 +400,9 @@ void accept_loop(PhoneTls* raw, Bound* bound)
         std::string arrived = local_address(client);
         if (arrived == "0.0.0.0")
             arrived = bound->address;
+        const std::string peer = peer_address(client);
         const int backend_port = raw->backend;
-        std::thread worker([raw, client, arrived, backend_port]() mutable {
+        std::thread worker([raw, client, arrived, peer, backend_port]() mutable {
             mbedtls_ssl_context ssl;
             mbedtls_ssl_init(&ssl);
             mbedtls_net_context backend_sock;
@@ -391,7 +418,7 @@ void accept_loop(PhoneTls* raw, Bound* bound)
                 if (hs == 0
                     && mbedtls_net_connect(&backend_sock, "127.0.0.1", backend_port_text.c_str(),
                                            MBEDTLS_NET_PROTO_TCP) == 0)
-                    serve_one(ssl, backend_sock, arrived);
+                    serve_one(ssl, backend_sock, arrived, peer);
                 mbedtls_ssl_close_notify(&ssl);
             }
             mbedtls_net_free(&backend_sock);

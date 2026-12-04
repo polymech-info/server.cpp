@@ -32,6 +32,7 @@
 #include <chrono>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #if defined(_WIN32)
 #include <bcrypt.h>

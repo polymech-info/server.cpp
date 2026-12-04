@@ -236,7 +236,7 @@ mDNS does not cross a guest network, a VLAN, or a tailnet. The ways back, in the
 | Unicast DNS-SD | Advanced | The SRV port is the new route |
 | A private rendezvous | Later, optional | A paired device reads a short-lived endpoint list and then dials direct |
 
-A new tailnet URL is attached to an existing peer only after the device proves it is the one already paired: the stored token still works on that connection, or the user confirms. A hostname that answers is not that proof. The client does not clear the LAN pin and does not send a bearer just to find out. A Serve certificate uses system trust (`trust=system`). The LAN certificate stays pinned (`trust=pin`). They are two routes.
+A new tailnet URL is attached to an existing peer only after the device proves it is the one already paired: the stored token still works on that connection, or the user confirms. An observed source address is not stored as a dial URL, and `100.64.0.0/10` is not given priority in the pair file. A hostname that answers is not that proof. The client does not clear the LAN pin and does not send a bearer just to find out. A Serve certificate uses system trust (`trust=system`). The LAN certificate stays pinned (`trust=pin`). They are two routes.
 
 Funnel stays off. A rendezvous, if it is built later, stores authenticated endpoint announcements. File bytes, audio, and tokens do not go through it. It does not punch NAT. A relay would be a separate feature. It waits until LAN and tailnet reconnect are solid.
 

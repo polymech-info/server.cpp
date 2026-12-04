@@ -153,7 +153,7 @@ public:
 
     [[nodiscard]] bool accepts(const pm::vfs::Location& loc) const override
     {
-        return loc.scheme == "vfs" && pm::node::is_device_mount(loc.authority);
+        return loc.scheme == "vfs" && pm::vfs::phone::client_authority(loc.authority);
     }
 
     [[nodiscard]] pm::vfs::Capabilities capabilities(const pm::vfs::Location& loc) override
@@ -275,16 +275,20 @@ public:
             out.error = phone_error("Unable to stat this phone path.", st.err);
             return out;
         }
-        if (!st.exists) {
-            out.error = pm::vfs::Error::make("ENOENT", "phone path does not exist");
+        // Absent is a successful stat. Copy treats an error here as a failed
+        // transfer, so a new destination file never gets written.
+        if (!st.exists)
             return out;
-        }
 
         out.node.type = st.is_dir ? "dir" : "file";
         out.node.name = basename_of(loc.path);
         out.node.path = loc.path;
         out.node.size = st.size;
         out.node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
+        if (st.mtime_known && st.mtime_ms > 0) {
+            out.node.mtime = st.mtime_ms;
+            out.node.metadata_valid |= pm::vfs::META_MTIME;
+        }
         return out;
     }
 
@@ -479,7 +483,8 @@ public:
             out.error = pm::vfs::Error::make("EXDEV", "cross-device relocate not supported");
             return out;
         }
-        if (!pm::node::is_device_mount(from.authority) || !pm::node::is_device_mount(to.authority)) {
+        if (!pm::vfs::phone::client_authority(from.authority)
+            || !pm::vfs::phone::client_authority(to.authority)) {
             out.error = pm::vfs::Error::make("EXDEV", "relocate requires phone authorities");
             return out;
         }

@@ -3,7 +3,10 @@
 // knows: the profile, the device name, and the interfaces that are up.
 
 #include "pm/node/phone_vfs.hpp"
+#include <pm/node/phone_vfs_client.hpp>
+#include "android/constants_android.hpp"
 #include "android/pm_android_secure_store.hpp"
+#include "android/pm_android_servers.hpp"
 
 #include "core/settings_portable.hpp"
 #include "lan/pair_store.hpp"
@@ -28,6 +31,7 @@
 #include <ifaddrs.h>
 #include <mutex>
 #include <net/if.h>
+#include <string_view>
 #include <netinet/in.h>
 #include <string>
 #include <unistd.h>
@@ -282,6 +286,84 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"allow_peer", pm::lan::allow_peer_json(peer.allow_peer)},
         {"has_token", !peer.token_sha256.empty()},
     };
+}
+
+std::string dial_host(std::string_view url)
+{
+    const auto scheme = url.find("://");
+    if (scheme == std::string_view::npos)
+        return {};
+    std::string_view rest = url.substr(scheme + 3);
+    const auto slash = rest.find('/');
+    if (slash != std::string_view::npos)
+        rest = rest.substr(0, slash);
+    if (!rest.empty() && rest.front() == '[') {
+        const auto end = rest.find(']');
+        if (end == std::string_view::npos || end < 2)
+            return {};
+        return std::string(rest.substr(1, end - 1));
+    }
+    const auto colon = rest.rfind(':');
+    if (colon != std::string_view::npos)
+        rest = rest.substr(0, colon);
+    return std::string(rest);
+}
+
+bool same_octets(std::string_view a, std::string_view b, int groups)
+{
+    auto take = [](std::string_view host, int n, std::string& out) {
+        out.clear();
+        int seen = 0;
+        std::size_t start = 0;
+        for (std::size_t i = 0; i <= host.size() && seen < n; ++i) {
+            if (i != host.size() && host[i] != '.')
+                continue;
+            if (i == start)
+                return false;
+            if (!out.empty())
+                out.push_back('.');
+            out.append(host.substr(start, i - start));
+            ++seen;
+            start = i + 1;
+        }
+        return seen == n;
+    };
+    std::string left;
+    std::string right;
+    return take(a, groups, left) && take(b, groups, right) && left == right;
+}
+
+/// On-link first, then a host that shares a /16, then the stored order.
+/// A CGNAT or VPN address is another candidate. It is not preferred by prefix.
+std::string pick_dial_url(const std::vector<std::string>& urls)
+{
+    if (urls.empty())
+        return {};
+    const std::vector<LocalNetwork> nets = local_networks();
+    auto score = [&](const std::string& url) {
+        const std::string host = dial_host(url);
+        if (host.empty())
+            return 3;
+        for (const auto& net : nets) {
+            if (same_octets(host, net.address, 3))
+                return 0;
+        }
+        for (const auto& net : nets) {
+            if (same_octets(host, net.address, 2))
+                return 1;
+        }
+        return 2;
+    };
+    const std::string* best = &urls.front();
+    int best_score = score(*best);
+    for (const auto& url : urls) {
+        const int next = score(url);
+        if (next < best_score) {
+            best = &url;
+            best_score = next;
+        }
+    }
+    return *best;
 }
 
 } // namespace
@@ -587,12 +669,181 @@ bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, 
         err = "could not read the saved key";
         return false;
     }
+    const std::string url = pick_dial_url(peer.urls);
+    if (url.empty()) {
+        err = "that device has not shared a folder address";
+        return false;
+    }
+    if (url != peer.urls.front())
+        note(false, "[phone-vfs] dial " + dial_host(url));
     json = nlohmann::json{
-        {"url", peer.urls.front()},
+        {"url", url},
         {"pin", peer.tls_fp},
         {"token", token},
         {"name", peer.name},
     }.dump();
+    return true;
+}
+
+bool installation_id(std::string_view id)
+{
+    if (id.size() != 16)
+        return false;
+    for (unsigned char c : id) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+bool with_desktop_id(const std::string& id, std::string& json)
+{
+    nlohmann::json doc = nlohmann::json::parse(json, nullptr, false);
+    if (!doc.is_object())
+        return false;
+    doc["id"] = id;
+    json = doc.dump();
+    return true;
+}
+
+bool legacy_desktop(const std::string& profile_dir, std::string& json, std::string& err)
+{
+    nlohmann::json doc;
+    if (!pm::android::load_servers_doc(profile_dir, doc, err) || !doc.contains("servers")
+        || !doc["servers"].is_array()) {
+        err = "Desktop server is not configured";
+        return false;
+    }
+    for (const auto& row : doc["servers"]) {
+        const bool lan = row.value("id", std::string{}) == pm::android::k_android_lan_server_id
+            || row.value("kind", std::string{}) == pm::android::k_android_lan_kind;
+        if (!lan)
+            continue;
+        pm::android::ServerProfile server;
+        std::string row_err;
+        if (!pm::android::server_from_json(row, server, row_err))
+            continue;
+        const std::string base = pm::android::normalize_base_url(server.base_url);
+        const std::string bearer = pm::android::server_authorization_bearer(server, {});
+        if (base.empty() || bearer.empty())
+            continue;
+        json = nlohmann::json{
+            {"id", "lan-computer"},
+            {"url", base},
+            {"pin", server.fingerprint},
+            {"token", bearer},
+            {"name", server.label},
+        }.dump();
+        return true;
+    }
+    err = "Desktop server is not configured";
+    return false;
+}
+
+bool phone_lan_desktop_dial(const std::string& profile_dir, const std::string& id, std::string& json,
+                            std::string& err)
+{
+    json.clear();
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    if (!id.empty() && id != "lan-computer") {
+        if (!phone_lan_peer_dial(profile_dir, id, json, err))
+            return false;
+        return with_desktop_id(id, json);
+    }
+    if (id == "lan-computer")
+        return legacy_desktop(profile_dir, json, err);
+
+    nlohmann::json servers;
+    std::string servers_err;
+    if (pm::android::load_servers_doc(profile_dir, servers, servers_err) && servers.contains("servers")
+        && servers["servers"].is_array()) {
+        for (const auto& row : servers["servers"]) {
+            const bool lan = row.value("id", std::string{}) == pm::android::k_android_lan_server_id
+                || row.value("kind", std::string{}) == pm::android::k_android_lan_kind;
+            if (!lan)
+                continue;
+            const std::string pair_id = row.value("pair_id", std::string{});
+            if (pair_id.empty())
+                break;
+            if (phone_lan_peer_dial(profile_dir, pair_id, json, err) && with_desktop_id(pair_id, json))
+                return true;
+            break;
+        }
+    }
+
+    std::vector<pm::lan::Peer> peers;
+    std::string load_err;
+    if (pm::lan::PairStore(pair_file(profile_dir)).load(peers, load_err)) {
+        for (const auto& peer : peers) {
+            if (peer.trust != pm::lan::Trust::Paired || !installation_id(peer.id))
+                continue;
+            if (peer.urls.empty() || peer.dial_token.empty())
+                continue;
+            if (phone_lan_peer_dial(profile_dir, peer.id, json, err) && with_desktop_id(peer.id, json))
+                return true;
+        }
+    }
+    return legacy_desktop(profile_dir, json, err);
+}
+
+void phone_lan_install_desktop_lookup(const std::string& profile_dir)
+{
+    pm::vfs::phone::set_extra_peer_lookup([profile_dir](std::string_view authority)
+                                              -> std::optional<pm::node::Peer> {
+        std::string json;
+        std::string err;
+        if (!phone_lan_desktop_dial(profile_dir, std::string(authority), json, err))
+            return std::nullopt;
+        const nlohmann::json doc = nlohmann::json::parse(json, nullptr, false);
+        if (!doc.is_object())
+            return std::nullopt;
+        pm::node::Peer peer;
+        peer.id = std::string(authority);
+        peer.token = doc.value("token", std::string{});
+        peer.tls_fp = doc.value("pin", std::string{});
+        peer.name = doc.value("name", std::string{});
+        const std::string url = doc.value("url", std::string{});
+        if (!url.empty())
+            peer.urls.push_back(url);
+        if (peer.token.empty() || peer.urls.empty())
+            return std::nullopt;
+        return peer;
+    });
+}
+
+void phone_lan_clear_desktop_lookup()
+{
+    pm::vfs::phone::set_extra_peer_lookup({});
+}
+
+bool phone_lan_add_dial_urls(const std::string& profile_dir, const std::string& id,
+                             const std::string& urls_json, std::string& err)
+{
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    const nlohmann::json doc = nlohmann::json::parse(urls_json.empty() ? "[]" : urls_json, nullptr, false);
+    if (!doc.is_array()) {
+        err = "a peer address is not usable";
+        return false;
+    }
+    std::vector<std::string> urls;
+    for (const auto& item : doc) {
+        if (!item.is_string()) {
+            err = "a peer address is not usable";
+            return false;
+        }
+        urls.push_back(item.get<std::string>());
+    }
+    bool changed = false;
+    if (!pm::lan::PairStore(pair_file(profile_dir)).add_dial_urls(id, urls, changed, err))
+        return false;
+    if (changed)
+        note(false, "[phone-vfs] dial routes peer=" + id + " n=" + std::to_string(urls.size()));
     return true;
 }
 

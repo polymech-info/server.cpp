@@ -92,9 +92,9 @@ struct Grant {
     /// `off`, `metadata`, `content`, or `ask`. `ask` is stored and never use.
     /// `metadata` answers a library query. `content` also opens a library artifact.
     std::string search = "off";
-    /// IPv4 networks (`192.168.1.0/24`) this peer may reach this device on.
-    /// Empty means none. A network that appears later is not added.
-    /// Stored under `vfs.conditions.networks`.
+/// IPv4 networks (`192.168.1.0/24`) this peer may reach this device on.
+/// Empty means none. Clearing the list does not mean every network.
+/// Stored under `vfs.conditions.networks`.
     std::vector<std::string> networks;
 
     /// One revision per known capability. Each moves only when that
@@ -146,8 +146,12 @@ enum class Decision {
 ///
 /// Each rule is checked on its own. A read on one resource and a write on
 /// another do not combine. A capability with no rules allows nothing.
+/// An `off` rule is inactive. It does not override another rule that allows.
 /// @p local_ipv4 narrows a rule that names `conditions.networks`. An empty
-/// address does not satisfy that rule.
+/// address does not satisfy that rule. A rule with an empty network list
+/// matches no address. A rule that omits `conditions` is not limited by network.
+/// An empty @p resource asks whether the rule's resource list is usable. A
+/// handler that is about to run must pass the resource it is touching.
 [[nodiscard]] Decision grant_authorize(const Grant& grant, std::string_view capability,
                                        std::string_view operation, std::string_view resource,
                                        std::string_view local_ipv4 = {});
@@ -219,7 +223,8 @@ struct Access {
 [[nodiscard]] bool cidr_contains(std::string_view cidr, std::string_view ipv4) noexcept;
 /// The network part of @p ipv4 under @p prefix_len, as `a.b.c.d/n`. Empty on bad input.
 [[nodiscard]] std::string cidr_of(std::string_view ipv4, int prefix_len);
-/// True when @p local_ipv4, the address the request arrived on, is inside a granted network.
+/// True when a live rule names a network that contains @p local_ipv4.
+/// An inactive rule does not count. Empty means none.
 [[nodiscard]] bool network_granted(const Grant& grant, std::string_view local_ipv4) noexcept;
 
 /// Stable row id for a peer known by a fingerprint or an address: 16 hex of its SHA-256.
@@ -275,6 +280,13 @@ public:
                   std::string_view tls_fp, std::string_view dial_token, std::string_view inbound_token,
                   Peer& out, std::string& err) const;
 
+    /// Adds dial addresses already checked as `https://` URLs. Order is the
+    /// order given. A duplicate is skipped. A full list (8) drops the oldest
+    /// address to keep the new one. The token and the grant stay. An empty
+    /// list succeeds and writes nothing. @p changed is set when the file is written.
+    bool add_dial_urls(std::string_view id, const std::vector<std::string>& urls, bool& changed,
+                       std::string& err) const;
+
     /// A fresh `tn1_` token. Nothing is written. The caller sends it once and
     /// then stores only its hash.
     bool make_token(std::string& token, std::string& err) const;
@@ -284,9 +296,9 @@ public:
 
     /// One pairing confirm. A new row starts with every grant off. An existing
     /// row, including a revoked one, loses its grants and its previous token
-    /// and is paired again. When @p urls is non-empty, that address, pin, and
-    /// wrapped dial token replace the stored dial row. One write. A failure
-    /// leaves the file as it was.
+    /// and is paired again. The dial address, pin, and wrapped token are
+    /// replaced by this call. Omitting them clears the previous dial row.
+    /// One write. A failure leaves the file as it was.
     bool confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
                       const std::vector<std::string>& urls, std::string_view sealed_dial,
                       std::string& token, Peer& out, std::string& err) const;
