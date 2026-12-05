@@ -690,15 +690,15 @@ bool read_cached(const std::filesystem::path& file, std::string& identity, std::
     identity.clear();
     std::error_code ec;
     const bool exists = std::filesystem::is_regular_file(file, ec);
-    if (ec) {
-        err = "could not open the pair file";
-        return false;
-    }
     std::lock_guard<std::mutex> cache(cache_mutex());
     auto& slot = doc_cache()[cache_key(file)];
     if (!exists) {
         slot = {};
         return true;
+    }
+    if (ec) {
+        err = "could not open the pair file";
+        return false;
     }
     std::string bytes;
     if (!read_text(file, bytes, err))
@@ -2005,8 +2005,13 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
             // Only the vfs capability changed. Audio, video, chat, and tools keep their revision.
             ++row->allow_peer.vfs_revision;
             ++row->allow_peer.revision;
-            store_rule(row->allow_peer, k_cap_vfs, vfs_grant_name(row->allow_peer.vfs), &row->allow_peer.networks,
-                       resource, mounts ? &stored_mounts : nullptr);
+            // Empty @p networks clears the listener. A consent persist that only
+            // names a folder leaves conditions off when the scalar list is empty.
+            const std::vector<std::string>* net_rules =
+                row->allow_peer.networks.empty() && !resource.empty() ? nullptr
+                                                                    : &row->allow_peer.networks;
+            store_rule(row->allow_peer, k_cap_vfs, vfs_grant_name(row->allow_peer.vfs), net_rules, resource,
+                       mounts ? &stored_mounts : nullptr);
             if (!write_doc(file_, identity, rows, err))
                 return false;
         }
@@ -2508,7 +2513,12 @@ Access PairStore::authorize(std::string_view token) const
         if (row.token_sha256.empty() || !same_bytes(row.token_sha256, hash))
             continue;
         access.peer = row;
-        access.verdict = row.trust == Trust::Paired ? Verdict::Paired : Verdict::Revoked;
+        if (row.trust == Trust::Paired)
+            access.verdict = Verdict::Paired;
+        else if (row.trust == Trust::Revoked)
+            access.verdict = Verdict::Revoked;
+        else
+            access.verdict = Verdict::Unknown;
         return access;
     }
     return access;

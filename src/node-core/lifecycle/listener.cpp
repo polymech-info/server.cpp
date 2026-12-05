@@ -753,6 +753,13 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         }
         access.device_id = peer.id;
         access.files = true;
+        access.search = pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_search, "query", arrived)
+                            == pm::lan::Decision::Allow
+                        || pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_search, "read", arrived)
+                               == pm::lan::Decision::Allow;
+        access.search_content =
+            pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_search, "read", arrived)
+            == pm::lan::Decision::Allow;
         // A read must not ask for write. Ask stays off until a write route prompts.
         access.write = pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "write", arrived)
                        == pm::lan::Decision::Allow;

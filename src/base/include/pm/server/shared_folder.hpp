@@ -47,6 +47,7 @@ namespace pm::server {
         media_cli::VfsRoot root;
         root.path = row.path;
         root.label = row.label;
+        root.searchable = row.searchable;
         const auto slash = row.path.find_last_of("/\\");
         const std::string leaf = slash == std::string::npos ? row.path : row.path.substr(slash + 1);
         const std::string base = vfs_mount_token(row.label.empty() ? leaf : row.label);

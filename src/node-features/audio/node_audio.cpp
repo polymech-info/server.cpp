@@ -27,8 +27,10 @@
 #include "pm/audio/sink_host.hpp"
 #include "pm/audio/source_host.hpp"
 #include "audio_host.hpp"
+#include "logging/logger.h"
 
 #include <cstdint>
+#include <mutex>
 #endif
 
 namespace media_cli {
@@ -66,6 +68,28 @@ std::shared_ptr<pm::audio::SourceHost> audio_source_host()
 }
 
 namespace {
+
+void install_node_audio_log()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        pm::audio::log::set_enabled([](pm::audio::log::Level level) {
+            switch (level) {
+            case pm::audio::log::Level::trace: return logger::trace_enabled();
+            case pm::audio::log::Level::debug: return logger::debug_enabled();
+            default: return true;
+            }
+        });
+        pm::audio::log::set_sink([](pm::audio::log::Level level, const std::string& message) {
+            switch (level) {
+            case pm::audio::log::Level::trace: logger::trace(message); break;
+            case pm::audio::log::Level::debug: logger::debug(message); break;
+            case pm::audio::log::Level::info: logger::info(message); break;
+            case pm::audio::log::Level::warn: logger::warn(message); break;
+            }
+        });
+    });
+}
 
 void audio_info(const std::string& line)
 {
@@ -198,6 +222,7 @@ void register_audio_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
 {
 #if defined(FEATURE_AUDIO_SOURCES) && FEATURE_AUDIO_SOURCES
     pm::audio::prepare_devices();
+    install_node_audio_log();
     g_llm_audio_host = std::make_shared<pm::audio::SourceHost>();
     {
         const auto host = g_llm_audio_host;
@@ -594,17 +619,53 @@ void register_audio_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
             }
             write_sink(res, reply);
         });
-        svr.Post("/v1/audio/play/stop", [sink, require_v1_auth, write_sink](const httplib::Request& req,
-                                                                            httplib::Response& res) {
+        auto session_of = [](const nlohmann::json& body) -> std::uint64_t {
+            if (!body.contains("session") || !body["session"].is_number())
+                return 0;
+            return jnum(body, "session");
+        };
+        auto read_session = [read_body, session_of](const httplib::Request& req, httplib::Response& res,
+                                                    std::uint64_t& session) -> bool {
+            session = 0;
+            if (req.body.empty())
+                return true;
+            nlohmann::json body;
+            if (!read_body(req, res, body))
+                return false;
+            session = session_of(body);
+            return true;
+        };
+        svr.Post("/v1/audio/play/stop", [sink, require_v1_auth, write_sink, read_session](const httplib::Request& req,
+                                                                                          httplib::Response& res) {
             if (!require_v1_auth(req, res))
                 return;
-            sink->stop();
-            auto reply = sink->status();
-            audio_info("play stop dropped=" + std::to_string(jnum(reply.body, "dropped")) +
-                       " underrun_frames=" + std::to_string(jnum(reply.body, "underrunFrames")) +
-                       " queued_ms=" + std::to_string(jnum(reply.body, "queuedMs")));
-            reply.body["accepted"] = true;
-            reply.body["stopped"] = true;
+            std::uint64_t session = 0;
+            if (!read_session(req, res, session))
+                return;
+            const auto reply = sink->stop(session);
+            if (reply.body.value("stale", false))
+                audio_info("play stop stale session=" + std::to_string(session));
+            else
+                audio_info("play stop session=" + std::to_string(jnum(reply.body, "sessionId")) +
+                           " dropped=" + std::to_string(jnum(reply.body, "dropped")) +
+                           " underrun_frames=" + std::to_string(jnum(reply.body, "underrunFrames")) +
+                           " queued_ms=" + std::to_string(jnum(reply.body, "queuedMs")));
+            write_sink(res, reply);
+        });
+        svr.Post("/v1/audio/play/finish", [sink, require_v1_auth, write_sink, read_session](const httplib::Request& req,
+                                                                                            httplib::Response& res) {
+            if (!require_v1_auth(req, res))
+                return;
+            std::uint64_t session = 0;
+            if (!read_session(req, res, session))
+                return;
+            const auto reply = sink->finish(session);
+            if (reply.body.value("stale", false))
+                audio_info("play finish stale session=" + std::to_string(session));
+            else
+                audio_info("play finish session=" + std::to_string(jnum(reply.body, "sessionId")) +
+                           " queued_ms=" + std::to_string(jnum(reply.body, "queuedMs")) +
+                           " underrun_events=" + std::to_string(jnum(reply.body, "underrunEvents")));
             write_sink(res, reply);
         });
         struct PlaySeen {
@@ -714,10 +775,26 @@ void register_audio_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
                 std::memcpy(pcm.data(), req.body.data(), pcm.size() * sizeof(std::int16_t));
             }
             const int frames = static_cast<int>(pcm.size() / width);
+            auto header_u64 = [&](const char* key, std::uint64_t& out) -> bool {
+                out = 0;
+                if (!req.has_header(key))
+                    return true;
+                return exact_u64(req.get_header_value(key), out);
+            };
+            std::uint64_t session = 0;
+            std::uint64_t seq = 0;
+            if (!header_u64("X-Audio-Session", session) || !header_u64("X-Audio-Seq", seq)) {
+                res.status = 400;
+                res.set_content(nlohmann::json{{"ok", false}, {"error", "audio session is not a number"}}.dump(2) +
+                                    "\n",
+                                "application/json; charset=utf-8");
+                return;
+            }
+            const bool paced = req.get_header_value("X-Audio-Flow") == "file";
             audio_trace(std::string("play chunk codec=") + (opus ? "opus" : "pcm") +
                         " bytes=" + std::to_string(req.body.size()) + " rate=" + std::to_string(rate) +
                         " ch=" + std::to_string(width) + " frames=" + std::to_string(frames));
-            const auto reply = sink->push(pcm.data(), frames, rate, width);
+            const auto reply = sink->push(pcm.data(), frames, rate, width, session, seq, paced);
             const auto dropped = jnum(reply.body, "dropped");
             const auto underrun = jnum(reply.body, "underrunFrames");
             const auto seen_drop = play_loss->dropped.load(std::memory_order_relaxed);
@@ -751,7 +828,7 @@ void register_audio_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
     for (const char* path : {"/v1/audio/status", "/v1/audio/sources", "/v1/audio/stream", "/v1/audio/outputs"})
         svr.Get(path, audio_unavailable);
     for (const char* path : {"/v1/audio/start", "/v1/audio/stop", "/v1/audio/source", "/v1/audio/output",
-                             "/v1/audio/play", "/v1/audio/play/start", "/v1/audio/play/stop"})
+                             "/v1/audio/play", "/v1/audio/play/start", "/v1/audio/play/stop", "/v1/audio/play/finish"})
         svr.Post(path, audio_unavailable);
 #endif
 }

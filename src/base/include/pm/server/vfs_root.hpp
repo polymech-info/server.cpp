@@ -12,6 +12,8 @@ struct VfsRoot {
     std::string name;
     std::string label;
     std::string path;
+    /// Bookmark `searchable`. A shared folder can be listed without being searchable.
+    bool searchable = false;
 };
 
 } // namespace media_cli

@@ -23,6 +23,9 @@ struct LlmVfsAccess {
     bool        files = false;
     /// Mutating routes. `files` is list, stat, and read.
     bool        write = false;
+    /// Pair search grant. Metadata covers file names. Content covers grep.
+    bool        search = false;
+    bool        search_content = false;
     /// Explicit permission to see every published mount. Do not infer this from
     /// an absent `mount_allowed` callback.
     bool        all_mounts = false;

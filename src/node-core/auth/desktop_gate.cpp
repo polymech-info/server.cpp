@@ -154,6 +154,8 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
         }
         access.full = true;
         access.all_mounts = true;
+        access.search = true;
+        access.search_content = true;
         return true;
     }
     if (g_lan) {
@@ -175,6 +177,8 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
             }
             access.device_id = dev.id;
             access.files = true;
+            access.search = dev.has("search") || dev.has("search.content");
+            access.search_content = dev.has("search.content");
             logger::info(std::string("[peer] vfs ") + dev.id);
             access.write = dev.write;
             access.mount_allowed = dev.mount_allowed;

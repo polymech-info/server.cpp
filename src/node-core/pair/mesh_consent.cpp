@@ -164,7 +164,10 @@ Decision authorize_peer(const PairStore* store, Peer& peer, std::string_view cap
                         std::string_view operation, std::string_view resource,
                         std::string_view local_ipv4)
 {
-    const Decision first = grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4);
+    const Decision first =
+        resource.empty()
+            ? grant_describe(peer.allow_peer, capability, operation, local_ipv4)
+            : grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4);
     if (first != Decision::Ask)
         return first;
 

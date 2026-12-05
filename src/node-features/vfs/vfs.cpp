@@ -1,5 +1,6 @@
 #include "pm/server/vfs.hpp"
 
+#include "fs/file_extensions.hpp"
 #include "fs/path_sanitizer.hpp"
 #include "logging/logger.h"
 #include "pm/vfs/store.hpp"
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -102,6 +105,7 @@ std::string roots_fingerprint(const std::vector<SharedRoot>& roots)
         fp.push_back('\0');
         fp.append(root.path);
         fp.push_back('\0');
+        fp.push_back(root.searchable ? '1' : '0');
     }
     return fp;
 }
@@ -715,6 +719,276 @@ bool write_allowed(const LlmVfsAccess& access, httplib::Response& res, std::stri
     return false;
 }
 
+std::string fold_query(std::string text, bool sensitive)
+{
+    if (sensitive)
+        return text;
+    return media::strutil::lower_ascii(std::move(text));
+}
+
+bool query_hit(const std::string& hay_raw, const std::string& needle_raw, bool sensitive, bool whole,
+               const std::regex* re)
+{
+    if (re) {
+        try {
+            return std::regex_search(hay_raw, *re);
+        } catch (const std::regex_error&) {
+            return false;
+        }
+    }
+    const std::string hay = fold_query(hay_raw, sensitive);
+    const std::string needle = fold_query(needle_raw, sensitive);
+    if (needle.empty())
+        return false;
+    if (!whole)
+        return hay.find(needle) != std::string::npos;
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        if (hay.compare(i, needle.size(), needle) != 0)
+            continue;
+        const bool left = i == 0 || !std::isalnum(static_cast<unsigned char>(hay[i - 1]));
+        const bool right = i + needle.size() == hay.size()
+                           || !std::isalnum(static_cast<unsigned char>(hay[i + needle.size()]));
+        if (left && right)
+            return true;
+    }
+    return false;
+}
+
+bool skip_search_dir(const std::string& name)
+{
+    const std::string folded = media::strutil::lower_ascii(name);
+    for (const char* excluded : pmui::k_search_default_exclude_dirs) {
+        if (folded == excluded)
+            return true;
+    }
+    return false;
+}
+
+/// "." and "./" are the folder the caller is already in.
+std::string normalize_search_rel(std::string under, bool& ok)
+{
+    ok = true;
+    for (char& c : under) {
+        if (c == '\\')
+            c = '/';
+    }
+    std::string out;
+    std::size_t i = 0;
+    while (i < under.size()) {
+        while (i < under.size() && under[i] == '/')
+            ++i;
+        if (i >= under.size())
+            break;
+        const auto slash = under.find('/', i);
+        const auto end = slash == std::string::npos ? under.size() : slash;
+        const auto part = std::string_view(under).substr(i, end - i);
+        i = end;
+        if (part.empty() || part == ".")
+            continue;
+        if (part == "..") {
+            ok = false;
+            return {};
+        }
+        if (!out.empty())
+            out.push_back('/');
+        out.append(part);
+    }
+    return out;
+}
+
+std::string clip_snippet(std::string line)
+{
+    for (char& c : line) {
+        if (c == '\t' || c == '\r')
+            c = ' ';
+    }
+    constexpr std::size_t k_max = 160;
+    if (line.size() > k_max)
+        line.resize(k_max);
+    return line;
+}
+
+/// Name or content walk under one shared folder. Stays inside the canonical root.
+/// Symlinks are not followed. Caps match a phone file-manager query, not a full index.
+nlohmann::json search_shared_folder(const SharedRoot& root, const std::string& rel, const std::string& query,
+                                    bool grep, bool sensitive, bool whole, bool as_regex, bool recursive,
+                                    std::string& err, int& status)
+{
+    status = 200;
+    if (query.empty() || query.size() > 200) {
+        err = "query must be 1 to 200 characters";
+        status = 400;
+        return {};
+    }
+    if (as_regex && query.size() > 80) {
+        err = "a regular expression is limited to 80 characters";
+        status = 400;
+        return {};
+    }
+    bool rel_ok = true;
+    const std::string under = normalize_search_rel(rel, rel_ok);
+    if (!rel_ok) {
+        err = "path leaves the shared folder";
+        status = 400;
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path folder = canonical_abs(media::path::path_from_utf8(root.path), ec);
+    if (ec || folder.empty()) {
+        err = "the shared folder is not available";
+        status = 404;
+        return {};
+    }
+    const std::string root_key = fold_key(folder);
+    std::filesystem::path start = folder;
+    if (!under.empty())
+        start /= media::path::path_from_utf8(under);
+    start = canonical_abs(start, ec);
+    if (ec || start.empty() || !key_inside(fold_key(start), root_key)) {
+        err = "path leaves the shared folder";
+        status = 400;
+        return {};
+    }
+    std::unique_ptr<std::regex> re;
+    if (as_regex) {
+        try {
+            const auto flags = std::regex::ECMAScript | (sensitive ? std::regex::optimize : std::regex::icase);
+            re = std::make_unique<std::regex>(query, flags);
+        } catch (const std::regex_error&) {
+            err = "the regular expression is not valid";
+            status = 400;
+            return {};
+        }
+    }
+
+    constexpr int k_max_hits = 40;
+    // Name search of a shared tree the size of this repo visits tens of
+    // thousands of files before the first filename hit. Grep stays smaller
+    // because it reads file bytes.
+    const int k_max_files = grep ? 8000 : 100000;
+    constexpr int k_max_depth = 32;
+    constexpr int k_hits_per_file = 8;
+    constexpr std::uint64_t k_max_bytes = 1ull << 20;
+    nlohmann::json hits = nlohmann::json::array();
+    bool truncated = false;
+    int files = 0;
+
+    auto add_hit = [&](const std::filesystem::path& file, bool is_dir, int line, const std::string& text) {
+        if (static_cast<int>(hits.size()) >= k_max_hits) {
+            truncated = true;
+            return;
+        }
+        std::string rel_path = media::path::path_to_generic_utf8(file.lexically_relative(folder));
+        if (rel_path == "." || rel_path.empty())
+            return;
+        const auto slash = rel_path.find_last_of('/');
+        const std::string name = slash == std::string::npos ? rel_path : rel_path.substr(slash + 1);
+        nlohmann::json row = {
+            {"name", name},
+            {"path", rel_path},
+            {"type", is_dir ? "dir" : "file"},
+        };
+        if (line > 0)
+            row["line"] = line;
+        if (!text.empty())
+            row["text"] = text;
+        hits.push_back(std::move(row));
+    };
+
+    auto grep_file = [&](const std::filesystem::path& file) {
+        std::error_code size_ec;
+        const auto bytes = std::filesystem::file_size(file, size_ec);
+        if (size_ec || bytes > k_max_bytes)
+            return;
+        std::ifstream in(file, std::ios::binary);
+        if (!in)
+            return;
+        std::string line;
+        int number = 0;
+        int found = 0;
+        while (found < k_hits_per_file && static_cast<int>(hits.size()) < k_max_hits && std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            ++number;
+            if (line.size() > 4000)
+                line.resize(4000);
+            if (line.find('\0') != std::string::npos)
+                return;
+            if (!query_hit(line, query, sensitive, whole, re.get()))
+                continue;
+            add_hit(file, false, number, clip_snippet(line));
+            ++found;
+        }
+    };
+
+    if (std::filesystem::is_regular_file(start, ec) && !ec) {
+        ++files;
+        const std::string name = media::path::path_to_utf8(start.filename());
+        if (!grep && query_hit(name, query, sensitive, whole, re.get()))
+            add_hit(start, false, 0, {});
+        if (grep)
+            grep_file(start);
+    } else if (std::filesystem::is_directory(start, ec) && !ec) {
+        struct Frame {
+            std::filesystem::path dir;
+            int depth = 0;
+        };
+        std::vector<Frame> stack;
+        stack.push_back(Frame{start, 0});
+        while (!stack.empty() && static_cast<int>(hits.size()) < k_max_hits && files < k_max_files) {
+            const Frame frame = std::move(stack.back());
+            stack.pop_back();
+            std::error_code walk_ec;
+            std::filesystem::directory_iterator it(
+                frame.dir, std::filesystem::directory_options::skip_permission_denied, walk_ec);
+            if (walk_ec)
+                continue;
+            const std::filesystem::directory_iterator end;
+            for (; it != end; it.increment(walk_ec)) {
+                if (walk_ec)
+                    break;
+                if (static_cast<int>(hits.size()) >= k_max_hits || files >= k_max_files) {
+                    truncated = true;
+                    break;
+                }
+                std::error_code st_ec;
+                const auto lst = it->symlink_status(st_ec);
+                if (st_ec || std::filesystem::is_symlink(lst))
+                    continue;
+                const std::string name = media::path::path_to_utf8(it->path().filename());
+                if (name.empty() || name == "." || name == "..")
+                    continue;
+                const bool is_dir = std::filesystem::is_directory(lst);
+                if (is_dir && skip_search_dir(name))
+                    continue;
+                if (!is_dir)
+                    ++files;
+                const bool name_ok = !grep && query_hit(name, query, sensitive, whole, re.get());
+                if (name_ok)
+                    add_hit(it->path(), is_dir, 0, {});
+                if (!is_dir && grep && std::filesystem::is_regular_file(lst))
+                    grep_file(it->path());
+                if (is_dir && recursive && frame.depth + 1 < k_max_depth)
+                    stack.push_back(Frame{it->path(), frame.depth + 1});
+                else if (is_dir && recursive && frame.depth + 1 >= k_max_depth)
+                    truncated = true;
+            }
+        }
+        if (files >= k_max_files)
+            truncated = true;
+    } else {
+        err = "the folder is missing";
+        status = 404;
+        return {};
+    }
+
+    return {{"ok", true},
+            {"mount", root.name},
+            {"mode", grep ? "grep" : "name"},
+            {"truncated", truncated},
+            {"hits", std::move(hits)}};
+}
+
 } // namespace
 
 bool vfs_authority_valid(std::string_view authority) noexcept
@@ -771,16 +1045,91 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             return;
         nlohmann::json mounts = nlohmann::json::array();
         for (const auto& root : visible_roots(shared_roots(), access)) {
+            nlohmann::json can = can_json(access, root.name);
+            if (root.searchable && (access.full || access.search || access.search_content))
+                can.push_back("search");
             mounts.push_back({
                 {"name", root.name},
                 {"label", root.label.empty() ? root.name : root.label},
                 {"uri", vfs_uri(authority, root.name, {})},
                 {"host", authority},
                 {"kind", "folder"},
-                {"can", can_json(access, root.name)},
+                {"searchable", root.searchable},
+                {"can", std::move(can)},
             });
         }
         send_json(res, 200, {{"ok", true}, {"mounts", std::move(mounts)}});
+    });
+
+    svr.Post("/v1/vfs/search", [guard, shared_roots](const httplib::Request& req, httplib::Response& res) {
+        LlmVfsAccess access;
+        if (!guard(req, res, access))
+            return;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
+        } catch (const std::exception& ex) {
+            send_json(res, 400, fail_body("EINVAL", ex.what()));
+            return;
+        }
+        Located loc;
+        std::string err;
+        if (!body_location(body, loc, err)) {
+            send_json(res, 400, fail_body("EINVAL", err));
+            return;
+        }
+        const auto roots = visible_roots(shared_roots(), access);
+        const SharedRoot* root = find_root(roots, loc.mount);
+        if (!root) {
+            send_json(res, 404, fail_body("ENOENT", "unknown mount"));
+            return;
+        }
+        if (!root->searchable) {
+            send_json(res, 403, fail_body("EGRANT", "this shared folder is not searchable"));
+            return;
+        }
+        std::string mode = "name";
+        if (body.contains("mode") && body["mode"].is_string())
+            mode = body["mode"].get<std::string>();
+        const bool grep = mode == "grep";
+        if (!grep && mode != "name") {
+            send_json(res, 400, fail_body("EINVAL", "mode is name or grep"));
+            return;
+        }
+        if (grep) {
+            if (!access.full && !access.search_content) {
+                send_json(res, 403, fail_body("EGRANT", "content search is not granted"));
+                return;
+            }
+        } else if (!access.full && !access.search && !access.search_content) {
+            send_json(res, 403, fail_body("EGRANT", "search is not granted"));
+            return;
+        }
+        std::string query;
+        if (!json_string_field(body, "query", query, err, true)) {
+            send_json(res, 400, fail_body("EINVAL", err));
+            return;
+        }
+        bool sensitive = false;
+        bool whole = false;
+        bool as_regex = false;
+        bool recursive = true;
+        if (body.contains("case_sensitive") && body["case_sensitive"].is_boolean())
+            sensitive = body["case_sensitive"].get<bool>();
+        if (body.contains("whole_word") && body["whole_word"].is_boolean())
+            whole = body["whole_word"].get<bool>();
+        if (body.contains("regex") && body["regex"].is_boolean())
+            as_regex = body["regex"].get<bool>();
+        if (body.contains("recursive") && body["recursive"].is_boolean())
+            recursive = body["recursive"].get<bool>();
+        int status = 200;
+        nlohmann::json found = search_shared_folder(*root, loc.path, query, grep, sensitive, whole, as_regex,
+                                                    recursive, err, status);
+        if (status != 200) {
+            send_json(res, status, fail_body(status == 404 ? "ENOENT" : "EINVAL", err));
+            return;
+        }
+        send_json(res, 200, found);
     });
 
     svr.Get("/v1/vfs/list", [guard, shared_roots, authority, registry](const httplib::Request& req, httplib::Response& res) {
