@@ -16,6 +16,49 @@ void deny(httplib::Response& res, int status, const std::string& message, const 
     res.set_content(route_error(message, type, code).dump(), "application/json");
 }
 
+const char* grant_name(pm::server::RouteGrant grant)
+{
+    switch (grant) {
+    case pm::server::RouteGrant::Open:
+        return "open";
+    case pm::server::RouteGrant::AnyPaired:
+        return "any";
+    case pm::server::RouteGrant::Files:
+        return "files";
+    case pm::server::RouteGrant::Audio:
+        return "audio";
+    case pm::server::RouteGrant::Video:
+        return "video";
+    case pm::server::RouteGrant::Chat:
+        return "chat";
+    case pm::server::RouteGrant::Tools:
+        return "tools";
+    case pm::server::RouteGrant::FilesOrTools:
+        return "files|tools";
+    case pm::server::RouteGrant::ChatAndTools:
+        return "chat+tools";
+    case pm::server::RouteGrant::Search:
+        return "search";
+    case pm::server::RouteGrant::SearchContentOrFiles:
+        return "search|files";
+    case pm::server::RouteGrant::LocalAdmin:
+        return "local";
+    case pm::server::RouteGrant::Closed:
+        return "closed";
+    }
+    return "unknown";
+}
+
+void note_denied(const httplib::Request& req, pm::server::RouteGrant grant, const std::string& peer)
+{
+    std::string line = std::string("lan route denied path=") + req.path + " grant=" + grant_name(grant);
+    if (req.has_param("mount"))
+        line += " mount=" + req.get_param_value("mount");
+    if (!peer.empty())
+        line += " peer=" + peer;
+    logger::warn(line);
+}
+
 bool serve_key_matches(const pm::server::ListenOptions& options,
                        const std::vector<std::string>& secrets)
 {
@@ -67,12 +110,15 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
         const std::string arrived = arrived_on(req);
         for (const auto& secret : secrets) {
             bool known = false;
+            std::string peer_id;
             auto holds = [&](const char* scope, RouteResource kind) {
                 lan::DeviceAuth dev;
                 const std::string named = route_access_resource(kind, req.path, mount, req.body);
                 if (!g_lan->authorize(secret, dev, scope, arrived, named))
                     return false;
                 known = true;
+                if (peer_id.empty())
+                    peer_id = dev.id;
                 return dev.has(scope);
             };
             bool ok = false;
@@ -111,6 +157,8 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
                 if (!g_lan->authorize(secret, dev))
                     break;
                 known = true;
+                if (peer_id.empty())
+                    peer_id = dev.id;
                 ok = pm::server::route_grant_allows(grant, dev.scopes);
                 break;
             }
@@ -118,6 +166,7 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
             if (!known)
                 continue;
             if (!ok) {
+                note_denied(req, grant, peer_id);
                 deny(res, 403, "this peer is not allowed to call that route",
                      "invalid_request_error", "insufficient_scope");
                 return false;
@@ -168,6 +217,7 @@ bool desktop_authorize_vfs(const pm::server::ListenOptions& options, const httpl
             if (!g_lan->authorize(secret, dev, "files", arrived, resource))
                 continue;
             if (!dev.has("files")) {
+                note_denied(req, pm::server::RouteGrant::Files, dev.id);
                 res.status = 403;
                 res.set_content(route_error("this peer is not allowed to call that route",
                                             "invalid_request_error", "insufficient_scope")

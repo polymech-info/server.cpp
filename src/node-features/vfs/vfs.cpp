@@ -1,5 +1,6 @@
 #include "pm/server/vfs.hpp"
 
+#include "fs/disk_info.hpp"
 #include "fs/file_extensions.hpp"
 #include "fs/path_sanitizer.hpp"
 #include "logging/logger.h"
@@ -696,8 +697,8 @@ nlohmann::json can_json(const LlmVfsAccess& access, std::string_view mount = {})
                                             : access.write);
     if (write)
         return nlohmann::json::array(
-            {"list", "stat", "read", "write", "mkdir", "move", "delete", "touch"});
-    return nlohmann::json::array({"list", "stat", "read"});
+            {"list", "stat", "read", "disk", "write", "mkdir", "move", "delete", "touch"});
+    return nlohmann::json::array({"list", "stat", "read", "disk"});
 }
 
 bool write_allowed(const LlmVfsAccess& access, httplib::Response& res, std::string_view mount = {})
@@ -989,6 +990,64 @@ nlohmann::json search_shared_folder(const SharedRoot& root, const std::string& r
             {"hits", std::move(hits)}};
 }
 
+nlohmann::json opt_num(const std::optional<int>& value)
+{
+    return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+}
+
+nlohmann::json opt_u64(const std::optional<std::uint64_t>& value)
+{
+    return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+}
+
+nlohmann::json disk_json(const std::string& mount, const std::string& rel, const media::fs::DiskInfo& info)
+{
+    const media::fs::DiskHealth& health = info.health;
+    return {
+        {"ok", true},
+        {"mount", mount},
+        {"path", rel},
+        {"root", info.root},
+        {"label", info.label},
+        {"file_system", info.file_system},
+        {"kind", info.kind},
+        {"serial", info.serial},
+        {"max_component", info.max_component},
+        {"flags", info.flags},
+        {"bytes",
+         {{"total", info.bytes.total},
+          {"free", info.bytes.free},
+          {"available", info.bytes.available},
+          {"used", info.bytes.used}}},
+        {"geometry",
+         {{"bytes_per_sector", info.geometry.bytes_per_sector},
+          {"sectors_per_cluster", info.geometry.sectors_per_cluster},
+          {"cluster_size", info.geometry.cluster_size}}},
+        {"disk_number", info.disk_number >= 0 ? nlohmann::json(info.disk_number) : nlohmann::json(nullptr)},
+        {"model", info.model},
+        {"serial_number", info.serial_number},
+        {"firmware", info.firmware},
+        {"bus", info.bus},
+        {"removable_media", info.removable_media},
+        {"health",
+         {{"smart", health.smart},
+          {"state", health.state},
+          {"temperature_c", opt_num(health.temperature_c)},
+          {"life_remaining_percent", opt_num(health.life_remaining_percent)},
+          {"host_reads", opt_u64(health.host_reads)},
+          {"host_writes", opt_u64(health.host_writes)},
+          {"power_cycles", opt_u64(health.power_cycles)},
+          {"power_on_hours", opt_u64(health.power_on_hours)},
+          {"rotation", health.rotation},
+          {"rpm", opt_num(health.rpm)},
+          {"current_transfer", health.current_transfer},
+          {"max_transfer", health.max_transfer},
+          {"standard", health.standard},
+          {"features", health.features},
+          {"note", health.note}}},
+    };
+}
+
 } // namespace
 
 bool vfs_authority_valid(std::string_view authority) noexcept
@@ -1059,6 +1118,50 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             });
         }
         send_json(res, 200, {{"ok", true}, {"mounts", std::move(mounts)}});
+    });
+
+    svr.Get("/v1/vfs/disk", [guard, shared_roots](const httplib::Request& req, httplib::Response& res) {
+        LlmVfsAccess access;
+        if (!guard(req, res, access))
+            return;
+        Located loc;
+        std::string err;
+        if (!query_location(req, loc, err)) {
+            send_json(res, 400, fail_body("EINVAL", err));
+            return;
+        }
+        const auto roots = visible_roots(shared_roots(), access);
+        const SharedRoot* root = find_root(roots, loc.mount);
+        if (!root) {
+            send_json(res, 404, fail_body("ENOENT", "unknown mount"));
+            return;
+        }
+        bool rel_ok = true;
+        const std::string under = normalize_search_rel(loc.path, rel_ok);
+        if (!rel_ok) {
+            send_json(res, 400, fail_body("EINVAL", "path leaves the shared folder"));
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::path start = canonical_abs(media::path::path_from_utf8(root->path), ec);
+        if (ec || start.empty()) {
+            send_json(res, 404, fail_body("ENOENT", "the shared folder is not available"));
+            return;
+        }
+        const std::string root_key = fold_key(start);
+        if (!under.empty())
+            start /= media::path::path_from_utf8(under);
+        start = canonical_abs(start, ec);
+        if (ec || start.empty() || !key_inside(fold_key(start), root_key)) {
+            send_json(res, 400, fail_body("EINVAL", "path leaves the shared folder"));
+            return;
+        }
+        const media::fs::DiskInfo info = media::fs::disk_info(start);
+        if (!info.ok) {
+            send_json(res, 503, fail_body("EIO", info.error.empty() ? "the volume was not readable" : info.error));
+            return;
+        }
+        send_json(res, 200, disk_json(loc.mount, under, info));
     });
 
     svr.Post("/v1/vfs/search", [guard, shared_roots](const httplib::Request& req, httplib::Response& res) {

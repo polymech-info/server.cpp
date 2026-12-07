@@ -2110,8 +2110,10 @@ void hold_scope(DeviceAuth& dest, const pm::lan::Peer& peer, const std::string& 
     auto it = std::find(dest.scopes.begin(), dest.scopes.end(), scope);
     if (allowed && it == dest.scopes.end())
         dest.scopes.push_back(scope);
-    else if (!resource.empty() && !allowed && it != dest.scopes.end())
+    else if (!resource.empty() && !allowed && it != dest.scopes.end()) {
         dest.scopes.erase(it);
+        logger::warn(std::string("lan scope withheld scope=") + scope + " resource=" + std::string(resource));
+    }
 }
 
 bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_view need_scope,
@@ -2588,6 +2590,31 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         reply["ok"] = true;
         return true;
     }
+    const std::string id = edit.value("id", std::string{});
+    if (action == "pair.forget") {
+        if (!device_id_ok(id)) {
+            err = "device id is empty or not usable";
+            return false;
+        }
+        if (!store.forget(id, err))
+            return false;
+        reply["ok"] = true;
+        reply["id"] = id;
+        return true;
+    }
+    if (action == "pair.repair") {
+        if (!device_id_ok(id)) {
+            err = "device id is empty or not usable";
+            return false;
+        }
+        pm::lan::Peer peer;
+        if (!store.repair(id, peer, err))
+            return false;
+        reply["ok"] = true;
+        reply["id"] = id;
+        reply["revision"] = peer.allow_peer.revision;
+        return true;
+    }
     if (!edit.contains("expected") || !edit["expected"].is_number_integer()) {
         err = "expected revision is required";
         return false;
@@ -2598,7 +2625,6 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         return false;
     }
     const int expected = static_cast<int>(raw);
-    const std::string id = edit.value("id", std::string{});
     pm::lan::Peer peer;
     if (action == "pair.revoke") {
         if (!store.revoke(id, err, expected) || !store.find(id, peer, err))
@@ -2902,6 +2928,51 @@ bool revoke_paired_device(const std::string& id, std::string& err)
     logger::info("lan pair: revoked " + id);
     pm::node::install_desktop_peer_book_defaults();
     pm::node::forget_revoked_device(id);
+    return true;
+}
+
+bool forget_paired_device(const std::string& id, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    const nlohmann::json edit{{"action", "pair.forget"}, {"id", id}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    logger::info("lan pair: forgot " + id);
+    pm::node::install_desktop_peer_book_defaults();
+    pm::node::forget_revoked_device(id);
+    return true;
+}
+
+bool repair_paired_device(const std::string& id, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    const nlohmann::json edit{{"action", "pair.repair"}, {"id", id}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    logger::info("lan pair: repaired " + id);
+    pm::node::install_desktop_peer_book_defaults();
     return true;
 }
 

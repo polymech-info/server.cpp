@@ -260,7 +260,8 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
     // without the serve key; a hopped or credential-less HTTP call cannot.
     ipc_server.add_handler([&](const nlohmann::json& req) {
         const std::string action = req.value("action", std::string{});
-        if (action == "grant.set" || action == "pair.revoke" || action == "pair.apply") {
+        if (action == "grant.set" || action == "pair.revoke" || action == "pair.apply"
+            || action == "pair.rename" || action == "pair.forget" || action == "pair.repair") {
             std::string reply;
             std::string err;
             if (!media_cli::lan::owner_pair_edit(req.dump(), reply, err)) {

@@ -244,11 +244,13 @@ void store_rule(Grant& grant, const char* id, const char* level, const std::vect
     const bool one = found != grant.capability_extra.end() && found->second.is_object()
                      && found->second.contains("rules") && found->second["rules"].is_array()
                      && found->second["rules"].size() == 1 && found->second["rules"][0].is_object();
-    // An explicit list, including an empty one, is "no network", not "every network".
-    // A null list keeps a condition the scalar editor does not edit.
-    if (networks)
-        rule["conditions"] = {{"networks", *networks}};
-    else if (one && found->second["rules"][0].contains("conditions"))
+    // A non-empty list is the only set of listeners. An empty list clears the
+    // listener, so the rule matches every address. A null list keeps a
+    // condition the scalar editor does not edit.
+    if (networks) {
+        if (!networks->empty())
+            rule["conditions"] = {{"networks", *networks}};
+    } else if (one && found->second["rules"][0].contains("conditions"))
         rule["conditions"] = found->second["rules"][0]["conditions"];
     if (!resources && resource.empty() && one && found->second["rules"][0].contains("resources"))
         rule["resources"] = found->second["rules"][0]["resources"];
@@ -265,7 +267,7 @@ nlohmann::json emit_capability(const Grant& grant, const char* id, int revision,
         rules = extra->second["rules"];
     else {
         nlohmann::json rule = {{"level", level}};
-        if (networks)
+        if (networks && !networks->empty())
             rule["conditions"] = {{"networks", *networks}};
         rules = nlohmann::json::array({std::move(rule)});
     }
@@ -1262,6 +1264,11 @@ bool rule_network_ok(const nlohmann::json& rule, std::string_view local_ipv4, bo
     const auto& conditions = rule["conditions"];
     if (!conditions.is_object() || !conditions.contains("networks") || !conditions["networks"].is_array())
         return false;
+    // An empty list is the saved form of "no restriction". It must not deny
+    // every arrival address: that is how a paired phone lost folder calls
+    // while the mount list, which names no folder, still succeeded.
+    if (conditions["networks"].empty())
+        return true;
     if (local_ipv4.empty())
         return describe;
     for (const auto& row : conditions["networks"]) {
@@ -1648,9 +1655,12 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
         return false;
     const std::string now = media::utc_now_iso8601();
     if (Peer* row = row_of(rows, id)) {
+        bool renewed = false;
         if (row->trust == Trust::Revoked) {
-            err = "this device is revoked";
-            return false;
+            grant_clear(row->allow_peer);
+            row->trust = Trust::Paired;
+            row->token_sha256.clear();
+            renewed = true;
         }
         const std::string label = media::strutil::clip_text(name, 80);
         if (!label.empty())
@@ -1670,7 +1680,13 @@ bool PairStore::set_dial(std::string_view id, std::string_view name, const std::
             row->trust = Trust::Paired;
         row->last_seen = now;
         out = *row;
-        return write_doc(file_, identity, rows, err);
+        if (!write_doc(file_, identity, rows, err))
+            return false;
+        if (renewed) {
+            gate.unlock();
+            pm::node::sessions_cancel(id, "");
+        }
+        return true;
     }
     if (rows.size() >= max_peers_) {
         err = "this device is already paired with " + std::to_string(max_peers_) + " others";
@@ -2005,12 +2021,10 @@ bool PairStore::set_grant(std::string_view id, VfsGrant vfs, const std::vector<s
             // Only the vfs capability changed. Audio, video, chat, and tools keep their revision.
             ++row->allow_peer.vfs_revision;
             ++row->allow_peer.revision;
-            // Empty @p networks clears the listener. A consent persist that only
-            // names a folder leaves conditions off when the scalar list is empty.
-            const std::vector<std::string>* net_rules =
-                row->allow_peer.networks.empty() && !resource.empty() ? nullptr
-                                                                    : &row->allow_peer.networks;
-            store_rule(row->allow_peer, k_cap_vfs, vfs_grant_name(row->allow_peer.vfs), net_rules, resource,
+            // An empty list clears the listener. store_rule then omits the
+            // condition, so the grant matches every address.
+            store_rule(row->allow_peer, k_cap_vfs, vfs_grant_name(row->allow_peer.vfs),
+                       &row->allow_peer.networks, resource,
                        mounts ? &stored_mounts : nullptr);
             if (!write_doc(file_, identity, rows, err))
                 return false;

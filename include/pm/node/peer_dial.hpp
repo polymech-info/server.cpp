@@ -90,6 +90,7 @@ inline bool pair_with(const std::string& base, const std::string& pin, const std
     if (!resp.ok) {
         if (err.empty())
             err = "pairing request failed";
+        logger::warn("[peer] pair " + base + " transport http=" + std::to_string(http) + " " + err);
         return false;
     }
     const nlohmann::json json = nlohmann::json::parse(response, nullptr, false);

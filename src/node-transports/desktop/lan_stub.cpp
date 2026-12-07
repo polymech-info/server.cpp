@@ -87,6 +87,16 @@ bool revoke_paired_device(const std::string&, std::string& err)
     err = k_unsupported;
     return false;
 }
+bool forget_paired_device(const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool repair_paired_device(const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
 bool rename_paired_device(const std::string&, const std::string&, std::string& err)
 {
     err = k_unsupported;
