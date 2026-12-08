@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -70,6 +71,10 @@ namespace {
     if (err.find("ENOENT") != std::string::npos || err.find("not found") != std::string::npos
         || err.find("Not found") != std::string::npos)
         return pm::vfs::Error::make("ENOENT", err);
+    if (err.find("EEXIST") != std::string::npos || err.find("already exists") != std::string::npos
+        || err.find("destination changed") != std::string::npos
+        || err.find("409") != std::string::npos)
+        return pm::vfs::Error::make("EEXIST", err);
     if (err.find("EACCES") != std::string::npos || err.find("403") != std::string::npos
         || err.find("401") != std::string::npos || err.find("refused") != std::string::npos)
         return pm::vfs::Error::make("EACCES", err);
@@ -492,6 +497,27 @@ public:
             out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
             return out;
         }
+        const bool match = opts.if_size.has_value() && opts.if_mtime_ms.has_value();
+        if ((opts.if_size.has_value()) != (opts.if_mtime_ms.has_value())) {
+            out.error = pm::vfs::Error::make("EINVAL", "if_size and if_mtime must both be set");
+            return out;
+        }
+        if (opts.exclusive && match) {
+            out.error = pm::vfs::Error::make("EINVAL", "exclusive create cannot use if_size/if_mtime");
+            return out;
+        }
+        // Drive Flush→commit: stream the local stage (supports >8 MiB + conditional replace).
+        if (!opts.stage_path.empty()) {
+            if (opts.overwrite && !opts.exclusive && !match) {
+                out.error = pm::vfs::Error::make(
+                    "EACCES", "phone overwrite requires if_size+if_mtime");
+                return out;
+            }
+            return from_phone_op(pm::vfs::phone::write_file(
+                loc.authority, loc.path, std::filesystem::path(opts.stage_path), {}, {}, 0,
+                opts.exclusive, match, match ? *opts.if_size : 0,
+                match ? *opts.if_mtime_ms : 0));
+        }
         if (bytes.size() > pm::vfs::phone::k_max_write_memory) {
             out.error = pm::vfs::Error::make("EFBIG", "Phone in-memory write is larger than 8 MiB.");
             return out;
@@ -503,6 +529,37 @@ public:
                 out.error = pm::vfs::Error::make("EEXIST", "phone path already exists");
                 return out;
             }
+        }
+        if (opts.overwrite && !opts.exclusive && !match) {
+            out.error = pm::vfs::Error::make("EACCES", "phone overwrite requires if_size+if_mtime");
+            return out;
+        }
+        // Small in-memory path — still honors create-only; conditional via write_file temp.
+        if (opts.exclusive || match) {
+            pm::vfs::Error stage_err;
+            const auto staging = make_staging(stage_err);
+            if (stage_err || staging.empty()) {
+                out.error = stage_err ? stage_err
+                                      : pm::vfs::Error::make("EIO", "could not stage write");
+                return out;
+            }
+            {
+                std::ofstream outf(staging, std::ios::binary | std::ios::trunc);
+                if (!outf) {
+                    std::error_code ec;
+                    std::filesystem::remove(staging, ec);
+                    out.error = pm::vfs::Error::make("EIO", "could not write stage");
+                    return out;
+                }
+                if (!bytes.empty())
+                    outf.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            }
+            auto committed = from_phone_op(pm::vfs::phone::write_file(
+                loc.authority, loc.path, staging, {}, {}, 0, opts.exclusive, match,
+                match ? *opts.if_size : 0, match ? *opts.if_mtime_ms : 0));
+            std::error_code ec;
+            std::filesystem::remove(staging, ec);
+            return committed;
         }
         return from_phone_op(
             pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(), bytes.size()));

@@ -1523,6 +1523,12 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             drain();
             return;
         }
+        if (!create_only && !(has_if_size && has_if_mtime)) {
+            send_json(res, 400,
+                      fail_body("EINVAL", "write requires create=1 or if_size and if_mtime"));
+            drain();
+            return;
+        }
         pm::vfs::CommitGuard commit;
         if (create_only) {
             commit.condition = pm::vfs::CommitCondition::MustNotExist;

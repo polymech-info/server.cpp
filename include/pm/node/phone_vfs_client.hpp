@@ -1074,6 +1074,85 @@ struct GrantResult {
     return out;
 }
 
+struct DiskBytes {
+    std::uint64_t total = 0;
+    std::uint64_t free = 0;
+    std::uint64_t available = 0;
+    std::uint64_t used = 0;
+};
+
+struct DiskResult {
+    bool ok = false;
+    std::string err;
+    std::string mount;
+    std::string path;
+    std::string root;
+    std::string label;
+    std::string file_system;
+    std::string kind;
+    DiskBytes bytes;
+};
+
+/// Volume that contains a shared folder (`GET /v1/vfs/disk`). Same route the
+/// phone already uses against the desktop — vice versa for phone mounts.
+[[nodiscard]] inline DiskResult disk(std::string_view device, std::string_view mount_name,
+                                     std::string_view rel = {})
+{
+    DiskResult out;
+    if (mount_name.empty()) {
+        out.err = "mount is required";
+        return out;
+    }
+    std::string path = "/v1/vfs/disk";
+    path = detail::append_query_param(path, "mount", std::string(mount_name));
+    if (!rel.empty())
+        path = detail::append_query_param(path, "path", std::string(rel));
+    long http = 0;
+    std::string body;
+    if (!detail::get_path(device, path, http, body, out.err))
+        return out;
+    if (http < 200 || http >= 300) {
+        out.err = detail::refusal_text(std::string(device), body, http);
+        return out;
+    }
+    try {
+        const auto json = nlohmann::json::parse(body, nullptr, false);
+        if (!json.is_object() || !json.value("ok", false)) {
+            out.err = "The phone sent no disk info.";
+            return out;
+        }
+        out.mount = detail::json_string(json, "mount");
+        out.path = detail::json_string(json, "path");
+        out.root = detail::json_string(json, "root");
+        out.label = detail::json_string(json, "label");
+        out.file_system = detail::json_string(json, "file_system");
+        out.kind = detail::json_string(json, "kind");
+        if (json.contains("bytes") && json["bytes"].is_object()) {
+            const auto& b = json["bytes"];
+            if (const auto v = detail::json_uint64(b, "total"))
+                out.bytes.total = *v;
+            if (const auto v = detail::json_uint64(b, "free"))
+                out.bytes.free = *v;
+            if (const auto v = detail::json_uint64(b, "available"))
+                out.bytes.available = *v;
+            else
+                out.bytes.available = out.bytes.free;
+            if (const auto v = detail::json_uint64(b, "used"))
+                out.bytes.used = *v;
+            else if (out.bytes.total >= out.bytes.free)
+                out.bytes.used = out.bytes.total - out.bytes.free;
+        }
+        if (out.bytes.total == 0) {
+            out.err = "The phone sent no capacity.";
+            return out;
+        }
+        out.ok = true;
+    } catch (const std::exception& ex) {
+        out.err = ex.what();
+    }
+    return out;
+}
+
 /// Positioned phone read via HTTP Range. @p end is inclusive. Used by streaming
 /// `open_read` windows — prefer @ref read_to_file for full sequential downloads.
 [[nodiscard]] inline ReadRangeResult read_range(
