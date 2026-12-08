@@ -40,9 +40,12 @@ constexpr std::size_t k_store_cache_max = 16;
 // Phone/desktop media: a full `cp` holds one slot for the whole download, and
 // FileViewer_Mpv Range GETs (via phone_stream_proxy) hold another per seek/
 // buffer. Two slots made view-while-copy and multi-file pulls flaky (503 EBUSY).
+// Prefer fast 503 over parking HTTP workers. Phone builds share this TU —
+// keep admission short so list/control stay responsive under load.
+/// Explorer thumbnails + video Range; keep list/control free but admit more media.
 constexpr int k_transfer_max = 8;
 constexpr int k_transfer_waiters = 8;
-constexpr int k_transfer_wait_ms = 30'000;
+constexpr int k_transfer_wait_ms = 2000;
 
 bool parse_mtime_ms(const std::string& text, std::int64_t& ms)
 {
@@ -175,20 +178,21 @@ public:
     public:
         Slot(TransferGate& gate, int wait_ms) : g_(&gate)
         {
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 1);
             std::unique_lock<std::mutex> lock(g_->mu_);
             if (g_->inflight_ >= g_->max_n_) {
-                if (g_->max_waiting_ > 0 && g_->waiting_ >= g_->max_waiting_) {
+                // max_waiting_ == 0 means "no queue" (immediate 503), not unlimited.
+                if (g_->max_waiting_ <= 0 || g_->waiting_ >= g_->max_waiting_) {
                     g_ = nullptr;
                     return;
                 }
                 ++g_->waiting_;
+                const auto deadline = std::chrono::steady_clock::now()
+                    + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 1);
                 const bool got = g_->cv_.wait_until(lock, deadline, [&] {
                     return g_->inflight_ < g_->max_n_;
                 });
                 --g_->waiting_;
-                if (!got) {
+                if (!got || g_->inflight_ >= g_->max_n_) {
                     g_ = nullptr;
                     return;
                 }
@@ -631,7 +635,8 @@ void send_shared_bytes(
     res.set_header("Accept-Ranges", "bytes");
     auto session = opened.file;
     auto still = access.still_granted;
-    auto buffer = std::make_shared<std::vector<char>>(256 * 1024);
+    // 1 MiB sink chunks — fewer phone→httplib turnarounds on large Range GETs.
+    auto buffer = std::make_shared<std::vector<char>>(1024 * 1024);
     res.set_content_provider(
         static_cast<size_t>(session->size),
         mime,
@@ -809,20 +814,16 @@ std::string clip_snippet(std::string line)
     return line;
 }
 
-/// Name or content walk under one shared folder. Stays inside the canonical root.
-/// Symlinks are not followed. Caps match a phone file-manager query, not a full index.
-nlohmann::json search_shared_folder(const SharedRoot& root, const std::string& rel, const std::string& query,
-                                    bool grep, bool sensitive, bool whole, bool as_regex, bool recursive,
-                                    std::string& err, int& status)
+/// Name or content walk through Store containment (same jail as list/read).
+/// Remote regex is disabled — unbounded backtracking is unsafe on the mesh.
+nlohmann::json search_shared_folder(const pm::vfs::Store& store, const SharedRoot& root,
+                                    const std::string& rel, const std::string& query, bool grep,
+                                    bool sensitive, bool whole, bool recursive,
+                                    const pm::vfs::OperationContext& ctx, std::string& err, int& status)
 {
     status = 200;
     if (query.empty() || query.size() > 200) {
         err = "query must be 1 to 200 characters";
-        status = 400;
-        return {};
-    }
-    if (as_regex && query.size() > 80) {
-        err = "a regular expression is limited to 80 characters";
         status = 400;
         return {};
     }
@@ -833,54 +834,37 @@ nlohmann::json search_shared_folder(const SharedRoot& root, const std::string& r
         status = 400;
         return {};
     }
-    std::error_code ec;
-    const std::filesystem::path folder = canonical_abs(media::path::path_from_utf8(root.path), ec);
-    if (ec || folder.empty()) {
-        err = "the shared folder is not available";
-        status = 404;
-        return {};
-    }
-    const std::string root_key = fold_key(folder);
-    std::filesystem::path start = folder;
-    if (!under.empty())
-        start /= media::path::path_from_utf8(under);
-    start = canonical_abs(start, ec);
-    if (ec || start.empty() || !key_inside(fold_key(start), root_key)) {
-        err = "path leaves the shared folder";
-        status = 400;
-        return {};
-    }
-    std::unique_ptr<std::regex> re;
-    if (as_regex) {
-        try {
-            const auto flags = std::regex::ECMAScript | (sensitive ? std::regex::optimize : std::regex::icase);
-            re = std::make_unique<std::regex>(query, flags);
-        } catch (const std::regex_error&) {
-            err = "the regular expression is not valid";
-            status = 400;
-            return {};
-        }
-    }
 
     constexpr int k_max_hits = 40;
-    // Name search of a shared tree the size of this repo visits tens of
-    // thousands of files before the first filename hit. Grep stays smaller
-    // because it reads file bytes.
-    const int k_max_files = grep ? 8000 : 100000;
+    constexpr int k_max_entries = 100000;
     constexpr int k_max_depth = 32;
     constexpr int k_hits_per_file = 8;
-    constexpr std::uint64_t k_max_bytes = 1ull << 20;
+    constexpr std::uint64_t k_max_file_bytes = 1ull << 20;
+    constexpr std::uint64_t k_max_total_bytes = 32ull << 20;
+    constexpr auto k_timeout = std::chrono::milliseconds(3000);
+    const auto deadline = std::chrono::steady_clock::now() + k_timeout;
+
     nlohmann::json hits = nlohmann::json::array();
     bool truncated = false;
-    int files = 0;
+    int entries_seen = 0;
+    std::uint64_t bytes_read = 0;
+    const std::string query_folded = sensitive ? query : [&] {
+        std::string s = query;
+        for (char& c : s)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }();
 
-    auto add_hit = [&](const std::filesystem::path& file, bool is_dir, int line, const std::string& text) {
+    auto timed_out = [&] {
+        return std::chrono::steady_clock::now() >= deadline || ctx.should_stop();
+    };
+
+    auto add_hit = [&](const std::string& rel_path, bool is_dir, int line, const std::string& text) {
         if (static_cast<int>(hits.size()) >= k_max_hits) {
             truncated = true;
             return;
         }
-        std::string rel_path = media::path::path_to_generic_utf8(file.lexically_relative(folder));
-        if (rel_path == "." || rel_path.empty())
+        if (rel_path.empty() || rel_path == ".")
             return;
         const auto slash = rel_path.find_last_of('/');
         const std::string name = slash == std::string::npos ? rel_path : rel_path.substr(slash + 1);
@@ -896,92 +880,135 @@ nlohmann::json search_shared_folder(const SharedRoot& root, const std::string& r
         hits.push_back(std::move(row));
     };
 
-    auto grep_file = [&](const std::filesystem::path& file) {
-        std::error_code size_ec;
-        const auto bytes = std::filesystem::file_size(file, size_ec);
-        if (size_ec || bytes > k_max_bytes)
+    auto name_hit = [&](const std::string& name) {
+        return query_hit(name, sensitive ? query : query_folded, sensitive, whole, nullptr);
+    };
+
+    auto grep_opened = [&](const std::string& rel_path, const std::shared_ptr<pm::vfs::OpenedRead>& file) {
+        if (!file || file->size > k_max_file_bytes)
             return;
-        std::ifstream in(file, std::ios::binary);
-        if (!in)
+        if (bytes_read + file->size > k_max_total_bytes) {
+            truncated = true;
             return;
-        std::string line;
+        }
+        if (!file->seek(0))
+            return;
+        std::string hold;
+        hold.reserve(4096);
+        std::vector<char> chunk(64 * 1024);
         int number = 0;
         int found = 0;
-        while (found < k_hits_per_file && static_cast<int>(hits.size()) < k_max_hits && std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            ++number;
-            if (line.size() > 4000)
-                line.resize(4000);
-            if (line.find('\0') != std::string::npos)
-                return;
-            if (!query_hit(line, query, sensitive, whole, re.get()))
-                continue;
-            add_hit(file, false, number, clip_snippet(line));
-            ++found;
+        std::uint64_t got_total = 0;
+        while (found < k_hits_per_file && static_cast<int>(hits.size()) < k_max_hits && !timed_out()) {
+            pm::vfs::Error read_err;
+            const auto n = file->read(chunk.data(), chunk.size(), read_err);
+            if (read_err || n == 0)
+                break;
+            got_total += n;
+            bytes_read += n;
+            if (bytes_read > k_max_total_bytes) {
+                truncated = true;
+                break;
+            }
+            hold.append(chunk.data(), n);
+            std::size_t start = 0;
+            while (found < k_hits_per_file && start < hold.size()) {
+                const auto nl = hold.find('\n', start);
+                if (nl == std::string::npos)
+                    break;
+                std::string line = hold.substr(start, nl - start);
+                start = nl + 1;
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                ++number;
+                if (line.size() > 4000)
+                    line.resize(4000);
+                if (line.find('\0') != std::string::npos)
+                    return;
+                if (!query_hit(line, sensitive ? query : query_folded, sensitive, whole, nullptr))
+                    continue;
+                add_hit(rel_path, false, number, clip_snippet(line));
+                ++found;
+            }
+            hold.erase(0, start);
+            if (hold.size() > 4000)
+                hold.resize(4000);
+            if (got_total >= file->size)
+                break;
         }
     };
 
-    if (std::filesystem::is_regular_file(start, ec) && !ec) {
-        ++files;
-        const std::string name = media::path::path_to_utf8(start.filename());
-        if (!grep && query_hit(name, query, sensitive, whole, re.get()))
-            add_hit(start, false, 0, {});
-        if (grep)
-            grep_file(start);
-    } else if (std::filesystem::is_directory(start, ec) && !ec) {
-        struct Frame {
-            std::filesystem::path dir;
-            int depth = 0;
-        };
-        std::vector<Frame> stack;
-        stack.push_back(Frame{start, 0});
-        while (!stack.empty() && static_cast<int>(hits.size()) < k_max_hits && files < k_max_files) {
-            const Frame frame = std::move(stack.back());
-            stack.pop_back();
-            std::error_code walk_ec;
-            std::filesystem::directory_iterator it(
-                frame.dir, std::filesystem::directory_options::skip_permission_denied, walk_ec);
-            if (walk_ec)
-                continue;
-            const std::filesystem::directory_iterator end;
-            for (; it != end; it.increment(walk_ec)) {
-                if (walk_ec)
-                    break;
-                if (static_cast<int>(hits.size()) >= k_max_hits || files >= k_max_files) {
+    struct Frame {
+        std::string path;
+        int depth = 0;
+    };
+    std::vector<Frame> stack;
+    stack.push_back(Frame{under, 0});
+
+    while (!stack.empty() && static_cast<int>(hits.size()) < k_max_hits && entries_seen < k_max_entries) {
+        if (timed_out()) {
+            truncated = true;
+            break;
+        }
+        const Frame frame = std::move(stack.back());
+        stack.pop_back();
+
+        std::string after;
+        for (int page = 0; page < 1000; ++page) {
+            if (timed_out()) {
+                truncated = true;
+                break;
+            }
+            const auto listed = store.list(pm::vfs::Caller{}, root.name, frame.path, {}, 500, after,
+                                           pm::vfs::ListDetail::Basic);
+            if (listed.error) {
+                if (frame.path.empty() && page == 0 && stack.empty() && hits.empty()) {
+                    err = listed.error.message.empty() ? "the folder is missing" : listed.error.message;
+                    status = listed.error.code == "ENOENT" ? 404 : 400;
+                    return {};
+                }
+                break;
+            }
+            for (const auto& node : listed.entries) {
+                if (timed_out() || static_cast<int>(hits.size()) >= k_max_hits
+                    || entries_seen >= k_max_entries) {
                     truncated = true;
                     break;
                 }
-                std::error_code st_ec;
-                const auto lst = it->symlink_status(st_ec);
-                if (st_ec || std::filesystem::is_symlink(lst))
-                    continue;
-                const std::string name = media::path::path_to_utf8(it->path().filename());
+                ++entries_seen;
+                const std::string name = node.name.empty() ? media::strutil::path_leaf(node.path) : node.name;
                 if (name.empty() || name == "." || name == "..")
                     continue;
-                const bool is_dir = std::filesystem::is_directory(lst);
+                const bool is_dir = node.type == "dir" || node.type == "directory";
                 if (is_dir && skip_search_dir(name))
                     continue;
-                if (!is_dir)
-                    ++files;
-                const bool name_ok = !grep && query_hit(name, query, sensitive, whole, re.get());
-                if (name_ok)
-                    add_hit(it->path(), is_dir, 0, {});
-                if (!is_dir && grep && std::filesystem::is_regular_file(lst))
-                    grep_file(it->path());
+                std::string child = frame.path;
+                if (!child.empty() && child.back() != '/')
+                    child.push_back('/');
+                child += name;
+                if (!grep && name_hit(name))
+                    add_hit(child, is_dir, 0, {});
+                if (!is_dir && grep) {
+                    const auto opened = store.open_read(pm::vfs::Caller{}, root.name, child, ctx);
+                    if (!opened.error && opened.file)
+                        grep_opened(child, opened.file);
+                }
                 if (is_dir && recursive && frame.depth + 1 < k_max_depth)
-                    stack.push_back(Frame{it->path(), frame.depth + 1});
+                    stack.push_back(Frame{child, frame.depth + 1});
                 else if (is_dir && recursive && frame.depth + 1 >= k_max_depth)
                     truncated = true;
             }
+            if (listed.next.empty())
+                break;
+            if (listed.next == after) {
+                truncated = true;
+                break;
+            }
+            after = listed.next;
         }
-        if (files >= k_max_files)
-            truncated = true;
-    } else {
-        err = "the folder is missing";
-        status = 404;
-        return {};
     }
+    if (entries_seen >= k_max_entries)
+        truncated = true;
 
     return {{"ok", true},
             {"mount", root.name},
@@ -1164,7 +1191,7 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         send_json(res, 200, disk_json(loc.mount, under, info));
     });
 
-    svr.Post("/v1/vfs/search", [guard, shared_roots](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/vfs/search", [guard, shared_roots, registry](const httplib::Request& req, httplib::Response& res) {
         LlmVfsAccess access;
         if (!guard(req, res, access))
             return;
@@ -1215,19 +1242,28 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         }
         bool sensitive = false;
         bool whole = false;
-        bool as_regex = false;
         bool recursive = true;
         if (body.contains("case_sensitive") && body["case_sensitive"].is_boolean())
             sensitive = body["case_sensitive"].get<bool>();
         if (body.contains("whole_word") && body["whole_word"].is_boolean())
             whole = body["whole_word"].get<bool>();
-        if (body.contains("regex") && body["regex"].is_boolean())
-            as_regex = body["regex"].get<bool>();
+        if (body.contains("regex") && body["regex"].is_boolean() && body["regex"].get<bool>()) {
+            send_json(res, 400,
+                      fail_body("EINVAL", "remote regex search is disabled; use a literal query"));
+            return;
+        }
         if (body.contains("recursive") && body["recursive"].is_boolean())
             recursive = body["recursive"].get<bool>();
+        pm::vfs::Error open_err;
+        const auto store = registry->get(roots, open_err);
+        if (open_err || !store) {
+            send_store_error(res, open_err);
+            return;
+        }
         int status = 200;
-        nlohmann::json found = search_shared_folder(*root, loc.path, query, grep, sensitive, whole, as_regex,
-                                                    recursive, err, status);
+        nlohmann::json found =
+            search_shared_folder(*store, *root, loc.path, query, grep, sensitive, whole, recursive,
+                                 op_ctx(access), err, status);
         if (status != 200) {
             send_json(res, status, fail_body(status == 404 ? "ENOENT" : "EINVAL", err));
             return;
@@ -1441,11 +1477,17 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             drain();
             return;
         }
+        if (!req.has_header("Content-Length") && req.body.empty()) {
+            send_json(res, 411, fail_body("EINVAL", "Content-Length required"));
+            drain();
+            return;
+        }
         std::uint64_t size = 0;
         if (req.has_header("Content-Length")) {
             size = req.get_header_value_u64("Content-Length");
-        } else if (!req.body.empty()) {
-            // Buffered fallback (tests / old clients); prefer Content-Length.
+        } else {
+            // Buffered body only when Content-Length was absent but bytes are
+            // already in memory (tests). Streaming without length is rejected.
             size = req.body.size();
         }
         if (size > k_vfs_write_max_bytes) {
@@ -1467,25 +1509,54 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         }
         std::int64_t mtime_ms = 0;
         const bool create_only = req.has_param("create") && req.get_param_value("create") == "1";
-        pm::vfs::CommitGuard guard;
+        const bool has_if_size = req.has_param("if_size");
+        const bool has_if_mtime = req.has_param("if_mtime");
+        if (create_only && (has_if_size || has_if_mtime)) {
+            send_json(res, 400,
+                      fail_body("EINVAL", "create=1 cannot be combined with if_size/if_mtime"));
+            drain();
+            return;
+        }
+        if (has_if_size != has_if_mtime) {
+            send_json(res, 400,
+                      fail_body("EINVAL", "if_size and if_mtime must both be present"));
+            drain();
+            return;
+        }
+        pm::vfs::CommitGuard commit;
         if (create_only) {
-            guard.condition = pm::vfs::CommitCondition::MustNotExist;
-        } else if (req.has_param("if_size") && req.has_param("if_mtime")) {
-            try {
-                guard.size = static_cast<std::uint64_t>(std::stoull(req.get_param_value("if_size")));
-                guard.mtime_ms = std::stoll(req.get_param_value("if_mtime"));
-                guard.condition = pm::vfs::CommitCondition::MustMatchVersion;
-            } catch (...) {
-                send_json(res, 400, fail_body("EINVAL", "if_size and if_mtime must be numbers"));
+            commit.condition = pm::vfs::CommitCondition::MustNotExist;
+        } else if (has_if_size && has_if_mtime) {
+            std::int64_t if_mtime = 0;
+            if (!parse_mtime_ms(req.get_param_value("if_mtime"), if_mtime)) {
+                send_json(res, 400, fail_body("EINVAL", "if_mtime must be a positive integer"));
                 drain();
                 return;
             }
+            std::uint64_t if_size = 0;
+            {
+                const auto& text = req.get_param_value("if_size");
+                errno = 0;
+                char* end = nullptr;
+                const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
+                if (errno != 0 || end == text.c_str() || *end != '\0') {
+                    send_json(res, 400, fail_body("EINVAL", "if_size must be an unsigned integer"));
+                    drain();
+                    return;
+                }
+                if_size = static_cast<std::uint64_t>(value);
+            }
+            commit.size = if_size;
+            commit.mtime_ms = if_mtime;
+            commit.condition = pm::vfs::CommitCondition::MustMatchVersion;
         }
         if (req.has_param("mtime") && !parse_mtime_ms(req.get_param_value("mtime"), mtime_ms)) {
             send_json(res, 400, fail_body("EINVAL", "mtime must be Unix milliseconds"));
             drain();
             return;
         }
+        if (mtime_ms > 0)
+            commit.apply_mtime_ms = mtime_ms;
         const auto roots = visible_roots(shared_roots(), access);
         if (!find_root(roots, loc.mount)) {
             send_json(res, 404, fail_body("ENOENT", "unknown mount"));
@@ -1516,24 +1587,16 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
                     return true;
                 if (!req.body.empty()) {
                     // Rare buffered path: body already in memory.
+                    if (req.body.size() != size)
+                        return false;
                     return accept(req.body.data(), req.body.size());
                 }
                 return content_reader([&](const char* data, size_t n) { return accept(data, n); });
             },
             op_ctx(access),
-            guard);
+            commit);
         if (written.error) {
             send_store_error(res, written.error);
-            return;
-        }
-        if (mtime_ms > 0) {
-            const auto stamped = store->set_mtime(
-                pm::vfs::Caller{}, loc.mount, loc.path, mtime_ms, op_ctx(access));
-            if (stamped.error) {
-                send_store_error(res, stamped.error);
-                return;
-            }
-            send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(stamped.node)}});
             return;
         }
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(written.node)}});

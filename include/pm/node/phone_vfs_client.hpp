@@ -17,7 +17,9 @@
 
 #include "logging/logger.h"
 #include "pm/node/peer_book.hpp"
+#if !defined(PM_VFS_PHONE_NO_DESKTOP_DEFAULTS)
 #include "pm/node/peer_book_defaults.hpp"
+#endif
 #include <pm/commons/net/http_client.hpp>
 #include <pm/vfs/uri.hpp>
 
@@ -245,7 +247,11 @@ inline bool client_authority(std::string_view device)
 
 inline void ensure_dial_book()
 {
+#if defined(PM_VFS_PHONE_NO_DESKTOP_DEFAULTS)
+    // Host (e.g. tanit-drive) installed PeerBook hooks before dial.
+#else
     pm::node::install_desktop_peer_book_defaults();
+#endif
 }
 
 [[nodiscard]] inline bool pin_ok(const std::string& pin)
@@ -866,8 +872,8 @@ struct GrantResult {
             out.vfs = "off";
         detail::note_grant(device, out.revision, out.vfs);
         out.ok = true;
-        logger::info(std::string("[phone-vfs] grant ") + std::string(device) + " vfs=" + out.vfs
-                     + " rev=" + std::to_string(out.revision));
+        logger::debug(std::string("[phone-vfs] grant ") + std::string(device) + " vfs=" + out.vfs
+                      + " rev=" + std::to_string(out.revision));
     } catch (const std::exception& ex) {
         out.err = ex.what();
         logger::info(std::string("[phone-vfs] grant failed ") + std::string(device) + " err="
@@ -915,8 +921,8 @@ struct GrantResult {
             out.mounts.push_back(std::move(mount));
         }
         out.ok = true;
-        logger::info(std::string("[phone-vfs] mounts ") + std::string(device) + " n="
-                     + std::to_string(out.mounts.size()));
+        logger::debug(std::string("[phone-vfs] mounts ") + std::string(device) + " n="
+                      + std::to_string(out.mounts.size()));
     } catch (const std::exception& ex) {
         out.err = ex.what();
     }
@@ -1000,9 +1006,9 @@ struct GrantResult {
             out.entries.push_back(std::move(entry));
         }
         out.ok = true;
-        logger::info(std::string("[phone-vfs] list ") + std::string(device) + "/"
-                     + std::string(browse_path) + " entries=" + std::to_string(out.entries.size())
-                     + (out.next.empty() ? "" : " next=1"));
+        logger::debug(std::string("[phone-vfs] list ") + std::string(device) + "/"
+                      + std::string(browse_path) + " entries=" + std::to_string(out.entries.size())
+                      + (out.next.empty() ? "" : " next=1"));
     } catch (const std::exception& ex) {
         out.err = ex.what();
     }
@@ -1109,7 +1115,9 @@ struct GrantResult {
     req.url = detail::join_origin_path(base, path);
     req.bearer = peer->token;
     req.spki_sha256_hex = peer->tls_fp;
-    req.timeout_ms = 0;
+    // Bound idle/total wait so Explorer/drive attr storms cannot hang forever
+    // on a wedged peer (large desktop copies still use read_to_file).
+    req.timeout_ms = 30'000L;
     req.connect_timeout_ms = 5'000L;
     req.max_bytes = want;
     req.cancel = std::move(cancel);
@@ -1203,7 +1211,7 @@ struct GrantResult {
     if (options.expected_size)
         file_opts.expected_size = *options.expected_size;
     file_opts.on_progress = std::move(options.on_progress);
-    logger::info(std::string("[phone-vfs] GET-FILE ") + req.url);
+    logger::debug(std::string("[phone-vfs] GET-FILE ") + req.url);
     const auto resp = pm::commons::net::request_to_file(req, dest, std::move(file_opts));
     const long http = resp.status;
     const bool transport_ok = resp.ok;
@@ -1232,8 +1240,8 @@ struct GrantResult {
     out.bytes = std::filesystem::file_size(dest, size_ec);
     if (size_ec)
         out.bytes = file_opts.expected_size;
-    logger::info(std::string("[phone-vfs] GET-FILE ok http=") + std::to_string(http)
-                 + " bytes=" + std::to_string(out.bytes));
+    logger::debug(std::string("[phone-vfs] GET-FILE ok http=") + std::to_string(http)
+                  + " bytes=" + std::to_string(out.bytes));
     return out;
 }
 

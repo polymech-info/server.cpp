@@ -94,12 +94,28 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
     std::uint64_t pos = 0;
     std::vector<char> window;
     std::uint64_t window_base = 0;
-    static constexpr std::uint64_t k_window = 1u * 1024u * 1024u;
+    std::uint64_t sequential = 0;
+    static constexpr std::uint64_t k_window_small = 256u * 1024u;
+    static constexpr std::uint64_t k_window_large = 4u * 1024u * 1024u;
+    /// Photos / thumbs: one Range for the whole object instead of 256 KiB chips.
+    static constexpr std::uint64_t k_whole_file = 2u * 1024u * 1024u;
+
+    [[nodiscard]] std::uint64_t next_window_cap(std::uint64_t prefer) const
+    {
+        if (size > 0 && size <= k_whole_file)
+            return size;
+        // Cover the caller's request at least; sequential copy grows to 4 MiB.
+        const std::uint64_t base =
+            sequential >= k_window_small ? k_window_large : k_window_small;
+        return (std::max)(base, prefer);
+    }
 
     bool do_seek(std::uint64_t offset)
     {
         if (offset > size)
             return false;
+        if (offset != pos)
+            sequential = 0;
         if (offset < window_base || offset >= window_base + window.size())
             window.clear();
         pos = offset;
@@ -121,13 +137,21 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
         auto* out = static_cast<char*>(buf);
         while (written < n) {
             if (pos < window_base || pos >= window_base + window.size()) {
-                const std::uint64_t want = (std::min)(k_window, size - pos);
+                const std::uint64_t prefer =
+                    static_cast<std::uint64_t>(n - written);
+                const std::uint64_t want =
+                    (std::min)(next_window_cap(prefer), size - pos);
                 if (want == 0)
                     break;
                 const auto got = pm::vfs::phone::read_range(
                     device, browse_path, pos, pos + want - 1, cancel);
                 if (!got.ok) {
                     err = phone_error("phone range read failed", got.err);
+                    // Propagate error even if some prior window bytes were copied.
+                    return written;
+                }
+                if (got.body.size() > want) {
+                    err = pm::vfs::Error::make("EIO", "phone range returned too many bytes");
                     return written;
                 }
                 window = std::move(got.body);
@@ -142,6 +166,7 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
             std::memcpy(out + written, window.data() + win_off, take);
             written += take;
             pos += take;
+            sequential += take;
         }
         return written;
     }
@@ -402,18 +427,35 @@ public:
             return out;
         }
 
-        const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
-        if (!st.ok) {
-            out.error = phone_error("Unable to stat this phone path.", st.err);
-            return out;
-        }
-        if (!st.exists) {
-            out.error = pm::vfs::Error::make("ENOENT", "phone path does not exist");
-            return out;
-        }
-        if (st.is_dir) {
-            out.error = pm::vfs::Error::make("EISDIR", "cannot open a phone directory for read");
-            return out;
+        std::uint64_t file_size = 0;
+        std::int64_t mtime_ms = 0;
+        bool mtime_known = false;
+        if (ctx.known_size) {
+            // Drive Session already listed/opened with size — skip a round-trip.
+            file_size = *ctx.known_size;
+            if (ctx.known_mtime_ms) {
+                mtime_ms = *ctx.known_mtime_ms;
+                mtime_known = true;
+            }
+        } else {
+            const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
+            if (!st.ok) {
+                out.error = phone_error("Unable to stat this phone path.", st.err);
+                return out;
+            }
+            if (!st.exists) {
+                out.error = pm::vfs::Error::make("ENOENT", "phone path does not exist");
+                return out;
+            }
+            if (st.is_dir) {
+                out.error = pm::vfs::Error::make("EISDIR", "cannot open a phone directory for read");
+                return out;
+            }
+            file_size = st.size;
+            if (st.mtime_known) {
+                mtime_ms = st.mtime_ms;
+                mtime_known = true;
+            }
         }
 
         auto opened = std::make_shared<StreamingNodeRead>();
@@ -421,12 +463,16 @@ public:
         opened->browse_path = loc.path;
         if (ctx.cancelled)
             opened->cancel = ctx.cancelled;
-        opened->size = st.size;
+        opened->size = file_size;
         opened->node.type = "file";
         opened->node.name = basename_of(loc.path);
         opened->node.path = loc.path;
-        opened->node.size = st.size;
+        opened->node.size = file_size;
         opened->node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
+        if (mtime_known) {
+            opened->node.mtime = mtime_ms;
+            opened->node.metadata_valid |= pm::vfs::META_MTIME;
+        }
         StreamingNodeRead* raw = opened.get();
         opened->on_seek = [raw](std::uint64_t offset) { return raw->do_seek(offset); };
         opened->on_read = [raw](void* buf, std::size_t n, pm::vfs::Error& err) {

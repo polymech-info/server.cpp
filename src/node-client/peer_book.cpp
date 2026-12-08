@@ -82,10 +82,21 @@ void set_peer_book_hooks(PeerBookHooks hooks)
   peer_book().set_hooks(std::move(hooks));
 }
 
+bool peer_book_configured()
+{
+    return peer_book().configured();
+}
+
 void PeerBook::set_hooks(PeerBookHooks hooks)
 {
     std::lock_guard lock(mu_);
     hooks_ = std::move(hooks);
+}
+
+bool PeerBook::configured() const
+{
+    std::lock_guard lock(mu_);
+    return static_cast<bool>(hooks_.config_dir);
 }
 
 bool PeerBook::is_device_mount(std::string_view mount) noexcept

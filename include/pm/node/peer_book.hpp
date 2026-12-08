@@ -50,6 +50,7 @@ struct PeerBookHooks {
 class PeerBook {
 public:
     void set_hooks(PeerBookHooks hooks);
+    [[nodiscard]] bool configured() const;
 
     [[nodiscard]] static bool is_device_mount(std::string_view mount) noexcept;
 
@@ -86,6 +87,8 @@ private:
 /// Process-wide dial book. Configure hooks before use (see peer_book_defaults.hpp).
 [[nodiscard]] PeerBook& peer_book();
 void set_peer_book_hooks(PeerBookHooks hooks);
+/// True after @ref set_peer_book_hooks installed a config_dir hook.
+[[nodiscard]] bool peer_book_configured();
 
 [[nodiscard]] inline bool is_device_mount(std::string_view mount) noexcept
 {
