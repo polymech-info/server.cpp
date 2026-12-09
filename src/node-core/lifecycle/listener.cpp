@@ -6,6 +6,7 @@
 #include "pm/node/listener_tls.hpp"
 
 #include "lan/mesh_consent.hpp"
+#include "lan/pair_store.hpp"
 #include "pm/server/features.hpp"
 #include "pm/server/secret.hpp"
 #include "pm/server/vfs.hpp"
@@ -111,11 +112,13 @@ struct Shared {
     /// Steps 2 and 3 of the header comment. Fills @p peer on success.
     bool admit(const httplib::Request& req, httplib::Response& res, pm::lan::Peer& peer) const
     {
-        const pm::lan::Access access = store.authorize(pm::server::request_bearer(req));
+        const std::string bearer = pm::server::request_bearer(req);
+        const std::string fp = pm::lan::token_fingerprint(bearer);
+        const pm::lan::Access access = store.authorize(bearer);
         if (access.verdict != pm::lan::Verdict::Paired) {
             note(true, where(req) + (access.verdict == pm::lan::Verdict::Revoked
-                                         ? " deny revoked peer=" + access.peer.id
-                                         : std::string(" deny unknown token")));
+                                         ? " deny revoked peer=" + access.peer.id + " fp=" + fp
+                                         : " deny unknown fp=" + fp));
             send(res, 401, refusal("EPAIR", "This device is not paired. Pair again."));
             return false;
         }
@@ -975,6 +978,36 @@ std::string peer_state_json(const pm::lan::PairStore& store, const std::string& 
     std::string err;
     if (store.load(rows, err)) {
         for (const auto& row : rows) {
+            const bool all_mounts = pm::lan::grant_resource_policy(row.allow_peer, pm::lan::k_cap_vfs)
+                                    != pm::lan::ResourcePolicy::Restricted;
+            nlohmann::json mounts = nlohmann::json::array();
+            nlohmann::json folders = nlohmann::json::array();
+            if (!all_mounts) {
+                const auto found = row.allow_peer.capability_extra.find(std::string(pm::lan::k_cap_vfs));
+                if (found != row.allow_peer.capability_extra.end() && found->second.is_object()
+                    && found->second.contains("rules") && found->second["rules"].is_array()) {
+                    for (const auto& rule : found->second["rules"]) {
+                        if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+                            continue;
+                        if (!rule.contains("level") || !rule["level"].is_string())
+                            continue;
+                        const std::string level = rule["level"].get<std::string>();
+                        if (level != "read" && level != "write")
+                            continue;
+                        for (const auto& item : rule["resources"]) {
+                            if (!item.is_string())
+                                continue;
+                            std::string name = item.get<std::string>();
+                            if (name.rfind("mount:", 0) == 0)
+                                name.erase(0, 6);
+                            if (name.empty())
+                                continue;
+                            mounts.push_back(name);
+                            folders.push_back({{"mount", name}, {"access", level}});
+                        }
+                    }
+                }
+            }
             peers.push_back({
                 {"id", row.id},
                 {"name", row.name},
@@ -983,11 +1016,15 @@ std::string peer_state_json(const pm::lan::PairStore& store, const std::string& 
                 {"audio", row.allow_peer.audio.empty() ? "off" : row.allow_peer.audio},
                 {"video", row.allow_peer.video.empty() ? "off" : row.allow_peer.video},
                 {"search", row.allow_peer.search.empty() ? "off" : row.allow_peer.search},
+                {"mounts", std::move(mounts)},
+                {"folders", std::move(folders)},
+                {"allMounts", all_mounts},
                 {"revision", row.allow_peer.revision},
                 {"vfs_revision", row.allow_peer.vfs_revision},
                 {"networks", row.allow_peer.networks},
                 {"allow_peer", pm::lan::allow_peer_json(row.allow_peer)},
                 {"has_token", !row.token_sha256.empty()},
+                {"token_fp", row.token_sha256.size() >= 8 ? row.token_sha256.substr(0, 8) : std::string{}},
                 {"last_seen", row.last_seen},
             });
         }
@@ -1034,10 +1071,11 @@ bool peer_announce_json(const pm::lan::PairStore& store, const std::string& peer
         err = "this device is not paired";
         return false;
     }
-    // A fresh pair has no token hash. The computer still holding the previous
-    // token answers "held" and then gets 401 on the folders. Issue one now.
-    if (!rotate && peer.token_sha256.empty())
-        rotate = true;
+    // A fresh pair has no token hash. Issue one only if it is still empty when
+    // the write runs. A return token stored by pairing in between is kept, so
+    // the computer that just saved it is not left holding a replaced token.
+    const bool fill_empty = !rotate && peer.token_sha256.empty();
+    std::string accept = peer.token_sha256.size() >= 8 ? peer.token_sha256.substr(0, 8) : std::string{};
     nlohmann::json urls = nlohmann::json::array();
     // Folder access off, or no granted network, announces no address. A dial
     // then has nothing to open.
@@ -1056,12 +1094,19 @@ bool peer_announce_json(const pm::lan::PairStore& store, const std::string& peer
         {"urls", std::move(urls)},
         {"tls_fp", tls_fp},
     };
-    if (rotate) {
+    if (rotate || fill_empty) {
         std::string token;
-        if (!store.issue_token(peer_id, token, err))
+        const bool issued = rotate ? store.issue_token(peer_id, token, err)
+                                   : store.issue_token_if_empty(peer_id, token, err);
+        if (!issued)
             return false;
-        body["token"] = std::move(token);
+        if (!token.empty()) {
+            accept = pm::lan::token_fingerprint(token);
+            body["token"] = std::move(token);
+        }
     }
+    if (accept.size() == 8)
+        body["accept"] = accept;
     json = body.dump();
     return true;
 }

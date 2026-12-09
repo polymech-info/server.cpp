@@ -9,6 +9,7 @@
 #include "android/pm_android_servers.hpp"
 
 #include "core/settings_portable.hpp"
+#include "core/settings_store.hpp"
 #include "lan/pair_store.hpp"
 #include "lan/tanit_lan_qr.hpp"
 #include "logging/logger.h"
@@ -25,18 +26,22 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cstdint>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
 #include <ifaddrs.h>
+#include <map>
 #include <chrono>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <net/if.h>
 #include <string_view>
 #include <netinet/in.h>
 #include <string>
+#include <sys/file.h>
 #include <unistd.h>
 #include <vector>
 
@@ -44,9 +49,19 @@ namespace pm::node {
 namespace {
 
 std::mutex g_mu;
+std::mutex folder_mu;
+std::uint64_t g_generation = 0;
+std::uint64_t g_ticket = 0;
 PeerListener g_listener;
 std::string g_profile;
 std::string g_authority;
+
+std::string json_string(const nlohmann::json& obj, const char* key)
+{
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_string())
+        return {};
+    return obj[key].get<std::string>();
+}
 
 void note(bool warn, const std::string& line)
 {
@@ -71,8 +86,9 @@ std::string network_kind(const std::string& name, const std::string& address)
 {
     if (name == "lo" || media::strutil::starts_with_ascii_ci(address, "127."))
         return "local";
-    if (media::strutil::starts_with_ascii_ci(name, "tun") || media::strutil::starts_with_ascii_ci(name, "tailscale") || media::strutil::starts_with_ascii_ci(name, "wg")
-        || media::strutil::starts_with_ascii_ci(name, "ppp") || pm::lan::cidr_contains("100.64.0.0/10", address))
+    // 100.64.0.0/10 is also carrier CGNAT. The interface name is what makes a tunnel.
+    if (media::strutil::starts_with_ascii_ci(name, "tun") || media::strutil::starts_with_ascii_ci(name, "tailscale")
+        || media::strutil::starts_with_ascii_ci(name, "wg") || media::strutil::starts_with_ascii_ci(name, "ppp"))
         return "vpn";
     if (media::strutil::starts_with_ascii_ci(name, "wlan") || media::strutil::starts_with_ascii_ci(name, "swlan") || media::strutil::starts_with_ascii_ci(name, "ap"))
         return "wifi";
@@ -89,12 +105,12 @@ int prefix_length(std::uint32_t mask_host_order)
     int bits = 0;
     while (bits < 32 && (mask_host_order & (0x80000000u >> bits)))
         ++bits;
+    if (bits < 32 && (mask_host_order & (0xffffffffu >> bits)) != 0)
+        return -1;
     return bits;
 }
 
-/// Every IPv4 interface that is up. Link-local 169.254 is not a network a
-/// peer can be granted.
-std::vector<LocalNetwork> local_networks()
+std::vector<LocalNetwork> read_interface_networks()
 {
     std::vector<LocalNetwork> out;
     ifaddrs* list = nullptr;
@@ -113,21 +129,61 @@ std::vector<LocalNetwork> local_networks()
         if (media::strutil::starts_with_ascii_ci(address, "169.254."))
             continue;
         const auto* mask = reinterpret_cast<sockaddr_in*>(it->ifa_netmask);
+        const int bits = prefix_length(ntohl(mask->sin_addr.s_addr));
+        if (bits < 0)
+            continue;
         LocalNetwork net;
         net.address = address;
         net.name = it->ifa_name ? it->ifa_name : "";
-        net.cidr = pm::lan::cidr_of(address, prefix_length(ntohl(mask->sin_addr.s_addr)));
+        net.cidr = pm::lan::cidr_of(address, bits);
         net.kind = network_kind(net.name, address);
         if (net.cidr.empty())
             continue;
         bool seen = false;
         for (const auto& row : out)
-            seen = seen || row.cidr == net.cidr;
+            seen = seen || row.address == net.address;
         if (!seen)
             out.push_back(std::move(net));
     }
     freeifaddrs(list);
     return out;
+}
+
+struct NetCache {
+    std::mutex mu;
+    std::uint64_t epoch = 0;
+    std::int64_t at_ms = 0;
+    std::vector<LocalNetwork> rows;
+};
+
+/// Every IPv4 address that is up. Link-local 169.254 is not a network a
+/// peer can be granted. The same scan is reused for two seconds.
+std::vector<LocalNetwork> local_networks()
+{
+    static NetCache cache;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (cache.at_ms > 0 && now >= cache.at_ms && now - cache.at_ms < 2000)
+            return cache.rows;
+    }
+    std::uint64_t mine = 0;
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        mine = ++cache.epoch;
+    }
+    auto rows = read_interface_networks();
+    const auto finished = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.epoch != mine)
+        return cache.rows;
+    cache.rows = std::move(rows);
+    cache.at_ms = finished;
+    return cache.rows;
 }
 
 bool authority_ok(const std::string& id)
@@ -145,13 +201,19 @@ std::mutex& authority_mu()
 
 bool read_os_random(std::uint8_t* out, std::size_t n)
 {
-    const int fd = open("/dev/urandom", O_RDONLY);
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return false;
     std::size_t got = 0;
     while (got < n) {
         const ssize_t nread = read(fd, out + got, n - got);
-        if (nread <= 0) {
+        if (nread < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return false;
+        }
+        if (nread == 0) {
             close(fd);
             return false;
         }
@@ -161,23 +223,140 @@ bool read_os_random(std::uint8_t* out, std::size_t n)
     return true;
 }
 
+bool write_all(int fd, const char* data, std::size_t n)
+{
+    std::size_t got = 0;
+    while (got < n) {
+        const ssize_t wrote = write(fd, data + got, n - got);
+        if (wrote < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (wrote == 0)
+            return false;
+        got += static_cast<std::size_t>(wrote);
+    }
+    return true;
+}
+
+bool fsync_retry(int fd)
+{
+    while (fsync(fd) < 0) {
+        if (errno == EINTR)
+            continue;
+        return false;
+    }
+    return true;
+}
+
+/// Linux releases the descriptor before close reports EINTR. A second close
+/// can close a different file.
+bool close_once(int fd)
+{
+    if (close(fd) == 0 || errno == EINTR)
+        return true;
+    return false;
+}
+
+struct FileLock {
+    int fd = -1;
+    explicit FileLock(const std::filesystem::path& path)
+    {
+        fd = open(path.string().c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0)
+            return;
+        while (flock(fd, LOCK_EX) < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            fd = -1;
+            return;
+        }
+    }
+    ~FileLock()
+    {
+        if (fd < 0)
+            return;
+        while (flock(fd, LOCK_UN) < 0 && errno == EINTR)
+            ;
+        close(fd);
+    }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    explicit operator bool() const { return fd >= 0; }
+};
+
+bool read_authority_file(const std::filesystem::path& path, std::string& id, bool& missing, std::string& err)
+{
+    missing = false;
+    id.clear();
+    std::error_code ec;
+    const auto kind = std::filesystem::status(path, ec).type();
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            missing = true;
+            return true;
+        }
+        err = "this phone's name could not be read";
+        return false;
+    }
+    if (kind == std::filesystem::file_type::not_found) {
+        missing = true;
+        return true;
+    }
+    if (kind != std::filesystem::file_type::regular) {
+        err = "this phone's name is not valid";
+        return false;
+    }
+    const int fd = open(path.string().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "this phone's name could not be read";
+        return false;
+    }
+    std::string body;
+    char buf[128];
+    while (body.size() < 128) {
+        const ssize_t nread = read(fd, buf, sizeof buf);
+        if (nread < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            err = "this phone's name could not be read";
+            return false;
+        }
+        if (nread == 0)
+            break;
+        body.append(buf, static_cast<std::size_t>(nread));
+    }
+    close(fd);
+    const auto line = body.find('\n');
+    id = line == std::string::npos ? body : body.substr(0, line);
+    while (!id.empty() && (id.back() == '\r' || id.back() == ' '))
+        id.pop_back();
+    if (!authority_ok(id)) {
+        err = "this phone's name is not valid";
+        return false;
+    }
+    return true;
+}
+
 std::string load_or_create_authority(const std::string& profile, std::string& err)
 {
     std::lock_guard<std::mutex> lock(authority_mu());
-    const std::filesystem::path path = std::filesystem::path(profile) / "phone-node-id";
-    std::error_code exists_ec;
-    if (std::filesystem::is_regular_file(path, exists_ec)) {
-        std::ifstream in(path);
-        std::string id;
-        if (in && std::getline(in, id)) {
-            while (!id.empty() && (id.back() == '\r' || id.back() == ' '))
-                id.pop_back();
-            if (authority_ok(id))
-                return id;
-        }
-        err = "this phone's name is not valid";
+    const std::filesystem::path dir(profile);
+    const std::filesystem::path path = dir / "phone-node-id";
+    FileLock held(dir / "phone-node-id.lock");
+    if (!held) {
+        err = "could not store this phone's vfs name";
         return {};
     }
+    std::string existing;
+    bool missing = false;
+    if (!read_authority_file(path, existing, missing, err))
+        return {};
+    if (!missing)
+        return existing;
     std::uint8_t raw[16];
     if (!read_os_random(raw, sizeof raw)) {
         err = "no random source for this phone's name";
@@ -189,58 +368,50 @@ std::string load_or_create_authority(const std::string& profile, std::string& er
         id.push_back(digits[byte >> 4]);
         id.push_back(digits[byte & 0x0f]);
     }
-    const std::filesystem::path tmp = std::filesystem::path(profile) / ("phone-node-id.tmp-" + id.substr(6));
-    const int fd = open(tmp.string().c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    const std::filesystem::path tmp = dir / "phone-node-id.tmp";
+    const int fd = open(tmp.string().c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "could not store this phone's vfs name";
         return {};
     }
     const std::string body = id + "\n";
-    const ssize_t wrote = write(fd, body.data(), body.size());
-    fsync(fd);
-    close(fd);
-    if (wrote != static_cast<ssize_t>(body.size())) {
-        std::filesystem::remove(tmp, exists_ec);
+    const bool wrote = write_all(fd, body.data(), body.size()) && fsync_retry(fd);
+    const bool closed = close_once(fd);
+    std::error_code ec;
+    if (!wrote || !closed) {
+        std::filesystem::remove(tmp, ec);
         err = "could not store this phone's vfs name";
         return {};
     }
-    std::error_code link_ec;
-    std::filesystem::create_hard_link(tmp, path, link_ec);
-    if (!link_ec) {
-        std::filesystem::remove(tmp, exists_ec);
-        return id;
-    }
-    std::ifstream in(path);
-    std::string existing;
-    if (in && std::getline(in, existing)) {
-        while (!existing.empty() && (existing.back() == '\r' || existing.back() == ' '))
-            existing.pop_back();
-        std::filesystem::remove(tmp, exists_ec);
-        if (authority_ok(existing))
+    if (link(tmp.string().c_str(), path.string().c_str()) != 0) {
+        std::filesystem::remove(tmp, ec);
+        if (errno == EEXIST && read_authority_file(path, existing, missing, err) && !missing)
             return existing;
-    }
-    in.close();
-    std::filesystem::rename(tmp, path, link_ec);
-    if (link_ec) {
-        std::filesystem::remove(tmp, exists_ec);
         err = "could not store this phone's vfs name";
         return {};
+    }
+    std::filesystem::remove(tmp, ec);
+    const int dirfd = open(dir.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd >= 0) {
+        fsync_retry(dirfd);
+        close_once(dirfd);
     }
     return id;
 }
 
-std::vector<media_cli::VfsRoot> roots_for_profile(const std::string& profile)
+bool read_profile_settings(const std::string& profile, nlohmann::json& root, std::string& err)
 {
-    std::ifstream in(std::filesystem::path(profile) / "settings.json", std::ios::binary);
-    if (!in)
-        return {};
-    const nlohmann::json root = nlohmann::json::parse(in, nullptr, false);
-    if (!root.is_object() || !root.contains("bookmarks") || !root["bookmarks"].is_object())
-        return {};
-    const nlohmann::json& marks = root["bookmarks"];
+    return media::portable_settings::read_settings_at(profile, root, err);
+}
+
+void items_from_settings(const nlohmann::json& root, std::vector<media::settings::BookmarkItem>& rows)
+{
+    rows.clear();
+    if (!root.contains("bookmarks") || !root["bookmarks"].is_object())
+        return;
+    const auto& marks = root["bookmarks"];
     if (!marks.contains("items") || !marks["items"].is_array())
-        return {};
-    std::vector<media::settings::BookmarkItem> rows;
+        return;
     for (const auto& el : marks["items"]) {
         if (!el.is_object() || !el.contains("kind") || !el["kind"].is_string())
             continue;
@@ -255,11 +426,307 @@ std::vector<media_cli::VfsRoot> roots_for_profile(const std::string& profile)
             item.node_kind = el["node_kind"].get<std::string>();
         if (el.contains("label") && el["label"].is_string())
             item.label = el["label"].get<std::string>();
+        if (el.contains("mount") && el["mount"].is_string())
+            item.mount = el["mount"].get<std::string>();
+        if (el.contains("searchable") && el["searchable"].is_boolean())
+            item.searchable = el["searchable"].get<bool>();
         if (el.contains("share") && el["share"].is_boolean())
             item.share = el["share"].get<bool>();
         rows.push_back(std::move(item));
     }
-    return pm::server::vfs_roots_from_bookmarks(rows);
+}
+
+bool folder_contains(const std::filesystem::path& parent, const std::filesystem::path& child)
+{
+    const auto rel = child.lexically_normal().lexically_relative(parent.lexically_normal());
+    if (rel.empty())
+        return false;
+    if (rel == ".")
+        return true;
+    for (const auto& part : rel) {
+        if (part == "..")
+            return false;
+    }
+    return true;
+}
+
+enum class ShareFault { None, Reject, Profile };
+
+bool shareable_dir(const std::string& profile, const std::string& path, std::string& err,
+                   ShareFault* fault = nullptr)
+{
+    if (fault)
+        *fault = ShareFault::Reject;
+    if (path.empty() || path[0] != '/' || path.find('\0') != std::string::npos || path.find('\\') != std::string::npos
+        || path.find("://") != std::string::npos || path.find("//") != std::string::npos
+        || path.find("/../") != std::string::npos
+        || (path.size() >= 3 && path.compare(path.size() - 3, 3, "/..") == 0)) {
+        err = "choose a folder on this phone";
+        return false;
+    }
+    std::error_code ec;
+    const auto folder = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+    const bool directory = !ec && std::filesystem::is_directory(folder, ec);
+    if (ec || !directory) {
+        err = "choose a folder on this phone";
+        return false;
+    }
+    const auto root = std::filesystem::weakly_canonical(std::filesystem::path(profile), ec);
+    if (ec) {
+        err = "no profile";
+        return false;
+    }
+    std::filesystem::path guarded = root;
+    if (root.has_parent_path()) {
+        const auto parent = root.parent_path();
+        if (parent.filename() == "files" && parent.has_parent_path())
+            guarded = parent.parent_path();
+        else
+            guarded = parent;
+    }
+    if (folder_contains(root, folder) || folder_contains(folder, root) || folder_contains(guarded, folder)
+        || folder_contains(folder, guarded)) {
+        if (fault)
+            *fault = ShareFault::Profile;
+        err = "the application profile cannot be shared";
+        return false;
+    }
+    if (fault)
+        *fault = ShareFault::None;
+    return true;
+}
+
+std::vector<media_cli::VfsRoot> roots_from_doc(const std::string& profile, const nlohmann::json& doc)
+{
+    std::vector<media::settings::BookmarkItem> rows;
+    items_from_settings(doc, rows);
+    std::vector<media::settings::BookmarkItem> kept;
+    kept.reserve(rows.size());
+    for (auto& row : rows) {
+        if (!row.share) {
+            kept.push_back(std::move(row));
+            continue;
+        }
+        std::string why;
+        ShareFault fault = ShareFault::None;
+        if (!shareable_dir(profile, row.path, why, &fault) && fault == ShareFault::Profile)
+            continue;
+        kept.push_back(std::move(row));
+    }
+    return pm::server::vfs_roots_from_bookmarks(kept);
+}
+
+bool mount_token_ok(const std::string& name)
+{
+    if (name.empty() || name.size() > 64)
+        return false;
+    const unsigned char first = static_cast<unsigned char>(name.front());
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')))
+        return false;
+    for (unsigned char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+            continue;
+        return false;
+    }
+    return true;
+}
+
+std::string fresh_mount_id(const std::string& path, const std::set<std::string>& used);
+
+void taken_mount_ids(const nlohmann::json& doc, std::set<std::string>& used)
+{
+    if (doc.contains("retired_mounts") && doc["retired_mounts"].is_array()) {
+        for (const auto& el : doc["retired_mounts"]) {
+            if (el.is_string())
+                used.insert(el.get<std::string>());
+        }
+    }
+    if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
+        return;
+    const auto& marks = doc["bookmarks"];
+    if (!marks.contains("items") || !marks["items"].is_array())
+        return;
+    for (const auto& el : marks["items"]) {
+        if (el.is_object() && el.contains("mount") && el["mount"].is_string())
+            used.insert(el["mount"].get<std::string>());
+    }
+}
+
+void retire_mount(nlohmann::json& doc, const std::string& name)
+{
+    if (!mount_token_ok(name))
+        return;
+    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
+        doc["retired_mounts"] = nlohmann::json::array();
+    auto& retired = doc["retired_mounts"];
+    for (const auto& el : retired) {
+        if (el.is_string() && el.get<std::string>() == name)
+            return;
+    }
+    retired.push_back(name);
+}
+
+bool mount_is_retired(const nlohmann::json& doc, const std::string& name)
+{
+    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
+        return false;
+    for (const auto& el : doc["retired_mounts"]) {
+        if (el.is_string() && el.get<std::string>() == name)
+            return true;
+    }
+    return false;
+}
+
+/// Writes a stable mount id onto shared rows that do not have one, and turns
+/// off a folder whose canonical path is the profile, inside it, or a parent of it.
+bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc)
+{
+    if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
+        return false;
+    auto& marks = doc["bookmarks"];
+    if (!marks.contains("items") || !marks["items"].is_array())
+        return false;
+    std::vector<media::settings::BookmarkItem> rows;
+    items_from_settings(doc, rows);
+    const auto roots = pm::server::vfs_roots_from_bookmarks(rows);
+    std::set<std::string> taken;
+    taken_mount_ids(doc, taken);
+    std::set<std::string> seen;
+    bool changed = false;
+    for (auto& el : marks["items"]) {
+        if (!el.is_object() || !el.contains("path") || !el["path"].is_string())
+            continue;
+        if (!el.contains("share") || !el["share"].is_boolean() || !el["share"].get<bool>())
+            continue;
+        const std::string path = el["path"].get<std::string>();
+        const bool named = el.contains("mount") && el["mount"].is_string()
+            && mount_token_ok(el["mount"].get<std::string>());
+        const std::string current = named ? el["mount"].get<std::string>() : std::string{};
+        // The first valid id stays. A duplicate or a retired id is a new resource.
+        const bool keep = named && !mount_is_retired(doc, current) && seen.insert(current).second;
+        if (!keep) {
+            std::string picked;
+            for (const auto& root : roots) {
+                if (root.path != path || !mount_token_ok(root.name) || mount_is_retired(doc, root.name))
+                    continue;
+                if (taken.count(root.name) || !seen.insert(root.name).second)
+                    continue;
+                picked = root.name;
+                break;
+            }
+            if (picked.empty())
+                picked = fresh_mount_id(path, taken);
+            el["mount"] = picked;
+            taken.insert(picked);
+            seen.insert(picked);
+            changed = true;
+        }
+        std::string why;
+        ShareFault fault = ShareFault::None;
+        if (!shareable_dir(profile, path, why, &fault) && fault == ShareFault::Profile) {
+            if (el.contains("mount") && el["mount"].is_string())
+                retire_mount(doc, el["mount"].get<std::string>());
+            el.erase("mount");
+            el["share"] = false;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+std::vector<media_cli::VfsRoot> live_roots(const std::string& profile, std::vector<media_cli::VfsRoot> roots)
+{
+    std::vector<media_cli::VfsRoot> out;
+    out.reserve(roots.size());
+    for (auto& root : roots) {
+        std::string why;
+        if (!shareable_dir(profile, root.path, why))
+            continue;
+        out.push_back(std::move(root));
+    }
+    return out;
+}
+
+struct RootSnap {
+    std::mutex mu;
+    std::string profile;
+    std::filesystem::file_time_type stamp{};
+    bool have_stamp = false;
+    bool good = false;
+    std::vector<media_cli::VfsRoot> roots;
+};
+
+RootSnap& root_snap()
+{
+    static RootSnap snap;
+    return snap;
+}
+
+void invalidate_roots()
+{
+    std::lock_guard<std::mutex> lock(root_snap().mu);
+    root_snap().good = false;
+    root_snap().have_stamp = false;
+}
+
+std::vector<media_cli::VfsRoot> cached_roots(const std::string& profile)
+{
+    const auto file = std::filesystem::path(profile) / "settings.json";
+    std::lock_guard<std::mutex> edit(folder_mu);
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(file, ec) && !ec;
+    std::filesystem::file_time_type stamp{};
+    if (exists)
+        stamp = std::filesystem::last_write_time(file, ec);
+    const bool stamped = exists && !ec;
+    {
+        std::lock_guard<std::mutex> lock(root_snap().mu);
+        auto& snap = root_snap();
+        if (snap.good && snap.profile == profile && snap.have_stamp == stamped && (!stamped || snap.stamp == stamp))
+            return snap.roots;
+    }
+    std::string err;
+    nlohmann::json doc;
+    nlohmann::json persisted;
+    bool frozen = false;
+    if (!media::settings::edit_settings_at(
+            profile,
+            [&](nlohmann::json& live, std::string&) {
+                persisted = live;
+                doc = live;
+                if (!freeze_folder_rows(profile, doc))
+                    return false;
+                live = doc;
+                frozen = true;
+                return true;
+            },
+            err)) {
+        if (!frozen) {
+            std::lock_guard<std::mutex> lock(root_snap().mu);
+            auto& snap = root_snap();
+            snap.good = false;
+            snap.roots.clear();
+            note(true, std::string("[phone-vfs] ") + err);
+            return {};
+        }
+        doc = persisted;
+        note(true, std::string("[phone-vfs] ") + err);
+    }
+    ec.clear();
+    const bool exists_now = std::filesystem::exists(file, ec) && !ec;
+    std::filesystem::file_time_type stamp_now{};
+    if (exists_now)
+        stamp_now = std::filesystem::last_write_time(file, ec);
+    const bool stamped_now = exists_now && !ec;
+    auto roots = roots_from_doc(profile, doc);
+    std::lock_guard<std::mutex> lock(root_snap().mu);
+    auto& snap = root_snap();
+    snap.profile = profile;
+    snap.roots = roots;
+    snap.have_stamp = stamped_now;
+    snap.stamp = stamp_now;
+    snap.good = true;
+    return snap.roots;
 }
 
 nlohmann::json peer_json(const pm::lan::Peer& peer)
@@ -267,10 +734,29 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
     const bool all_mounts = pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs)
                             != pm::lan::ResourcePolicy::Restricted;
     nlohmann::json mounts = nlohmann::json::array();
+    nlohmann::json folders = nlohmann::json::array();
     if (!all_mounts) {
-        for (const auto& entry : pm::lan::grant_resources(peer.allow_peer, pm::lan::k_cap_vfs)) {
-            if (entry.rfind("mount:", 0) == 0)
-                mounts.push_back(entry.substr(6));
+        const auto found = peer.allow_peer.capability_extra.find(std::string(pm::lan::k_cap_vfs));
+        if (found != peer.allow_peer.capability_extra.end() && found->second.is_object()
+            && found->second.contains("rules") && found->second["rules"].is_array()) {
+            for (const auto& rule : found->second["rules"]) {
+                if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+                    continue;
+                const std::string level = json_string(rule, "level");
+                if (level != "read" && level != "write")
+                    continue;
+                for (const auto& item : rule["resources"]) {
+                    if (!item.is_string())
+                        continue;
+                    std::string name = item.get<std::string>();
+                    if (name.rfind("mount:", 0) == 0)
+                        name.erase(0, 6);
+                    if (name.empty())
+                        continue;
+                    mounts.push_back(name);
+                    folders.push_back({{"mount", name}, {"access", level}});
+                }
+            }
         }
     }
     return {
@@ -282,6 +768,7 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"video", peer.allow_peer.video.empty() ? "off" : peer.allow_peer.video},
         {"search", peer.allow_peer.search.empty() ? "off" : peer.allow_peer.search},
         {"mounts", std::move(mounts)},
+        {"folders", std::move(folders)},
         {"allMounts", all_mounts},
         {"revision", peer.allow_peer.revision},
         {"vfs_revision", peer.allow_peer.vfs_revision},
@@ -312,52 +799,49 @@ std::string dial_host(std::string_view url)
     return std::string(rest);
 }
 
-bool same_octets(std::string_view a, std::string_view b, int groups)
-{
-    auto take = [](std::string_view host, int n, std::string& out) {
-        out.clear();
-        int seen = 0;
-        std::size_t start = 0;
-        for (std::size_t i = 0; i <= host.size() && seen < n; ++i) {
-            if (i != host.size() && host[i] != '.')
-                continue;
-            if (i == start)
-                return false;
-            if (!out.empty())
-                out.push_back('.');
-            out.append(host.substr(start, i - start));
-            ++seen;
-            start = i + 1;
-        }
-        return seen == n;
-    };
-    std::string left;
-    std::string right;
-    return take(a, groups, left) && take(b, groups, right) && left == right;
-}
-
-/// On-link first, then a host that shares a /16, then the stored order.
-/// A CGNAT or VPN address is another candidate. It is not preferred by prefix.
+/// On-link addresses, using the interface CIDR, come before the stored order.
 int dial_score(const std::string& url, const std::vector<LocalNetwork>& nets)
 {
     const std::string host = dial_host(url);
     if (host.empty())
         return 3;
     for (const auto& net : nets) {
-        if (same_octets(host, net.address, 3))
+        if (pm::lan::cidr_contains(net.cidr, host))
             return 0;
-    }
-    for (const auto& net : nets) {
-        if (same_octets(host, net.address, 2))
-            return 1;
     }
     return 2;
 }
 
+struct DialMark {
+    std::int64_t ok_ms = 0;
+    std::int64_t fail_ms = 0;
+    std::int64_t retry_after_ms = 0;
+    std::uint32_t consecutive_failures = 0;
+    bool pin_rejected = false;
+};
+
+enum class DialFail { Timeout, Unreachable, Pin };
+
+DialFail dial_failure(const std::string& kind)
+{
+    std::string lower = kind;
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (lower.find("fingerprint does not match") != std::string::npos
+        || lower.find("certificate pinning failure") != std::string::npos)
+        return DialFail::Pin;
+    if (lower.find("unreachable") != std::string::npos || lower.find("no route") != std::string::npos
+        || lower.find("enetunreach") != std::string::npos || lower.find("ehostunreach") != std::string::npos)
+        return DialFail::Unreachable;
+    return DialFail::Timeout;
+}
+
 struct DialHealth {
     std::mutex mu;
-    /// peer id → url → last successful dial, milliseconds.
-    std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> ok_ms;
+    /// peer id → url → last success and last failure.
+    std::unordered_map<std::string, std::unordered_map<std::string, DialMark>> marks;
 };
 
 DialHealth& dial_health()
@@ -376,27 +860,43 @@ std::string dial_key(std::string url)
 std::vector<std::string> order_dial_urls(const std::string& id, const std::vector<std::string>& urls)
 {
     const std::vector<LocalNetwork> nets = local_networks();
-    std::unordered_map<std::string, std::int64_t> success;
+    std::unordered_map<std::string, DialMark> marks;
     {
         std::lock_guard<std::mutex> lock(dial_health().mu);
-        const auto found = dial_health().ok_ms.find(id);
-        if (found != dial_health().ok_ms.end())
-            success = found->second;
+        const auto found = dial_health().marks.find(id);
+        if (found != dial_health().marks.end())
+            marks = found->second;
     }
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
     struct Item {
         std::string url;
         int score = 2;
         std::int64_t success = 0;
+        bool cooled = false;
         std::size_t index = 0;
     };
     std::vector<Item> items;
     items.reserve(urls.size());
     for (std::size_t i = 0; i < urls.size(); ++i) {
-        const auto hit = success.find(dial_key(urls[i]));
-        items.push_back(Item{urls[i], dial_score(urls[i], nets),
-                             hit == success.end() ? 0 : hit->second, i});
+        const auto hit = marks.find(dial_key(urls[i]));
+        std::int64_t ok = 0;
+        bool cooled = false;
+        bool rejected = false;
+        if (hit != marks.end()) {
+            rejected = hit->second.pin_rejected;
+            if (!rejected && hit->second.ok_ms > 0 && now - hit->second.ok_ms < 5 * 60 * 1000)
+                ok = hit->second.ok_ms;
+            cooled = !rejected && hit->second.retry_after_ms > now;
+        }
+        if (rejected || cooled)
+            continue;
+        items.push_back(Item{urls[i], dial_score(urls[i], nets), ok, cooled, i});
     }
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.cooled != b.cooled)
+            return !a.cooled;
         if ((a.success != 0) != (b.success != 0))
             return a.success != 0;
         if (a.success != b.success)
@@ -418,6 +918,9 @@ void phone_vfs_stop()
 {
     std::lock_guard<std::mutex> lock(g_mu);
     g_listener.stop();
+    g_profile.clear();
+    g_authority.clear();
+    ++g_generation;
 }
 
 PhoneVfsInfo sync_listener(const std::string& profile_dir)
@@ -425,6 +928,10 @@ PhoneVfsInfo sync_listener(const std::string& profile_dir)
     std::lock_guard<std::mutex> lock(g_mu);
     PhoneVfsInfo info;
     if (!android_listener_features().vfs) {
+        g_listener.stop();
+        g_profile.clear();
+        g_authority.clear();
+        ++g_generation;
         info.error = "vfs is off on this phone";
         return info;
     }
@@ -438,6 +945,9 @@ PhoneVfsInfo sync_listener(const std::string& profile_dir)
         return info;
     }
     g_listener.stop();
+    g_profile.clear();
+    g_authority.clear();
+    ++g_generation;
 
     std::string err;
     const std::string authority = load_or_create_authority(profile_dir, err);
@@ -449,7 +959,7 @@ PhoneVfsInfo sync_listener(const std::string& profile_dir)
     host.role = "phone";
     host.authority = authority;
     host.pair_file = pair_file(profile_dir);
-    host.roots = [profile_dir] { return roots_for_profile(profile_dir); };
+    host.roots = [profile_dir] { return live_roots(profile_dir, cached_roots(profile_dir)); };
     host.log = note;
     host.seal_token = [](const std::string& token, std::string& stored, std::string& err) {
         if (token.size() > 256 || token.rfind("tn1_", 0) != 0) {
@@ -495,7 +1005,7 @@ PhoneVfsInfo phone_vfs_status(std::string& uris_json)
     if (!info.listening)
         return info;
     nlohmann::json uris = nlohmann::json::array();
-    for (const auto& root : roots_for_profile(g_profile))
+    for (const auto& root : live_roots(g_profile, cached_roots(g_profile)))
         uris.push_back("vfs://" + g_authority + "/" + root.name);
     uris_json = uris.dump();
     return info;
@@ -507,7 +1017,19 @@ std::string phone_lan_state(const std::string& profile_dir)
         return "{\"peers\":[],\"networks\":[]}";
     std::string err;
     const std::string authority = load_or_create_authority(profile_dir, err);
-    return peer_state_json(pm::lan::PairStore(pair_file(profile_dir)), authority, local_networks());
+    nlohmann::json body = nlohmann::json::parse(
+        peer_state_json(pm::lan::PairStore(pair_file(profile_dir)), authority, local_networks()), nullptr, false);
+    if (!body.is_object()) {
+        body = nlohmann::json{{"peers", nlohmann::json::array()}, {"networks", nlohmann::json::array()}};
+    }
+    if (authority.empty()) {
+        const std::string why = err.empty() ? "could not name this phone" : err;
+        const std::string prior = body.contains("error") && body["error"].is_string()
+            ? body["error"].get<std::string>()
+            : std::string{};
+        body["error"] = prior.empty() ? why : prior + "; " + why;
+    }
+    return body.dump();
 }
 
 bool phone_lan_ensure_peer(const std::string& profile_dir, const std::string& key,
@@ -561,6 +1083,7 @@ bool phone_lan_set_grant(const std::string& profile_dir, const std::string& id, 
         if (row.is_string())
             networks.push_back(row.get<std::string>());
     }
+    std::lock_guard<std::mutex> hold(folder_mu);
     pm::lan::Peer peer;
     if (!pm::lan::PairStore(pair_file(profile_dir)).set_grant(id, grant, networks, peer, err))
         return false;
@@ -596,6 +1119,7 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
         if (row.is_string())
             networks.push_back(row.get<std::string>());
     }
+    std::lock_guard<std::mutex> hold(folder_mu);
     pm::lan::Peer peer;
     if (!pm::lan::PairStore(pair_file(profile_dir))
              .set_access(id, grant, networks, audio, video, search, peer, err))
@@ -626,6 +1150,7 @@ bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
         }
         mounts.push_back(row.get<std::string>());
     }
+    std::lock_guard<std::mutex> hold(folder_mu);
     pm::lan::PairStore store(pair_file(profile_dir));
     pm::lan::Peer current;
     if (!store.find(id, current, err) || current.trust != pm::lan::Trust::Paired) {
@@ -639,6 +1164,309 @@ bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
     note(false, "[phone-vfs] mounts peer=" + peer.id + " folders=" + std::to_string(mounts.size())
                     + " revision=" + std::to_string(peer.allow_peer.revision));
     json = peer_json(peer).dump();
+    return true;
+}
+
+namespace {
+
+std::string fresh_mount_id(const std::string&, const std::set<std::string>& used)
+{
+    const char* digits = "0123456789abcdef";
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::uint8_t raw[16];
+        if (!read_os_random(raw, sizeof raw))
+            break;
+        std::string name = "f";
+        for (std::uint8_t byte : raw) {
+            name.push_back(digits[byte >> 4]);
+            name.push_back(digits[byte & 0x0f]);
+        }
+        if (!used.count(name))
+            return name;
+    }
+    return "f0";
+}
+
+std::vector<std::string> published_mount_names(const std::string& profile, std::string& err)
+{
+    nlohmann::json doc;
+    if (!read_profile_settings(profile, doc, err))
+        return {};
+    std::vector<std::string> names;
+    for (const auto& root : roots_from_doc(profile, doc))
+        names.push_back(root.name);
+    return names;
+}
+
+std::string mount_name_for_path(const std::string& profile, const std::string& path, std::string& err)
+{
+    nlohmann::json doc;
+    if (!read_profile_settings(profile, doc, err))
+        return {};
+    for (const auto& root : roots_from_doc(profile, doc)) {
+        if (root.path == path)
+            return root.name;
+    }
+    return {};
+}
+
+bool bookmark_shared(const std::string& profile, const std::string& path, std::string& err)
+{
+    nlohmann::json doc;
+    if (!read_profile_settings(profile, doc, err))
+        return false;
+    std::vector<media::settings::BookmarkItem> rows;
+    items_from_settings(doc, rows);
+    for (const auto& row : rows) {
+        if (row.path == path && row.share && row.kind == "node" && row.node_kind == "folder")
+            return true;
+    }
+    return false;
+}
+
+bool publish_folder(const std::string& profile, const std::string& path, const std::string& label, bool share,
+                    std::string& err)
+{
+    if (share && !shareable_dir(profile, path, err))
+        return false;
+    bool changed = false;
+    const bool ok = media::settings::edit_settings_at(
+        profile,
+        [&](nlohmann::json& doc, std::string&) {
+    if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
+        doc["bookmarks"] = {{"version", 1}, {"items", nlohmann::json::array()}};
+    if (!doc["bookmarks"].contains("items") || !doc["bookmarks"]["items"].is_array())
+        doc["bookmarks"]["items"] = nlohmann::json::array();
+    freeze_folder_rows(profile, doc);
+    auto& items = doc["bookmarks"]["items"];
+    std::vector<media::settings::BookmarkItem> rows;
+    items_from_settings(doc, rows);
+    std::set<std::string> used;
+    taken_mount_ids(doc, used);
+    for (const auto& root : pm::server::vfs_roots_from_bookmarks(rows))
+        used.insert(root.name);
+    bool found = false;
+    for (auto& el : items) {
+        if (!el.is_object() || !el.contains("path") || !el["path"].is_string() || el["path"].get<std::string>() != path)
+            continue;
+        el["kind"] = "node";
+        el["node_kind"] = "folder";
+        if (!label.empty())
+            el["label"] = label;
+        const bool was_shared = el.contains("share") && el["share"].is_boolean() && el["share"].get<bool>();
+        if (was_shared && !share && el.contains("mount") && el["mount"].is_string()) {
+            retire_mount(doc, el["mount"].get<std::string>());
+            el.erase("mount");
+        }
+        el["share"] = share;
+        // Sharing again is a new resource. A mount left on an unpublished row is retired.
+        if (share && !was_shared && el.contains("mount") && el["mount"].is_string()) {
+            const std::string previous = el["mount"].get<std::string>();
+            if (mount_token_ok(previous)) {
+                retire_mount(doc, previous);
+                used.insert(previous);
+                el.erase("mount");
+            }
+        }
+        const std::string current = el.contains("mount") && el["mount"].is_string() ? el["mount"].get<std::string>()
+                                                                                     : std::string{};
+        if (share && (!mount_token_ok(current) || mount_is_retired(doc, current))) {
+            const std::string id = fresh_mount_id(path, used);
+            el["mount"] = id;
+            used.insert(id);
+        }
+        found = true;
+        break;
+    }
+    if (!found && share) {
+        items.push_back({
+            {"kind", "node"},
+            {"node_kind", "folder"},
+            {"path", path},
+            {"label", label.empty() ? "Folder" : label},
+            {"mount", fresh_mount_id(path, used)},
+            {"searchable", false},
+            {"share", true},
+        });
+    }
+    if (!found && !share)
+        return false;
+    changed = true;
+    return true;
+        },
+        err);
+    if (!ok)
+        return false;
+    if (changed)
+        invalidate_roots();
+    return true;
+}
+
+void folder_modes(const pm::lan::Grant& grant, const std::vector<std::string>& published,
+                  std::vector<std::string>& reads, std::vector<std::string>& writes)
+{
+    reads.clear();
+    writes.clear();
+    if (pm::lan::grant_resource_policy(grant, pm::lan::k_cap_vfs) != pm::lan::ResourcePolicy::Restricted) {
+        if (grant.vfs == pm::lan::VfsGrant::Write)
+            writes = published;
+        else if (grant.vfs == pm::lan::VfsGrant::Read)
+            reads = published;
+        return;
+    }
+    std::map<std::string, std::string> mode;
+    const auto found = grant.capability_extra.find(std::string(pm::lan::k_cap_vfs));
+    if (found == grant.capability_extra.end() || !found->second.is_object() || !found->second.contains("rules")
+        || !found->second["rules"].is_array())
+        return;
+    for (const auto& rule : found->second["rules"]) {
+        if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+            continue;
+        const std::string level = json_string(rule, "level");
+        if (level != "read" && level != "write")
+            continue;
+        for (const auto& item : rule["resources"]) {
+            if (!item.is_string())
+                continue;
+            std::string name = item.get<std::string>();
+            if (name.rfind("mount:", 0) == 0)
+                name.erase(0, 6);
+            if (name.empty())
+                continue;
+            if (level == "write" || !mode.count(name))
+                mode[name] = level;
+        }
+    }
+    for (const auto& [name, level] : mode) {
+        if (level == "write")
+            writes.push_back(name);
+        else
+            reads.push_back(name);
+    }
+}
+
+void drop_mount(std::vector<std::string>& names, const std::string& mount)
+{
+    names.erase(std::remove(names.begin(), names.end(), mount), names.end());
+}
+
+} // namespace
+
+bool phone_folder_may_share(const std::string& profile_dir, const std::string& path, std::string& err)
+{
+    return shareable_dir(profile_dir, path, err);
+}
+
+bool phone_set_shared_folder(const std::string& profile_dir, const std::string& path,
+                             const std::string& label, bool share, std::string& err)
+{
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    std::lock_guard<std::mutex> hold(folder_mu);
+    const bool already = share && bookmark_shared(profile_dir, path, err);
+    if (!err.empty())
+        return false;
+    if (share && !already) {
+        const std::vector<std::string> prior = published_mount_names(profile_dir, err);
+        if (!err.empty())
+            return false;
+        if (!pm::lan::PairStore(pair_file(profile_dir)).close_unrestricted_folders(prior, err))
+            return false;
+    }
+    return publish_folder(profile_dir, path, label, share, err);
+}
+
+bool phone_lan_grant_folder(const std::string& profile_dir, const std::string& id,
+                            const std::string& path, const std::string& label, const std::string& access,
+                            std::string& json, std::string& err)
+{
+    json.clear();
+    err.clear();
+    std::lock_guard<std::mutex> hold(folder_mu);
+    if (!profile_ok(profile_dir)) {
+        err = "no profile";
+        return false;
+    }
+    if ((access == "read" || access == "write") && !shareable_dir(profile_dir, path, err))
+        return false;
+    pm::lan::PairStore store(pair_file(profile_dir));
+    std::vector<pm::lan::Peer> peers;
+    if (!store.load(peers, err))
+        return false;
+    const pm::lan::Peer* target = nullptr;
+    for (const auto& peer : peers) {
+        if (peer.id == id) {
+            target = &peer;
+            break;
+        }
+    }
+    if (!target || target->trust != pm::lan::Trust::Paired) {
+        err = "this device is not paired";
+        return false;
+    }
+    if (access != "off" && access != "read" && access != "write") {
+        err = "folder access is off, read, or write";
+        return false;
+    }
+    const bool already = bookmark_shared(profile_dir, path, err);
+    if (!err.empty())
+        return false;
+    const std::vector<std::string> prior = published_mount_names(profile_dir, err);
+    if (!err.empty())
+        return false;
+    const bool opening = access != "off";
+    // A new folder must not become visible to peers that still receive every
+    // future folder. An edit of a folder that is already shared does not.
+    if (opening && !already && !store.close_unrestricted_folders(prior, err))
+        return false;
+    if (opening && !already && !publish_folder(profile_dir, path, label, true, err))
+        return false;
+    std::string mount = mount_name_for_path(profile_dir, path, err);
+    if (!err.empty())
+        return false;
+    if (mount.empty()) {
+        nlohmann::json marks;
+        if (!read_profile_settings(profile_dir, marks, err))
+            return false;
+        if (marks.contains("bookmarks") && marks["bookmarks"].is_object() && marks["bookmarks"].contains("items")
+            && marks["bookmarks"]["items"].is_array()) {
+            for (const auto& el : marks["bookmarks"]["items"]) {
+                if (!el.is_object() || json_string(el, "path") != path)
+                    continue;
+                mount = json_string(el, "mount");
+                break;
+            }
+        }
+    }
+    pm::lan::Peer fresh;
+    if (!store.find(id, fresh, err) || fresh.trust != pm::lan::Trust::Paired) {
+        err = "this device is not paired";
+        return false;
+    }
+    if (!opening && mount.empty()) {
+        json = peer_json(fresh).dump();
+        err.clear();
+        return true;
+    }
+    if (mount.empty()) {
+        err = err.empty() ? "could not register the folder" : err;
+        return false;
+    }
+    std::vector<std::string> reads;
+    std::vector<std::string> writes;
+    folder_modes(fresh.allow_peer, prior, reads, writes);
+    drop_mount(reads, mount);
+    drop_mount(writes, mount);
+    if (access == "read")
+        reads.push_back(mount);
+    else if (access == "write")
+        writes.push_back(mount);
+    pm::lan::Peer saved;
+    if (!store.set_vfs_folders(id, reads, writes, saved, err, fresh.allow_peer.revision))
+        return false;
+    json = peer_json(saved).dump();
     return true;
 }
 
@@ -683,6 +1511,10 @@ bool phone_lan_forget(const std::string& profile_dir, const std::string& id, std
     }
     if (!pm::lan::PairStore(pair_file(profile_dir)).forget(id, err))
         return false;
+    {
+        std::lock_guard<std::mutex> lock(dial_health().mu);
+        dial_health().marks.erase(id);
+    }
     note(false, "[phone-vfs] forget peer=" + id);
     return true;
 }
@@ -717,7 +1549,7 @@ bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, 
     }
     const std::vector<std::string> urls = order_dial_urls(id, peer.urls);
     if (urls.empty()) {
-        err = "that device has not shared a folder address";
+        err = "that device is not reachable";
         return false;
     }
     if (urls.front() != peer.urls.front())
@@ -732,26 +1564,59 @@ bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, 
     return true;
 }
 
-void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok)
+void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok, const std::string& kind)
 {
-    if (!ok || id.empty() || url.empty())
+    if (id.empty() || url.empty())
         return;
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
     std::lock_guard<std::mutex> lock(dial_health().mu);
-    dial_health().ok_ms[id][dial_key(url)] = now;
-}
-
-bool installation_id(std::string_view id)
-{
-    if (id.size() != 16)
-        return false;
-    for (unsigned char c : id) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-            return false;
+    auto& peers = dial_health().marks;
+    auto& table = peers[id];
+    const std::string key = dial_key(url);
+    auto& mark = table[key];
+    if (ok) {
+        mark.ok_ms = now;
+        mark.fail_ms = 0;
+        mark.retry_after_ms = 0;
+        mark.consecutive_failures = 0;
+        mark.pin_rejected = false;
+    } else {
+        const DialFail fail = dial_failure(kind);
+        mark.fail_ms = now;
+        if (mark.consecutive_failures < 8)
+            ++mark.consecutive_failures;
+        if (fail == DialFail::Pin) {
+            mark.pin_rejected = true;
+            mark.retry_after_ms = 0;
+        } else if (fail == DialFail::Unreachable) {
+            mark.pin_rejected = false;
+            mark.retry_after_ms = now + 1000;
+        } else {
+            mark.pin_rejected = false;
+            const std::int64_t wait = std::min<std::int64_t>(15000ll * mark.consecutive_failures, 120000);
+            mark.retry_after_ms = now + wait;
+        }
     }
-    return true;
+    while (table.size() > 32) {
+        auto drop = table.begin();
+        if (drop->first == key) {
+            ++drop;
+            if (drop == table.end())
+                break;
+        }
+        table.erase(drop);
+    }
+    while (peers.size() > 64) {
+        auto drop = peers.begin();
+        if (drop->first == id) {
+            ++drop;
+            if (drop == peers.end())
+                break;
+        }
+        peers.erase(drop);
+    }
 }
 
 bool with_desktop_id(const std::string& id, std::string& json)
@@ -773,10 +1638,18 @@ bool legacy_desktop(const std::string& profile_dir, std::string& json, std::stri
         return false;
     }
     for (const auto& row : doc["servers"]) {
-        const bool lan = row.value("id", std::string{}) == pm::android::k_android_lan_server_id
-            || row.value("kind", std::string{}) == pm::android::k_android_lan_kind;
+        if (!row.is_object())
+            continue;
+        const bool lan = json_string(row, "id") == pm::android::k_android_lan_server_id
+            || json_string(row, "kind") == pm::android::k_android_lan_kind;
         if (!lan)
             continue;
+        const std::string pair_id = json_string(row, "pair_id");
+        if (!pair_id.empty()) {
+            if (!phone_lan_peer_dial(profile_dir, pair_id, json, err))
+                return false;
+            return with_desktop_id(pair_id, json);
+        }
         pm::android::ServerProfile server;
         std::string row_err;
         if (!pm::android::server_from_json(row, server, row_err))
@@ -819,32 +1692,24 @@ bool phone_lan_desktop_dial(const std::string& profile_dir, const std::string& i
     if (pm::android::load_servers_doc(profile_dir, servers, servers_err) && servers.contains("servers")
         && servers["servers"].is_array()) {
         for (const auto& row : servers["servers"]) {
-            const bool lan = row.value("id", std::string{}) == pm::android::k_android_lan_server_id
-                || row.value("kind", std::string{}) == pm::android::k_android_lan_kind;
+            if (!row.is_object())
+                continue;
+            const bool lan = json_string(row, "id") == pm::android::k_android_lan_server_id
+                || json_string(row, "kind") == pm::android::k_android_lan_kind;
             if (!lan)
                 continue;
-            const std::string pair_id = row.value("pair_id", std::string{});
-            if (pair_id.empty())
-                break;
-            if (phone_lan_peer_dial(profile_dir, pair_id, json, err) && with_desktop_id(pair_id, json))
-                return true;
-            break;
+            const std::string pair_id = json_string(row, "pair_id");
+            if (pair_id.empty()) {
+                err = "choose a paired computer";
+                return false;
+            }
+            if (!phone_lan_peer_dial(profile_dir, pair_id, json, err))
+                return false;
+            return with_desktop_id(pair_id, json);
         }
     }
-
-    std::vector<pm::lan::Peer> peers;
-    std::string load_err;
-    if (pm::lan::PairStore(pair_file(profile_dir)).load(peers, load_err)) {
-        for (const auto& peer : peers) {
-            if (peer.trust != pm::lan::Trust::Paired || !installation_id(peer.id))
-                continue;
-            if (peer.urls.empty() || peer.dial_token.empty())
-                continue;
-            if (phone_lan_peer_dial(profile_dir, peer.id, json, err) && with_desktop_id(peer.id, json))
-                return true;
-        }
-    }
-    return legacy_desktop(profile_dir, json, err);
+    err = "choose a paired computer";
+    return false;
 }
 
 void phone_lan_install_desktop_lookup(const std::string& profile_dir)
@@ -860,12 +1725,23 @@ void phone_lan_install_desktop_lookup(const std::string& profile_dir)
             return std::nullopt;
         pm::node::Peer peer;
         peer.id = std::string(authority);
-        peer.token = doc.value("token", std::string{});
-        peer.tls_fp = doc.value("pin", std::string{});
-        peer.name = doc.value("name", std::string{});
-        const std::string url = doc.value("url", std::string{});
-        if (!url.empty())
-            peer.urls.push_back(url);
+        peer.token = json_string(doc, "token");
+        peer.tls_fp = json_string(doc, "pin");
+        peer.name = json_string(doc, "name");
+        if (const auto urls = doc.find("urls"); urls != doc.end() && urls->is_array()) {
+            for (const auto& item : *urls) {
+                if (!item.is_string())
+                    continue;
+                auto url = item.get<std::string>();
+                if (!url.empty())
+                    peer.urls.push_back(std::move(url));
+            }
+        }
+        if (peer.urls.empty()) {
+            const std::string url = json_string(doc, "url");
+            if (!url.empty())
+                peer.urls.push_back(url);
+        }
         if (peer.token.empty() || peer.urls.empty())
             return std::nullopt;
         return peer;
@@ -912,7 +1788,11 @@ bool phone_lan_repair(const std::string& profile_dir, const std::string& id, std
         return false;
     }
     pm::lan::Peer peer;
-    return pm::lan::PairStore(pair_file(profile_dir)).repair(id, peer, err);
+    if (!pm::lan::PairStore(pair_file(profile_dir)).repair(id, peer, err))
+        return false;
+    std::lock_guard<std::mutex> lock(dial_health().mu);
+    dial_health().marks.erase(id);
+    return true;
 }
 
 bool phone_lan_announce(const std::string& profile_dir, const std::string& id, const std::string& name,
@@ -922,22 +1802,13 @@ bool phone_lan_announce(const std::string& profile_dir, const std::string& id, c
         err = "no profile";
         return false;
     }
-    std::string authority;
-    int port = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        authority = g_authority;
-        port = g_listener.port();
+    const PhoneVfsInfo info = sync_listener(profile_dir);
+    if (!info.listening || info.authority.empty()) {
+        err = info.error.empty() ? "this phone is not listening" : info.error;
+        return false;
     }
-    if (authority.empty())
-        authority = load_or_create_authority(profile_dir, err);
-    if (authority.empty())
-        return false;
-    std::string pin;
-    if (!phone_tls_ensure(pair_file(profile_dir), pin, err))
-        return false;
-    return peer_announce_json(pm::lan::PairStore(pair_file(profile_dir)), id, authority, name, port, pin,
-                              local_networks(), rotate, json, err);
+    return peer_announce_json(pm::lan::PairStore(pair_file(profile_dir)), id, info.authority, name, info.port,
+                              info.pin, local_networks(), rotate, json, err);
 }
 
 namespace {
@@ -1006,17 +1877,43 @@ std::string phone_lan_open_ticket(const std::string& profile_dir, const std::str
         choices.push_back({{"address", net.address}, {"kind", net.kind}});
     std::string uri;
     std::string err;
-    if (!g_listener.open_pair_window(name, host, uri, err)) {
-        return nlohmann::json{{"ok", false}, {"error", err.empty() ? "could not open a pairing window" : err}}
-            .dump();
+    std::uint64_t ticket_id = 0;
+    int port = 0;
+    std::string pin;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (!g_listener.listening() || g_profile != profile_dir) {
+            return nlohmann::json{{"ok", false}, {"error", "this phone is not listening"}}.dump();
+        }
+        ++g_generation;
+        ++g_ticket;
+        ticket_id = g_ticket;
+        if (!g_listener.open_pair_window(name, host, uri, err)) {
+            return nlohmann::json{{"ok", false}, {"error", err.empty() ? "could not open a pairing window" : err}}
+                .dump();
+        }
+        port = g_listener.port();
+        pin = g_listener.pin();
     }
     std::vector<std::uint8_t> modules;
     int qr_size = 0;
     std::string qr_err;
     if (!media_cli::lan::encode_qr(uri, modules, qr_size, qr_err)) {
-        g_listener.close_pair_window();
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (g_ticket == ticket_id)
+            g_listener.close_pair_window();
         return nlohmann::json{{"ok", false}, {"error", qr_err.empty() ? "the pairing code does not fit" : qr_err}}
             .dump();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (g_ticket != ticket_id || g_profile != profile_dir || !g_listener.listening()) {
+            if (g_ticket == ticket_id)
+                g_listener.close_pair_window();
+            return nlohmann::json{{"ok", false}, {"error", "this phone is not listening"}}.dump();
+        }
+        port = g_listener.port();
+        pin = g_listener.pin();
     }
     std::string bits;
     bits.reserve(modules.size());
@@ -1024,8 +1921,9 @@ std::string phone_lan_open_ticket(const std::string& profile_dir, const std::str
         bits.push_back(module ? '1' : '0');
     return nlohmann::json{
         {"ok", true},
-        {"port", info.port},
-        {"fingerprint", info.pin},
+        {"ticket", ticket_id},
+        {"port", port},
+        {"fingerprint", pin},
         {"role", "phone"},
         {"host", host},
         {"networks", choices},
@@ -1035,9 +1933,11 @@ std::string phone_lan_open_ticket(const std::string& profile_dir, const std::str
     }.dump();
 }
 
-void phone_lan_close_ticket()
+void phone_lan_close_ticket(std::uint64_t ticket)
 {
-    g_listener.close_pair_window();
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (ticket != 0 && ticket == g_ticket)
+        g_listener.close_pair_window();
 }
 
 bool phone_lan_remember_peer(const std::string& profile_dir, const std::string& id,
@@ -1071,7 +1971,7 @@ std::string phone_lan_pair_offer(const std::string& profile_dir)
     std::string pin;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        if (g_listener.listening()) {
+        if (g_listener.listening() && g_profile == profile_dir) {
             port = g_listener.port();
             pin = g_listener.pin();
         }

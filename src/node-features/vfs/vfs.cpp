@@ -1100,6 +1100,136 @@ std::optional<SharedFileRef> shared_file_for_path(
     return SharedFileRef{hit->mount, hit->rel, hit->uri};
 }
 
+/// Remembers one finished mutation so a lost response can be retried without doing it again.
+struct OpLedger {
+    struct Row {
+        bool done = false;
+        int status = 0;
+        std::string body;
+        std::chrono::steady_clock::time_point at{};
+    };
+    struct Claim {
+        bool owner = false;
+        int status = 0;
+        std::string body;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::unordered_map<std::string, Row> rows;
+
+    static bool id_ok(const std::string& id)
+    {
+        if (id.size() < 8 || id.size() > 64)
+            return false;
+        for (unsigned char c : id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                continue;
+            return false;
+        }
+        return true;
+    }
+
+    Claim claim(const std::string& id)
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        const auto now = std::chrono::steady_clock::now();
+        if (rows.size() > 128) {
+            for (auto it = rows.begin(); it != rows.end();) {
+                if (it->second.done && now - it->second.at > std::chrono::minutes(2))
+                    it = rows.erase(it);
+                else
+                    ++it;
+            }
+        }
+        auto it = rows.find(id);
+        if (it != rows.end() && it->second.done)
+            return Claim{false, it->second.status, it->second.body};
+        if (it != rows.end()) {
+            cv.wait_for(lock, std::chrono::seconds(60), [&] {
+                const auto cur = rows.find(id);
+                return cur == rows.end() || cur->second.done;
+            });
+            it = rows.find(id);
+            if (it != rows.end() && it->second.done)
+                return Claim{false, it->second.status, it->second.body};
+            return Claim{false, 503, fail_body("EBUSY", "that change is still running").dump()};
+        }
+        Row row;
+        row.at = now;
+        rows.emplace(id, std::move(row));
+        return Claim{true, 0, {}};
+    }
+
+    void finish(const std::string& id, int status, const std::string& body, bool keep)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!keep) {
+            rows.erase(id);
+            cv.notify_all();
+            return;
+        }
+        Row row;
+        row.done = true;
+        row.status = status;
+        row.body = body;
+        row.at = std::chrono::steady_clock::now();
+        rows[id] = std::move(row);
+        cv.notify_all();
+    }
+};
+
+struct OpCommit {
+    OpLedger* ledger = nullptr;
+    std::string id;
+    httplib::Response* res = nullptr;
+    OpCommit() = default;
+    OpCommit(const OpCommit&) = delete;
+    OpCommit& operator=(const OpCommit&) = delete;
+    OpCommit(OpCommit&& other) noexcept
+        : ledger(other.ledger), id(std::move(other.id)), res(other.res)
+    {
+        other.ledger = nullptr;
+        other.res = nullptr;
+    }
+    OpCommit& operator=(OpCommit&&) = delete;
+    ~OpCommit()
+    {
+        if (ledger == nullptr || id.empty() || res == nullptr)
+            return;
+        const bool keep = res->status >= 100;
+        ledger->finish(id, res->status, res->body, keep);
+    }
+};
+
+struct OpBegin {
+    OpCommit commit;
+    bool handled = false;
+};
+
+OpBegin begin_op(OpLedger& ledger, const httplib::Request& req, httplib::Response& res)
+{
+    OpBegin out;
+    if (!req.has_header("X-Tanit-Op"))
+        return out;
+    const std::string id = req.get_header_value("X-Tanit-Op");
+    if (!OpLedger::id_ok(id)) {
+        send_json(res, 400, fail_body("EINVAL", "operation id is not valid"));
+        out.handled = true;
+        return out;
+    }
+    const OpLedger::Claim claim = ledger.claim(id);
+    if (!claim.owner) {
+        res.status = claim.status > 0 ? claim.status : 503;
+        res.set_content(claim.body, "application/json; charset=utf-8");
+        out.handled = true;
+        return out;
+    }
+    out.commit.ledger = &ledger;
+    out.commit.id = id;
+    out.commit.res = &res;
+    return out;
+}
+
 void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
 {
     if (!vfs_authority_valid(host.authority) || !host.authorize) {
@@ -1113,6 +1243,7 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
     };
     const auto registry = std::make_shared<StoreRegistry>();
     const auto transfers = std::make_shared<TransferGate>(k_transfer_max, k_transfer_waiters);
+    const auto ops = std::make_shared<OpLedger>();
     auto guard = [authorize](const httplib::Request& req, httplib::Response& res, LlmVfsAccess& access) {
         access = {};
         if (!authorize(req, res, access))
@@ -1467,13 +1598,18 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
     });
 
     svr.Put("/v1/vfs/write",
-            [guard, shared_roots, registry, transfers](const httplib::Request& req, httplib::Response& res,
+            [guard, shared_roots, registry, transfers, ops](const httplib::Request& req, httplib::Response& res,
                                                       const httplib::ContentReader& content_reader) {
         auto drain = [&]() {
             content_reader([](const char*, size_t) { return false; });
         };
         LlmVfsAccess access;
         if (!guard(req, res, access) || !write_allowed(access, res)) {
+            drain();
+            return;
+        }
+        const OpBegin op = begin_op(*ops, req, res);
+        if (op.handled) {
             drain();
             return;
         }
@@ -1666,9 +1802,12 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(touched.node)}});
     });
 
-    svr.Post("/v1/vfs/mkdir", [guard, shared_roots, registry](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/vfs/mkdir", [guard, shared_roots, registry, ops](const httplib::Request& req, httplib::Response& res) {
         LlmVfsAccess access;
         if (!guard(req, res, access) || !write_allowed(access, res))
+            return;
+        const OpBegin op = begin_op(*ops, req, res);
+        if (op.handled)
             return;
         nlohmann::json body;
         try {
@@ -1704,9 +1843,12 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(made.node)}});
     });
 
-    svr.Post("/v1/vfs/delete", [guard, shared_roots, registry](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/vfs/delete", [guard, shared_roots, registry, ops](const httplib::Request& req, httplib::Response& res) {
         LlmVfsAccess access;
         if (!guard(req, res, access) || !write_allowed(access, res))
+            return;
+        const OpBegin op = begin_op(*ops, req, res);
+        if (op.handled)
             return;
         nlohmann::json body;
         try {
@@ -1752,9 +1894,12 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"path", loc.path}});
     });
 
-    svr.Post("/v1/vfs/move", [guard, shared_roots, registry](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/vfs/move", [guard, shared_roots, registry, ops](const httplib::Request& req, httplib::Response& res) {
         LlmVfsAccess access;
         if (!guard(req, res, access) || !write_allowed(access, res))
+            return;
+        const OpBegin op = begin_op(*ops, req, res);
+        if (op.handled)
             return;
         nlohmann::json body;
         try {

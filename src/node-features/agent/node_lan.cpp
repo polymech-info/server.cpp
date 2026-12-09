@@ -340,34 +340,35 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
         }
         bool holds_token = false;
         std::string err;
-        if (!urls.empty()) {
+        // Places reads the pair row before the dial book. An announced token
+        // has to land on that row, including when this announce has no folder
+        // address and the row already has the listen address from pairing.
+        // An empty token keeps the stored one and still updates addresses.
+        const std::string dial_id = owner == "serve-key" ? authority : owner;
+        const auto devices = pm::lan::devices_file(media::settings::get_config_dir());
+        pm::lan::Peer existing;
+        std::string find_err;
+        const bool paired_row = pm::lan::PairStore(devices, 64).find(dial_id, existing, find_err)
+                                && existing.trust == pm::lan::Trust::Paired;
+        const bool write_dial = owner == "serve-key" ? paired_row : true;
+        std::vector<std::string> dial_urls = urls;
+        if (dial_urls.empty() && !token.empty() && paired_row)
+            dial_urls = existing.urls;
+        if (write_dial && !dial_urls.empty()) {
             std::string sealed;
             if (!token.empty() && !pm::node::seal_dial_token(token, sealed, err)) {
                 refuse(400, err.empty() ? "the phone token is not valid" : err);
                 return;
             }
-            // A pair token writes the caller's row. The serve key writes the
-            // phone's row, and only when that phone is already paired.
-            const std::string dial_id = owner == "serve-key" ? authority : owner;
-            const auto devices = pm::lan::devices_file(media::settings::get_config_dir());
-            bool write_dial = true;
-            if (owner == "serve-key") {
-                pm::lan::Peer existing;
-                std::string find_err;
-                write_dial = pm::lan::PairStore(devices, 64).find(dial_id, existing, find_err)
-                             && existing.trust == pm::lan::Trust::Paired;
-            }
-            if (write_dial) {
-                pm::lan::Peer dialed;
-                if (!pm::lan::PairStore(devices, 64).set_dial(dial_id, name, urls, tls_fp, sealed, dialed, err)) {
-                    const bool bad_input = err.find("not valid") != std::string::npos
-                                           || err.find("not usable") != std::string::npos
-                                           || err.find("revoked") != std::string::npos;
-                    const std::string why = err.empty() ? "could not store the phone" : err;
-                    logger::warn(std::string("[phone-vfs] announce failed ") + authority + " " + why);
-                    refuse(bad_input ? 400 : 500, why);
-                    return;
-                }
+            pm::lan::Peer dialed;
+            if (!pm::lan::PairStore(devices, 64).set_dial(dial_id, name, dial_urls, tls_fp, sealed, dialed, err)) {
+                const bool bad_input = err.find("not valid") != std::string::npos
+                                       || err.find("not usable") != std::string::npos
+                                       || err.find("revoked") != std::string::npos;
+                const std::string why = err.empty() ? "could not store the phone" : err;
+                logger::warn(std::string("[phone-vfs] announce failed ") + authority + " " + why);
+                refuse(bad_input ? 400 : 500, why);
+                return;
             }
         }
         if (!pm::node::store_peer(authority, name, urls, token, tls_fp, owner, holds_token, err)) {
@@ -380,8 +381,15 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
         // this file, in clear. Nothing reads it now.
         std::error_code stale_ec;
         std::filesystem::remove(media::settings::get_config_dir() / "lan" / "phone-vfs.json", stale_ec);
+        std::string accept = body.value("accept", std::string{});
+        bool accept_ok = accept.size() == 8;
+        for (unsigned char c : accept)
+            accept_ok = accept_ok && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+        if (!accept_ok)
+            accept.clear();
         logger::info(std::string("[phone-vfs] stored ") + authority + " urls=" + std::to_string(urls.size())
-                     + " token=" + (holds_token ? "held" : "missing") + " from=" + owner);
+                     + " token=" + (holds_token ? "held" : "missing")
+                     + " accept=" + (accept.empty() ? "-" : accept) + " from=" + owner);
         res.status = 200;
         res.set_content(nlohmann::json{{"ok", true},
                                        {"authority", authority},

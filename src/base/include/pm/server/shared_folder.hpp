@@ -48,6 +48,18 @@ namespace pm::server {
         root.path = row.path;
         root.label = row.label;
         root.searchable = row.searchable;
+        if (!row.mount.empty()) {
+            bool ok = row.mount.size() <= 64;
+            const unsigned char first = static_cast<unsigned char>(row.mount.front());
+            ok = ok && ((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'));
+            for (unsigned char c : row.mount)
+                ok = ok && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-');
+            if (ok && used.insert(row.mount).second) {
+                root.name = row.mount;
+                out.push_back(std::move(root));
+                continue;
+            }
+        }
         const auto slash = row.path.find_last_of("/\\");
         const std::string leaf = slash == std::string::npos ? row.path : row.path.substr(slash + 1);
         const std::string base = vfs_mount_token(row.label.empty() ? leaf : row.label);

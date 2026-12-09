@@ -15,6 +15,7 @@
 // turned a permission off. Neither is retried. This is not a third-device
 // relay and not encryption.cpp.
 
+#include "lan/pair_store.hpp"
 #include "logging/logger.h"
 #include "pm/node/peer_book.hpp"
 #if !defined(PM_VFS_PHONE_NO_DESKTOP_DEFAULTS)
@@ -704,6 +705,15 @@ inline bool get_path(std::string_view device, const std::string& path, long& htt
     err = net.err;
     logger::debug(std::string("[phone-vfs] GET ") + base + path + " http=" + std::to_string(http)
                   + (err.empty() ? std::string{} : " err=" + err));
+    if (got && (http < 200 || http >= 300)) {
+        std::string code;
+        const nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
+        if (parsed.is_object())
+            code = json_string(parsed, "code");
+        logger::info(std::string("[phone-vfs] ") + path + " http=" + std::to_string(http)
+                     + " code=" + (code.empty() ? "-" : code)
+                     + " fp=" + pm::lan::token_fingerprint(token));
+    }
     if (transport_failed(got, http, err))
         forget_route_if(peer->id, base);
     else if (http == 401)

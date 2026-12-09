@@ -36,6 +36,28 @@ struct Peer {
     std::string last_seen;
 };
 
+/// One stored copy of a phone's dial token. `fp` is 8 hex digits, or empty.
+struct DialSide {
+    bool row = false;
+    bool token = false;
+    bool pin = false;
+    bool revoked = false;
+    int urls = 0;
+    std::string fp;
+    std::string name;
+    /// This computer's grant to that phone. Pair row only.
+    std::string vfs;
+    int revision = 0;
+};
+
+/// `sent` is `pair`, `book`, or empty. Folder listing sends `pair` when that
+/// row has an address, a pin, and a token. Otherwise it sends `book`.
+struct DialReport {
+    DialSide pair;
+    DialSide book;
+    std::string sent;
+};
+
 struct PeerBookHooks {
     std::function<std::filesystem::path()> config_dir;
     /// Platform-wrapped storage (e.g. `w1:` + hex). Required for seal/store.
@@ -68,6 +90,9 @@ public:
 
     void drop_token(std::string_view authority);
     void drop_token_if_matches(std::string_view authority, std::string_view expected);
+
+    /// Pair-row and dial-book view of one phone. Fingerprints only: no token.
+    [[nodiscard]] DialReport dial_report(std::string_view authority) const;
     void note_grant(std::string_view authority, int revision, const std::string& vfs);
 
     [[nodiscard]] std::filesystem::path mounts_cache_file() const;
@@ -132,6 +157,11 @@ inline void drop_token(std::string_view authority)
 inline void drop_token_if_matches(std::string_view authority, std::string_view expected)
 {
     peer_book().drop_token_if_matches(authority, expected);
+}
+
+[[nodiscard]] inline DialReport dial_report(std::string_view authority)
+{
+    return peer_book().dial_report(authority);
 }
 
 inline void note_grant(std::string_view authority, int revision, const std::string& vfs)

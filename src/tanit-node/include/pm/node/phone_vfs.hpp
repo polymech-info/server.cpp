@@ -55,10 +55,27 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
                           const std::string& video, const std::string& search, std::string& json,
                           std::string& err);
 
+/// True when @p path is a real directory that is not the profile, not inside
+/// it, and not a parent of it. The check uses the canonical directory.
+bool phone_folder_may_share(const std::string& profile_dir, const std::string& path, std::string& err);
+
+/// Shares or unshares one folder in this profile's settings.json. A new folder
+/// is not searchable. Other peers are not granted it.
+bool phone_set_shared_folder(const std::string& profile_dir, const std::string& path,
+                             const std::string& label, bool share, std::string& err);
+
 /// Replaces one paired computer's folder list. @p mounts_json is a JSON array of
 /// mount tokens. An empty array shares no folder. Other grants stay.
 bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
                           const std::string& mounts_json, std::string& json, std::string& err);
+
+/// Registers @p path when @p access is read or write and the folder is not
+/// shared yet, then sets that peer's access to off, read, or write. Other
+/// peers are not given a newly registered folder. Off does not unpublish it.
+/// The application profile cannot be shared.
+bool phone_lan_grant_folder(const std::string& profile_dir, const std::string& id,
+                            const std::string& path, const std::string& label, const std::string& access,
+                            std::string& json, std::string& err);
 
 bool phone_lan_revoke(const std::string& profile_dir, const std::string& id, std::string& err);
 
@@ -80,11 +97,13 @@ bool phone_lan_peer_dial(const std::string& profile_dir, const std::string& id, 
                          std::string& err);
 
 /// Remembers that @p url connected. The pair file is not rewritten.
-void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok);
+/// @p kind is empty, or the transport error. A fingerprint mismatch is not tried again.
+void phone_lan_note_dial(const std::string& id, const std::string& url, bool ok,
+                         const std::string& kind = {});
 
-/// Dial for the paired computer a sync should write to.
-/// Empty @p id picks the chat computer: its pair row, then any paired
-/// installation, then the legacy LAN server (`id` is `lan-computer`).
+/// Dial for one paired computer.
+/// An explicit id dials that peer. `lan-computer` reads the legacy server row.
+/// An empty id dials the computer named on that row, or asks for a choice.
 /// @p json is `{id, url, pin, token, name}`. Callers must not log @p json.
 bool phone_lan_desktop_dial(const std::string& profile_dir, const std::string& id, std::string& json,
                             std::string& err);
@@ -112,7 +131,8 @@ bool phone_lan_announce(const std::string& profile_dir, const std::string& id, c
 std::string phone_lan_open_ticket(const std::string& profile_dir, const std::string& name,
                                   const std::string& host = "");
 
-void phone_lan_close_ticket();
+/// Closes the pairing window only when @p ticket is the one still open.
+void phone_lan_close_ticket(std::uint64_t ticket);
 
 /// Stores the other phone on this phone's pair file. @p token is the `tn1_`
 /// plaintext and is wrapped before it is written. The row grants nothing.

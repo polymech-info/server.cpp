@@ -411,6 +411,86 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
     return write_doc(file, doc, err);
 }
 
+DialReport PeerBook::dial_report(std::string_view authority) const
+{
+    DialReport report;
+    if (!is_device_mount(authority))
+        return report;
+    const auto unwrap = [this](const std::string& stored) { return open_dial_token(stored); };
+    auto count_urls = [](const nlohmann::json& row) {
+        int n = 0;
+        if (!row.contains("urls") || !row["urls"].is_array())
+            return n;
+        for (const auto& url : row["urls"]) {
+            if (url.is_string() && url_ok(url.get<std::string>()))
+                ++n;
+        }
+        return n;
+    };
+    auto fill = [&](DialSide& side, const nlohmann::json& row, const std::string& token_key) {
+        side.row = true;
+        side.name = row.value("name", std::string{});
+        side.urls = count_urls(row);
+        const std::string pin = row.value("tls_fp", std::string{});
+        side.pin = pin.size() == 64;
+        const std::string stored = token_key == "dial_token"
+                                       ? row.value("dial_token", row.value("token", std::string{}))
+                                       : row.value(token_key, std::string{});
+        const std::string token = unwrap(stored);
+        side.token = !token.empty();
+        side.fp = pm::lan::token_fingerprint(token);
+    };
+
+    const auto path = devices_file();
+    if (!path.empty()) {
+        std::ifstream in(path);
+        nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+        if (doc.is_object() && doc_version(doc) == 4) {
+            const char* list_key = doc.contains("devices") ? "devices" : "peers";
+            if (doc.contains(list_key) && doc[list_key].is_array()) {
+                for (const auto& row : doc[list_key]) {
+                    if (!row.is_object() || row.value("id", std::string{}) != authority)
+                        continue;
+                    report.pair.revoked = row.value("trust", std::string{}) == "revoked";
+                    fill(report.pair, row, "dial_token");
+                    break;
+                }
+            }
+        }
+    }
+    pm::lan::Peer stored;
+    std::string err;
+    if (!path.empty() && pm::lan::PairStore(path, 64).find(authority, stored, err)) {
+        report.pair.vfs = pm::lan::vfs_grant_name(stored.allow_peer.vfs);
+        report.pair.revision = stored.allow_peer.vfs_revision;
+        if (report.pair.name.empty())
+            report.pair.name = stored.name;
+    }
+
+    const nlohmann::json book = read_doc(peers_file());
+    if (dial_book_current(book) && book.contains("peers") && book["peers"].is_array()) {
+        for (const auto& row : book["peers"]) {
+            if (!row.is_object() || row.value("id", std::string{}) != authority)
+                continue;
+            fill(report.book, row, "token");
+            if (row.contains("inbound") && row["inbound"].is_object()) {
+                report.book.vfs = row["inbound"].value("vfs", std::string{});
+                report.book.revision = row["inbound"].value("revision", 0);
+            }
+            break;
+        }
+    }
+
+    const bool pair_sends = report.pair.row && !report.pair.revoked && report.pair.token && report.pair.pin
+                            && report.pair.urls > 0;
+    const bool book_sends = report.book.token && report.book.pin && report.book.urls > 0;
+    if (pair_sends)
+        report.sent = "pair";
+    else if (book_sends)
+        report.sent = "book";
+    return report;
+}
+
 void PeerBook::drop_token(std::string_view authority)
 {
     const std::filesystem::path file = peers_file();
@@ -433,23 +513,37 @@ void PeerBook::drop_token_if_matches(std::string_view authority, std::string_vie
 {
     if (expected.empty())
         return;
-    const std::filesystem::path file = peers_file();
-    if (file.empty())
+    {
+        const std::filesystem::path file = peers_file();
+        if (!file.empty()) {
+            std::lock_guard lock(mu_);
+            nlohmann::json doc;
+            std::string err;
+            if (read_dial_doc(file, doc, err)) {
+                nlohmann::json* row = row_of(doc["peers"], authority);
+                if (row && row->contains("token")
+                    && open_dial_token(row->value("token", std::string{})) == expected) {
+                    row->erase("token");
+                    row->erase("inbound");
+                    (void)write_doc(file, doc, err);
+                }
+            }
+        }
+    }
+    // Places prefers the pair row. A 401 only forgets the dial book, so the
+    // same rejected token is sent again. Drop it here when it is the one that
+    // was refused. The hash this computer accepts is left alone.
+    const std::filesystem::path devices = devices_file();
+    if (devices.empty())
         return;
-    std::lock_guard lock(mu_);
-    nlohmann::json doc;
+    pm::lan::PairStore store(devices, 64);
+    pm::lan::Peer peer;
     std::string err;
-    if (!read_dial_doc(file, doc, err))
+    if (!store.find(authority, peer, err))
         return;
-    nlohmann::json* row = row_of(doc["peers"], authority);
-    if (!row || !row->contains("token"))
+    if (open_dial_token(peer.dial_token) != expected)
         return;
-    const std::string current = open_dial_token(row->value("token", std::string{}));
-    if (current != expected)
-        return;
-    row->erase("token");
-    row->erase("inbound");
-    (void)write_doc(file, doc, err);
+    (void)store.clear_dial_token(authority, err);
 }
 
 void PeerBook::note_grant(std::string_view authority, int revision, const std::string& vfs)

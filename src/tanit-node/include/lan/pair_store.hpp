@@ -68,6 +68,10 @@ enum class VfsGrant { Off, Read, Write };
 
 [[nodiscard]] const char* trust_name(Trust trust) noexcept;
 [[nodiscard]] const char* vfs_grant_name(VfsGrant grant) noexcept;
+
+/// First 8 hex digits of SHA-256(`token`). Empty when `token` is empty.
+/// Long enough to compare two stores, short enough to log.
+[[nodiscard]] std::string token_fingerprint(std::string_view token);
 [[nodiscard]] bool parse_vfs_grant(std::string_view text, VfsGrant& out) noexcept;
 
 /// What this device allows one peer. Serialized as `allow_peer`.
@@ -308,6 +312,15 @@ public:
     /// Replaces the token hash and returns the plaintext once. The grant stays.
     bool issue_token(std::string_view id, std::string& token, std::string& err) const;
 
+    /// Issues a token only while the row has no hash. A hash already stored,
+    /// including one written by a pairing that finished after this call was
+    /// decided, is left as it is and @p token comes back empty. The grant stays.
+    bool issue_token_if_empty(std::string_view id, std::string& token, std::string& err) const;
+
+    /// Drops the wrapped dial token on a paired row. The grant and the hash
+    /// this device accepts stay. A missing token is success.
+    bool clear_dial_token(std::string_view id, std::string& err) const;
+
     /// One pairing confirm. A new row starts with every grant off. An existing
     /// row, including a revoked one, loses its grants and its previous token
     /// and is paired again. The dial address, pin, and wrapped token are
@@ -351,9 +364,26 @@ public:
     /// One write for vfs, its networks, audio, video, and search. Chat and tools
     /// stay as stored. A failure leaves the previous grant. @p mounts replaces the
     /// vfs folder list when non-null; null keeps it.
+    /// A vfs capability that already has two rules is left in place. This call
+    /// can still change audio, video, search, and — when every rule names the
+    /// same networks — that shared network list. It does not flatten the rules.
     bool set_access(std::string_view id, VfsGrant vfs, const std::vector<std::string>& networks,
                     std::string_view audio, std::string_view video, std::string_view search, Peer& out,
                     std::string& err, const std::vector<std::string>* mounts = nullptr) const;
+
+    /// Replaces the vfs folder rules for one peer. Read and write are separate
+    /// lists, so one folder can be read while another is writable. Names are
+    /// mount tokens. A folder named in both lists is writable. An empty pair
+    /// stores a single off rule. Networks already on the peer stay on every
+    /// rule. Other capabilities stay.
+    bool set_vfs_folders(std::string_view id, const std::vector<std::string>& read_mounts,
+                         const std::vector<std::string>& write_mounts, Peer& out, std::string& err,
+                         int expected = -1) const;
+
+    /// One write. Every paired peer that can see every future folder is limited
+    /// to @p published, at the access they already have. Peers with an explicit
+    /// list are left alone. A failure writes nothing.
+    bool close_unrestricted_folders(const std::vector<std::string>& published, std::string& err) const;
 
     /// The token stops working. The row stays so the UI can name the peer.
     bool revoke(std::string_view id, std::string& err, int expected = -1) const;
