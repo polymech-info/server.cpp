@@ -467,28 +467,18 @@ inline bool announced(const Peer& peer, std::string_view url)
     return std::find(peer.urls.begin(), peer.urls.end(), url) != peer.urls.end();
 }
 
-inline bool probe_url(const Peer& peer, const std::string& candidate, long& http, bool& refused,
-                      std::string& probe_err)
+enum class ProbeOutcome { Reachable, Refused, Unavailable };
+
+inline ProbeOutcome probe_url(const Peer& peer, const std::string& candidate, long timeout_ms,
+                              const pm::commons::net::CancelCheck& cancel)
 {
-    http = 0;
-    refused = false;
-    probe_err.clear();
-    std::string body;
-    const auto net = net_request(peer, candidate, "/health", {}, k_probe_timeout_sec * 1000L,
-                                 k_probe_timeout_sec * 1000L);
-    const bool got = net.got;
-    http = net.http;
-    body = net.body;
-    probe_err = net.err;
-    logger::debug(std::string("[phone-vfs] probe ") + candidate + " http=" + std::to_string(http)
-                  + (probe_err.empty() ? std::string{} : " err=" + probe_err));
-    if (!got)
-        return false;
-    if (http == 403) {
-        refused = true;
-        return false;
-    }
-    return http == 200;
+    const auto net = net_request(peer, candidate, "/health", {}, timeout_ms, timeout_ms,
+                                 "GET", {}, nullptr, cancel);
+    logger::debug(std::string("[phone-vfs] probe ") + candidate + " http=" + std::to_string(net.http)
+                  + (net.err.empty() ? std::string{} : " err=" + net.err));
+    if (net.got && net.http == 200)
+        return ProbeOutcome::Reachable;
+    return net.got && net.http == 403 ? ProbeOutcome::Refused : ProbeOutcome::Unavailable;
 }
 
 /// Resolve a pinned origin for @p peer. Keeps a working Tailscale/CGNAT route
@@ -516,29 +506,26 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err,
     const auto deadline = std::chrono::steady_clock::now() + k_route_discovery_budget;
     std::unique_lock lock(route_mutex());
 
-    {
-        RouteState* st = &routes()[peer.id];
-        if (!st->active_url.empty() && announced(peer, st->active_url)) {
-            // Serve the working route. Do not block the caller probing LAN.
-            url = st->active_url;
-            return true;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (st->active_url.empty() && now < st->retry_after) {
-            err = st->last_err.empty() ? "The phone is not reachable. Open Tanit on the phone."
-                                       : st->last_err;
-            if (refused_out)
-                *refused_out = st->last_refused;
-            return false;
-        }
-    }
+    // Assign once per cache entry, not once per probe. Erasing and re-creating
+    // an entry must invalidate both its active resolver and its sleeping callers.
+    static std::uint64_t next_generation = 0; // protected by route_mutex()
+    const std::string peer_id = peer.id;
+    auto [initial, inserted] = routes().try_emplace(peer_id);
+    if (inserted)
+        initial->second.generation = ++next_generation;
+    const auto started_gen = initial->second.generation;
 
     for (;;) {
         if (cancel && cancel()) {
             err = "cancelled";
             return false;
         }
-        RouteState* st = &routes()[peer.id];
+        const auto hit = routes().find(peer_id);
+        if (hit == routes().end() || hit->second.generation != started_gen) {
+            err = "phone route invalidated during discovery";
+            return false;
+        }
+        RouteState* st = &hit->second;
         if (!st->active_url.empty() && announced(peer, st->active_url)) {
             url = st->active_url;
             return true;
@@ -551,23 +538,24 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err,
                 *refused_out = st->last_refused;
             return false;
         }
-        if (!st->resolving)
-            break;
-        if (route_cv().wait_until(lock, deadline) == std::cv_status::timeout) {
+        if (now >= deadline) {
             err = "route discovery timed out";
             return false;
         }
+        if (!st->resolving) {
+            st->active_url.clear(); // previous origin is no longer announced
+            st->resolving = true;
+            break;
+        }
+        // CancelCheck has no wakeup handle. Poll it only for cancellable waits.
+        route_cv().wait_until(lock, cancel ? std::min(deadline, now + std::chrono::milliseconds(50))
+                                           : deadline);
     }
-
-    RouteState& leader = routes()[peer.id];
-    leader.resolving = true;
-    ++leader.generation; // claim — invalidated caches must not match this gen
-    const std::uint64_t started_gen = leader.generation;
-    const std::string peer_id = peer.id;
     lock.unlock();
 
     struct ResolvingDone {
-        std::string id;
+        const std::string& id;
+        std::uint64_t generation;
         bool release = true;
         ~ResolvingDone()
         {
@@ -575,12 +563,12 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err,
                 return;
             std::lock_guard<std::mutex> g(route_mutex());
             const auto hit = routes().find(id);
-            if (hit == routes().end())
+            if (hit == routes().end() || hit->second.generation != generation)
                 return;
             hit->second.resolving = false;
             route_cv().notify_all();
         }
-    } resolving_done{peer_id};
+    } resolving_done{peer_id, started_gen};
 
     std::vector<std::string> ordered = peer.urls;
     std::stable_sort(ordered.begin(), ordered.end(), [](const std::string& a, const std::string& b) {
@@ -593,17 +581,22 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err,
             err = "cancelled";
             return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
             err = "route discovery timed out";
             break;
         }
         if (candidate.rfind("https://", 0) != 0)
             continue;
-        long http = 0;
-        std::string probe_err;
-        bool one_refused = false;
-        if (!probe_url(peer, candidate, http, one_refused, probe_err)) {
-            refused = refused || one_refused;
+        const auto timeout_ms = std::min(k_probe_timeout_sec * 1000L, static_cast<long>(remaining));
+        const auto outcome = probe_url(peer, candidate, timeout_ms, cancel);
+        if (cancel && cancel()) {
+            err = "cancelled";
+            return false;
+        }
+        if (outcome != ProbeOutcome::Reachable) {
+            refused = refused || outcome == ProbeOutcome::Refused;
             continue;
         }
         found = candidate;
@@ -615,10 +608,6 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err,
     if (hit == routes().end() || hit->second.generation != started_gen) {
         // Pairing / route was invalidated while probing — do not resurrect.
         resolving_done.release = false;
-        if (hit != routes().end()) {
-            hit->second.resolving = false;
-            route_cv().notify_all();
-        }
         err = "phone route invalidated during discovery";
         return false;
     }
@@ -983,6 +972,11 @@ struct GrantResult {
         const auto json = nlohmann::json::parse(body, nullptr, false);
         if (!json.is_object() || !json.contains("mounts") || !json["mounts"].is_array()) {
             out.err = "The phone sent no mount list.";
+            return out;
+        }
+        // Older peers omit `ok`; an explicit failure is never an authorized empty list.
+        if (json.contains("ok") && json["ok"] != true) {
+            out.err = "The phone sent a malformed mount list.";
             return out;
         }
         std::size_t rejected = 0;

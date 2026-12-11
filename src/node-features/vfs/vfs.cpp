@@ -1649,7 +1649,32 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             [guard, shared_roots, registry, transfers, ops](const httplib::Request& req, httplib::Response& res,
                                                       const httplib::ContentReader& content_reader) {
         auto drain = [&]() {
-            content_reader([](const char*, size_t) { return false; });
+            if (!req.body.empty() || (!req.has_header("Content-Length")
+                                      && !req.has_header("Transfer-Encoding")))
+                return;
+            // `false` aborts httplib's reader and rewrites res.status to 400;
+            // it does not mean "discard this chunk". Consume without buffering.
+            std::uint64_t left = k_vfs_write_max_bytes;
+            bool exceeded = false;
+            const auto discard = [&](const char*, std::size_t n) {
+                if (n > left) {
+                    exceeded = true;
+                    return false;
+                }
+                left -= n;
+                return true;
+            };
+            const bool complete = req.is_multipart_form_data()
+                ? content_reader([](const auto&) { return true; }, discard)
+                : content_reader(discard);
+            if (!complete) {
+                // Do not pair a transport/framing error with cached success JSON.
+                const bool oversized = res.status == 413 || exceeded;
+                send_json(res, oversized ? 413 : 400,
+                          oversized ? fail_body("EFBIG", "write exceeds payload limit")
+                                    : fail_body("EINVAL", "incomplete or invalid write body"));
+                res.set_header("Connection", "close");
+            }
         };
         LlmVfsAccess access;
         if (!guard(req, res, access) || !write_allowed(access, res)) {
@@ -1782,6 +1807,7 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
             drain();
             return;
         }
+        bool reader_started = false;
         const auto written = store->write_stream(
             pm::vfs::Caller{}, loc.mount, loc.path, size,
             [&](const std::function<bool(const char*, std::size_t)>& accept) {
@@ -1793,12 +1819,15 @@ void register_llm_vfs_routes(httplib::Server& svr, LlmVfsHost host)
                         return false;
                     return accept(req.body.data(), req.body.size());
                 }
+                reader_started = true;
                 return content_reader([&](const char* data, size_t n) { return accept(data, n); });
             },
             op_ctx(access),
             commit);
         if (written.error) {
             send_store_error(res, written.error);
+            if (!reader_started)
+                drain();
             return;
         }
         send_json(res, 200, {{"ok", true}, {"mount", loc.mount}, {"node", node_json(written.node)}});

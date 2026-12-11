@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.20)
+project(vfs_transport_test LANGUAGES CXX)
+
+get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+set(deps "${repo}/build/release-debug/_deps" CACHE PATH "Existing product FetchContent source cache (optional)")
+include(FetchContent)
+foreach(dep IN ITEMS cpp_httplib nlohmann_json)
+  string(TOUPPER ${dep} key)
+  if(EXISTS "${deps}/${dep}-src/CMakeLists.txt" AND NOT FETCHCONTENT_SOURCE_DIR_${key})
+    set(FETCHCONTENT_SOURCE_DIR_${key} "${deps}/${dep}-src")
+  endif()
+endforeach()
+set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF)
+set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF)
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF)
+FetchContent_Declare(cpp_httplib GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git GIT_TAG v0.16.3 GIT_SHALLOW TRUE)
+FetchContent_Declare(nlohmann_json GIT_REPOSITORY https://github.com/nlohmann/json.git GIT_TAG v3.11.3 GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(cpp_httplib nlohmann_json)
+
+set(vfs "${repo}/packages/vfs.cpp")
+set(commons "${repo}/packages/commons.cpp/src")
+if(WIN32)
+  set(native native_win)
+else()
+  set(native native_posix)
+endif()
+add_executable(vfs-transport-test main.cpp
+  ../../src/node-features/vfs/vfs.cpp
+  "${vfs}/src/${native}.cpp" "${vfs}/src/store.cpp" "${vfs}/src/path.cpp"
+  "${vfs}/src/error.cpp" "${vfs}/src/config.cpp"
+  "${commons}/fs/path_sanitizer.cpp" "${commons}/fs/disk_info.cpp"
+  "${commons}/net/http_url_stub.cpp" "${commons}/string/string_utils.cpp")
+target_include_directories(vfs-transport-test PRIVATE ../../src/base/include
+  "${vfs}/include" "${vfs}/src/commons" "${commons}")
+target_compile_definitions(vfs-transport-test PRIVATE PM_COMMONS_PROVIDES_IS_HTTP_URL=1)
+target_compile_features(vfs-transport-test PRIVATE cxx_std_20)
+target_link_libraries(vfs-transport-test PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
+if(MSVC)
+  target_compile_options(vfs-transport-test PRIVATE /utf-8 /bigobj /MP)
+endif()
+enable_testing()
+add_test(NAME conditional-writes COMMAND vfs-transport-test "${repo}/testdata/phone-vfs/conditional-writes.json")
+set_tests_properties(conditional-writes PROPERTIES TIMEOUT 30)
+
+find_package(Threads REQUIRED)
+add_executable(phone-route-test phone_route.cpp)
+target_include_directories(phone-route-test PRIVATE ../../include ../../src/tanit-node/include
+  "${vfs}/include" "${commons}" "${repo}/packages/commons.cpp/include")
+target_compile_definitions(phone-route-test PRIVATE PM_VFS_PHONE_NO_DESKTOP_DEFAULTS PM_COMMONS_PROVIDES_IS_HTTP_URL)
+target_compile_features(phone-route-test PRIVATE cxx_std_20)
+target_link_libraries(phone-route-test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+if(MSVC)
+  target_compile_options(phone-route-test PRIVATE /utf-8 /bigobj)
+endif()
+foreach(boundary IN ITEMS mounts mount-timeout reads negative budget changed cancelled waiters stale exception)
+  add_test(NAME phone-route-${boundary} COMMAND phone-route-test ${boundary})
+  set_tests_properties(phone-route-${boundary} PROPERTIES TIMEOUT 15)
+endforeach()

@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <linux/fs.h>
 #include <ifaddrs.h>
 #include <map>
 #include <chrono>
@@ -42,6 +43,7 @@
 #include <netinet/in.h>
 #include <string>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -341,6 +343,19 @@ bool read_authority_file(const std::filesystem::path& path, std::string& id, boo
     return true;
 }
 
+int publish_authority(const std::filesystem::path& staged, const std::filesystem::path& target)
+{
+    // Modern Android denies hard links in app-private storage. The syscall
+    // predates Bionic's API 30 wrapper; the app still supports API 24.
+    if (syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) == 0)
+        return 0;
+    if (errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL)
+        return errno;
+    // Older systems retain create-only publication; a plain rename could
+    // overwrite an identity. The caller removes the staged name under lock.
+    return link(staged.c_str(), target.c_str()) == 0 ? 0 : errno;
+}
+
 std::string load_or_create_authority(const std::string& profile, std::string& err)
 {
     std::lock_guard<std::mutex> lock(authority_mu());
@@ -383,14 +398,14 @@ std::string load_or_create_authority(const std::string& profile, std::string& er
         err = "could not store this phone's vfs name";
         return {};
     }
-    if (link(tmp.string().c_str(), path.string().c_str()) != 0) {
-        std::filesystem::remove(tmp, ec);
-        if (errno == EEXIST && read_authority_file(path, existing, missing, err) && !missing)
+    const int publish_error = publish_authority(tmp, path);
+    std::filesystem::remove(tmp, ec);
+    if (publish_error != 0) {
+        if (publish_error == EEXIST && read_authority_file(path, existing, missing, err) && !missing)
             return existing;
         err = "could not store this phone's vfs name";
         return {};
     }
-    std::filesystem::remove(tmp, ec);
     const int dirfd = open(dir.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd >= 0) {
         fsync_retry(dirfd);

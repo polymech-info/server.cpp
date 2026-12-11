@@ -199,6 +199,7 @@ public:
             return caps;
         }
         caps.write = true;
+        caps.writes = pm::vfs::conditional_peer_upload;
         caps.mkdir = true;
         caps.touch = true;
         caps.remove = true;
@@ -497,72 +498,40 @@ public:
             out.error = pm::vfs::Error::make("ECANCELED", "cancelled");
             return out;
         }
-        const bool match = opts.if_size.has_value() && opts.if_mtime_ms.has_value();
-        if ((opts.if_size.has_value()) != (opts.if_mtime_ms.has_value())) {
-            out.error = pm::vfs::Error::make("EINVAL", "if_size and if_mtime must both be set");
-            return out;
-        }
-        if (opts.exclusive && match) {
-            out.error = pm::vfs::Error::make("EINVAL", "exclusive create cannot use if_size/if_mtime");
-            return out;
-        }
-        // Drive Flush→commit: stream the local stage (supports >8 MiB + conditional replace).
-        if (!opts.stage_path.empty()) {
-            if (opts.overwrite && !opts.exclusive && !match) {
-                out.error = pm::vfs::Error::make(
-                    "EACCES", "phone overwrite requires if_size+if_mtime");
-                return out;
-            }
+        const auto policy = pm::vfs::resolve_write(opts, capabilities(loc).writes);
+        if (const auto* error = std::get_if<pm::vfs::Error>(&policy))
+            return {*error, {}};
+        const auto& guard = std::get<pm::vfs::CommitGuard>(policy);
+        const bool create = guard.condition == pm::vfs::CommitCondition::MustNotExist;
+        const auto write_stage = [&](const std::filesystem::path& stage) {
             return from_phone_op(pm::vfs::phone::write_file(
-                loc.authority, loc.path, std::filesystem::path(opts.stage_path), {}, {}, 0,
-                opts.exclusive, match, match ? *opts.if_size : 0,
-                match ? *opts.if_mtime_ms : 0, opts.operation_id));
-        }
+                loc.authority, loc.path, stage, {}, {}, 0, create, !create,
+                guard.size, guard.mtime_ms, opts.operation_id));
+        };
+        if (!opts.stage_path.empty())
+            return write_stage(std::filesystem::path(opts.stage_path));
         if (bytes.size() > pm::vfs::phone::k_max_write_memory) {
             out.error = pm::vfs::Error::make("EFBIG", "Phone in-memory write is larger than 8 MiB.");
             return out;
         }
-        if (!opts.overwrite && !opts.exclusive) {
-            // Default: refuse clobber when the peer already has the path.
-            const auto st = pm::vfs::phone::stat(loc.authority, loc.path);
-            if (st.ok && st.exists) {
-                out.error = pm::vfs::Error::make("EEXIST", "phone path already exists");
-                return out;
-            }
-        }
-        if (opts.overwrite && !opts.exclusive && !match) {
-            out.error = pm::vfs::Error::make("EACCES", "phone overwrite requires if_size+if_mtime");
+        // write_bytes sends create=1. A preliminary stat would mask ledger
+        // replay (the file now exists) and cannot protect against races.
+        if (create)
+            return from_phone_op(pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(),
+                                                             bytes.size(), opts.operation_id));
+
+        pm::vfs::MaterializedFile staging;
+        staging.path = make_staging(out.error);
+        if (out.error)
             return out;
-        }
-        // Small in-memory path — still honors create-only; conditional via write_file temp.
-        if (opts.exclusive || match) {
-            pm::vfs::Error stage_err;
-            const auto staging = make_staging(stage_err);
-            if (stage_err || staging.empty()) {
-                out.error = stage_err ? stage_err
-                                      : pm::vfs::Error::make("EIO", "could not stage write");
-                return out;
-            }
-            {
-                std::ofstream outf(staging, std::ios::binary | std::ios::trunc);
-                if (!outf) {
-                    std::error_code ec;
-                    std::filesystem::remove(staging, ec);
-                    out.error = pm::vfs::Error::make("EIO", "could not write stage");
-                    return out;
-                }
-                if (!bytes.empty())
-                    outf.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-            }
-            auto committed = from_phone_op(pm::vfs::phone::write_file(
-                loc.authority, loc.path, staging, {}, {}, 0, opts.exclusive, match,
-                match ? *opts.if_size : 0, match ? *opts.if_mtime_ms : 0, opts.operation_id));
-            std::error_code ec;
-            std::filesystem::remove(staging, ec);
-            return committed;
-        }
-        return from_phone_op(pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(),
-                                                         bytes.size(), opts.operation_id));
+        staging.ephemeral = true;
+        std::ofstream file(staging.path, std::ios::binary | std::ios::trunc);
+        if (!bytes.empty())
+            file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        if (!file)
+            return {pm::vfs::Error::make("EIO", "could not write stage"), {}};
+        return write_stage(staging.path);
     }
 
     [[nodiscard]] pm::vfs::OpResult mkdir(const pm::vfs::Location& loc,
