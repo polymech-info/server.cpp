@@ -516,7 +516,7 @@ public:
             return from_phone_op(pm::vfs::phone::write_file(
                 loc.authority, loc.path, std::filesystem::path(opts.stage_path), {}, {}, 0,
                 opts.exclusive, match, match ? *opts.if_size : 0,
-                match ? *opts.if_mtime_ms : 0));
+                match ? *opts.if_mtime_ms : 0, opts.operation_id));
         }
         if (bytes.size() > pm::vfs::phone::k_max_write_memory) {
             out.error = pm::vfs::Error::make("EFBIG", "Phone in-memory write is larger than 8 MiB.");
@@ -556,13 +556,13 @@ public:
             }
             auto committed = from_phone_op(pm::vfs::phone::write_file(
                 loc.authority, loc.path, staging, {}, {}, 0, opts.exclusive, match,
-                match ? *opts.if_size : 0, match ? *opts.if_mtime_ms : 0));
+                match ? *opts.if_size : 0, match ? *opts.if_mtime_ms : 0, opts.operation_id));
             std::error_code ec;
             std::filesystem::remove(staging, ec);
             return committed;
         }
-        return from_phone_op(
-            pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(), bytes.size()));
+        return from_phone_op(pm::vfs::phone::write_bytes(loc.authority, loc.path, bytes.data(),
+                                                         bytes.size(), opts.operation_id));
     }
 
     [[nodiscard]] pm::vfs::OpResult mkdir(const pm::vfs::Location& loc,

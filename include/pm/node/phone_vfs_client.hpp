@@ -181,6 +181,8 @@ struct StatResult {
     bool exists = false;
     bool is_dir = false;
     std::uint64_t size = 0;
+    /// True when the phone sent a valid size (zero with this false is unknown).
+    bool size_known = false;
     /// Milliseconds since Unix epoch. Same clock as a list entry.
     std::int64_t mtime_ms = 0;
     bool mtime_known = false;
@@ -345,11 +347,11 @@ struct NetBufferResult {
     std::string err;
 };
 
-[[nodiscard]] inline NetBufferResult net_request(const Peer& peer, std::string_view base,
-                                                   const std::string& path, const std::string& token,
-                                                   long timeout_ms, long connect_timeout_ms,
-                                                   const std::string& method = "GET",
-                                                   std::string body = {}, const char* content_type = nullptr)
+[[nodiscard]] inline NetBufferResult net_request(
+    const Peer& peer, std::string_view base, const std::string& path, const std::string& token,
+    long timeout_ms, long connect_timeout_ms, const std::string& method = "GET",
+    std::string body = {}, const char* content_type = nullptr,
+    const pm::commons::net::CancelCheck& cancel = {})
 {
     pm::commons::net::Request req;
     req.method = method;
@@ -358,6 +360,7 @@ struct NetBufferResult {
     req.spki_sha256_hex = peer.tls_fp;
     req.timeout_ms = timeout_ms;
     req.connect_timeout_ms = connect_timeout_ms;
+    req.cancel = cancel;
     if (!body.empty()) {
         req.body = std::move(body);
         if (content_type)
@@ -375,13 +378,19 @@ struct NetBufferResult {
 }
 
 inline constexpr auto k_lan_probe_cooldown = std::chrono::seconds(30);
+inline constexpr auto k_route_discovery_budget = std::chrono::seconds(5);
+inline constexpr auto k_negative_route_ttl = std::chrono::seconds(6);
 inline constexpr long k_probe_timeout_sec = 2;
 
 struct RouteState {
     std::string active_url;
     std::uint64_t generation = 0;
     std::chrono::steady_clock::time_point next_lan_probe{};
+    /// After a failed discovery, callers fail immediately until this time.
+    std::chrono::steady_clock::time_point retry_after{};
     bool resolving = false;
+    bool last_refused = false;
+    std::string last_err;
 };
 
 inline std::mutex& route_mutex()
@@ -483,8 +492,11 @@ inline bool probe_url(const Peer& peer, const std::string& candidate, long& http
 }
 
 /// Resolve a pinned origin for @p peer. Keeps a working Tailscale/CGNAT route
-/// when LAN is announced but unreachable; retries LAN on a cooldown.
-inline bool route_for(const Peer& peer, std::string& url, std::string& err, bool* refused_out = nullptr)
+/// when LAN is announced but unreachable (no synchronous LAN preference probes
+/// on the request path). Failed discovery is shared via a short negative cache.
+inline bool route_for(const Peer& peer, std::string& url, std::string& err,
+                      bool* refused_out = nullptr,
+                      const pm::commons::net::CancelCheck& cancel = {})
 {
     if (!pin_ok(peer.tls_fp)) {
         err = "This phone has no certificate pin.";
@@ -496,65 +508,79 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err, bool
             *refused_out = true;
         return false;
     }
+    if (cancel && cancel()) {
+        err = "cancelled";
+        return false;
+    }
 
-    const bool have_lan = std::any_of(peer.urls.begin(), peer.urls.end(), url_looks_lan);
+    const auto deadline = std::chrono::steady_clock::now() + k_route_discovery_budget;
     std::unique_lock lock(route_mutex());
 
     {
         RouteState* st = &routes()[peer.id];
         if (!st->active_url.empty() && announced(peer, st->active_url)) {
-            const auto now = std::chrono::steady_clock::now();
-            const bool reconsider_lan =
-                have_lan && !url_looks_lan(st->active_url) && now >= st->next_lan_probe;
-            if (!reconsider_lan) {
-                url = st->active_url;
-                return true;
-            }
-            // Keep active; probe LAN without dropping it.
-            lock.unlock();
-            std::string lan_hit;
-            for (const auto& candidate : peer.urls) {
-                if (!url_looks_lan(candidate))
-                    continue;
-                long http = 0;
-                std::string probe_err;
-                bool one_refused = false;
-                if (probe_url(peer, candidate, http, one_refused, probe_err)) {
-                    lan_hit = candidate;
-                    break;
-                }
-            }
-            lock.lock();
-            st = &routes()[peer.id];
-            if (!lan_hit.empty()) {
-                st->active_url = std::move(lan_hit);
-                ++st->generation;
-                st->next_lan_probe = {};
-                url = st->active_url;
-                route_cv().notify_all();
-                return true;
-            }
-            st->next_lan_probe = std::chrono::steady_clock::now() + k_lan_probe_cooldown;
-            if (!st->active_url.empty() && announced(peer, st->active_url)) {
-                url = st->active_url;
-                return true;
-            }
-            // Active was revoked while we probed — fall through to discovery.
+            // Serve the working route. Do not block the caller probing LAN.
+            url = st->active_url;
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (st->active_url.empty() && now < st->retry_after) {
+            err = st->last_err.empty() ? "The phone is not reachable. Open Tanit on the phone."
+                                       : st->last_err;
+            if (refused_out)
+                *refused_out = st->last_refused;
+            return false;
         }
     }
 
     for (;;) {
+        if (cancel && cancel()) {
+            err = "cancelled";
+            return false;
+        }
         RouteState* st = &routes()[peer.id];
         if (!st->active_url.empty() && announced(peer, st->active_url)) {
             url = st->active_url;
             return true;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (st->active_url.empty() && now < st->retry_after) {
+            err = st->last_err.empty() ? "The phone is not reachable. Open Tanit on the phone."
+                                       : st->last_err;
+            if (refused_out)
+                *refused_out = st->last_refused;
+            return false;
+        }
         if (!st->resolving)
             break;
-        route_cv().wait(lock);
+        if (route_cv().wait_until(lock, deadline) == std::cv_status::timeout) {
+            err = "route discovery timed out";
+            return false;
+        }
     }
-    routes()[peer.id].resolving = true;
+
+    RouteState& leader = routes()[peer.id];
+    leader.resolving = true;
+    ++leader.generation; // claim — invalidated caches must not match this gen
+    const std::uint64_t started_gen = leader.generation;
+    const std::string peer_id = peer.id;
     lock.unlock();
+
+    struct ResolvingDone {
+        std::string id;
+        bool release = true;
+        ~ResolvingDone()
+        {
+            if (!release)
+                return;
+            std::lock_guard<std::mutex> g(route_mutex());
+            const auto hit = routes().find(id);
+            if (hit == routes().end())
+                return;
+            hit->second.resolving = false;
+            route_cv().notify_all();
+        }
+    } resolving_done{peer_id};
 
     std::vector<std::string> ordered = peer.urls;
     std::stable_sort(ordered.begin(), ordered.end(), [](const std::string& a, const std::string& b) {
@@ -563,6 +589,14 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err, bool
     bool refused = false;
     std::string found;
     for (const auto& candidate : ordered) {
+        if (cancel && cancel()) {
+            err = "cancelled";
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            err = "route discovery timed out";
+            break;
+        }
         if (candidate.rfind("https://", 0) != 0)
             continue;
         long http = 0;
@@ -577,21 +611,40 @@ inline bool route_for(const Peer& peer, std::string& url, std::string& err, bool
     }
 
     lock.lock();
-    RouteState& st = routes()[peer.id];
+    const auto hit = routes().find(peer_id);
+    if (hit == routes().end() || hit->second.generation != started_gen) {
+        // Pairing / route was invalidated while probing — do not resurrect.
+        resolving_done.release = false;
+        if (hit != routes().end()) {
+            hit->second.resolving = false;
+            route_cv().notify_all();
+        }
+        err = "phone route invalidated during discovery";
+        return false;
+    }
+    RouteState& st = hit->second;
     st.resolving = false;
+    resolving_done.release = false;
     if (!found.empty()) {
         st.active_url = std::move(found);
-        ++st.generation;
         st.next_lan_probe = {};
+        st.retry_after = {};
+        st.last_err.clear();
+        st.last_refused = false;
         url = st.active_url;
         route_cv().notify_all();
         return true;
     }
-    route_cv().notify_all();
+    st.retry_after = std::chrono::steady_clock::now() + k_negative_route_ttl;
+    st.last_refused = refused;
     if (refused)
-        err = "The phone does not allow this computer on this network.";
+        st.last_err = "The phone does not allow this computer on this network.";
+    else if (err.empty())
+        st.last_err = "The phone is not reachable. Open Tanit on the phone.";
     else
-        err = "The phone is not reachable. Open Tanit on the phone.";
+        st.last_err = err;
+    err = st.last_err;
+    route_cv().notify_all();
     if (refused_out)
         *refused_out = refused;
     return false;
@@ -680,10 +733,16 @@ inline bool transport_failed(bool got, long http, std::string_view err) noexcept
 /// the permission is off, or this network is not granted. An unreachable
 /// phone leaves it false.
 inline bool get_path(std::string_view device, const std::string& path, long& http, std::string& body,
-                     std::string& err, bool* refused = nullptr)
+                     std::string& err, bool* refused = nullptr,
+                     const pm::commons::net::CancelCheck& cancel = {},
+                     long timeout_ms = 20'000L, long connect_timeout_ms = 8'000L)
 {
     if (refused)
         *refused = false;
+    if (cancel && cancel()) {
+        err = "cancelled";
+        return false;
+    }
     const auto peer = find_peer(device);
     if (!peer) {
         err = "This phone is not sharing its folders with this computer.";
@@ -695,10 +754,11 @@ inline bool get_path(std::string_view device, const std::string& path, long& htt
     }
     const std::string token = peer->token;
     std::string base;
-    if (!route_for(*peer, base, err, refused))
+    if (!route_for(*peer, base, err, refused, cancel))
         return false;
     const auto net =
-        net_request(*peer, base, path, token, 20'000L, 8'000L);
+        net_request(*peer, base, path, token, timeout_ms, connect_timeout_ms, "GET", {}, nullptr,
+                    cancel);
     const bool got = net.got;
     http = net.http;
     body = net.body;
@@ -755,7 +815,8 @@ inline bool post_json(std::string_view device, const std::string& path, const st
 }
 
 inline bool put_bytes(std::string_view device, const std::string& path, const void* data, std::size_t size,
-                      long& http, std::string& body, std::string& err)
+                      long& http, std::string& body, std::string& err,
+                      std::string_view operation_id = {})
 {
     const auto peer = find_peer(device);
     if (!peer) {
@@ -777,6 +838,8 @@ inline bool put_bytes(std::string_view device, const std::string& path, const vo
     req.spki_sha256_hex = peer->tls_fp;
     req.timeout_ms = 60'000L;
     req.connect_timeout_ms = 30'000L;
+    if (!operation_id.empty())
+        req.headers.push_back({"X-Tanit-Op", std::string(operation_id)});
     if (size != 0 && data != nullptr)
         req.body.assign(static_cast<const char*>(data), size);
     const auto resp = pm::commons::net::request(req);
@@ -796,7 +859,7 @@ inline bool put_bytes(std::string_view device, const std::string& path, const vo
 inline bool put_file(std::string_view device, const std::string& path, const std::filesystem::path& src,
                      std::uint64_t known_size, const pm::commons::net::Progress& on_progress,
                      const pm::commons::net::CancelCheck& cancel, long& http, std::string& body,
-                     std::string& err)
+                     std::string& err, std::string_view operation_id = {})
 {
     const auto peer = find_peer(device);
     if (!peer) {
@@ -809,7 +872,7 @@ inline bool put_file(std::string_view device, const std::string& path, const std
     }
     const std::string token = peer->token;
     std::string base;
-    if (!route_for(*peer, base, err))
+    if (!route_for(*peer, base, err, nullptr, cancel))
         return false;
     pm::commons::net::Request req;
     req.method = "PUT";
@@ -819,6 +882,8 @@ inline bool put_file(std::string_view device, const std::string& path, const std
     req.timeout_ms = 0;
     req.connect_timeout_ms = 5'000L;
     req.cancel = cancel;
+    if (!operation_id.empty())
+        req.headers.push_back({"X-Tanit-Op", std::string(operation_id)});
     pm::commons::net::UploadOptions up;
     up.on_progress = on_progress;
     up.known_size = known_size;
@@ -892,12 +957,18 @@ struct GrantResult {
     return out;
 }
 
-[[nodiscard]] inline MountsResult mounts(std::string_view device)
+[[nodiscard]] inline MountsResult mounts(std::string_view device,
+                                         const pm::commons::net::CancelCheck& cancel = {})
 {
     MountsResult out;
     long http = 0;
     std::string body;
-    if (!detail::get_path(device, "/v1/vfs/mounts", http, body, out.err, &out.refused)) {
+    // Reconnect dials use a hard cancel + shorter timeouts so a dead peer
+    // cannot pin the background worker for the full 20s GET budget.
+    const long timeout_ms = cancel ? 8'000L : 20'000L;
+    const long connect_ms = cancel ? 3'000L : 8'000L;
+    if (!detail::get_path(device, "/v1/vfs/mounts", http, body, out.err, &out.refused, cancel,
+                          timeout_ms, connect_ms)) {
         logger::info(std::string("[phone-vfs] mounts failed ") + std::string(device) + " err="
                      + (out.err.empty() ? "unreachable" : out.err));
         return out;
@@ -914,9 +985,12 @@ struct GrantResult {
             out.err = "The phone sent no mount list.";
             return out;
         }
+        std::size_t rejected = 0;
         for (const auto& row : json["mounts"]) {
-            if (!row.is_object())
+            if (!row.is_object()) {
+                ++rejected;
                 continue;
+            }
             Mount mount;
             mount.name = detail::json_string(row, "name");
             mount.label = detail::json_string(row, "label");
@@ -925,10 +999,17 @@ struct GrantResult {
             mount.host = detail::json_string(row, "host");
             mount.uri = detail::json_string(row, "uri");
             mount.can = client_can(row.contains("can") ? row["can"] : nlohmann::json());
-            // A phone answers for its own folders only.
-            if (mount.name.empty() || !path_components_ok(mount.name) || mount.host != device)
+            // Mount id is a single path component; phone answers for its own folders only.
+            if (mount.name.empty() || !detail::entry_name_ok(mount.name) || mount.host != device) {
+                ++rejected;
                 continue;
+            }
             out.mounts.push_back(std::move(mount));
+        }
+        if (rejected != 0) {
+            out.err = "The phone sent a malformed mount list.";
+            out.mounts.clear();
+            return out;
         }
         out.ok = true;
         logger::debug(std::string("[phone-vfs] mounts ") + std::string(device) + " n="
@@ -992,28 +1073,44 @@ struct GrantResult {
             out.err = "The phone sent no directory entries.";
             return out;
         }
+        std::size_t rejected = 0;
         for (const auto& row : json["entries"]) {
-            if (!row.is_object())
+            if (!row.is_object()) {
+                ++rejected;
                 continue;
+            }
             Entry entry;
             entry.name = detail::json_string(row, "name");
-            if (!detail::entry_name_ok(entry.name))
+            if (!detail::entry_name_ok(entry.name)) {
+                ++rejected;
                 continue;
+            }
             entry.is_dir = detail::json_string(row, "type") == "dir";
             if (row.contains("size") && !row["size"].is_null()) {
                 if (const auto size = detail::json_uint64(row, "size")) {
                     entry.size = *size;
                     entry.size_known = true;
+                } else {
+                    ++rejected;
+                    continue;
                 }
             }
             if (row.contains("mtime") && !row["mtime"].is_null()) {
                 if (const auto mtime = detail::json_int64(row, "mtime")) {
                     entry.mtime_ms = *mtime;
                     entry.mtime_known = true;
+                } else {
+                    ++rejected;
+                    continue;
                 }
             }
             entry.mime = detail::json_string(row, "mime");
             out.entries.push_back(std::move(entry));
+        }
+        if (rejected != 0) {
+            out.err = "The phone sent a malformed directory listing.";
+            out.entries.clear();
+            return out;
         }
         out.ok = true;
         logger::debug(std::string("[phone-vfs] list ") + std::string(device) + "/"
@@ -1064,14 +1161,23 @@ struct GrantResult {
         out.ok = true;
         out.exists = true;
         out.is_dir = type == "dir";
-        if (const auto size = detail::json_uint64(node, "size"))
+        if (const auto size = detail::json_uint64(node, "size")) {
             out.size = *size;
+            out.size_known = true;
+        }
         if (node.contains("mtime") && node["mtime"].is_number() && !node["mtime"].is_null()) {
             std::int64_t ms = 0;
-            if (node["mtime"].is_number_unsigned())
-                ms = static_cast<std::int64_t>(node["mtime"].get<std::uint64_t>());
-            else if (node["mtime"].is_number_integer())
+            if (node["mtime"].is_number_unsigned()) {
+                const auto u = node["mtime"].get<std::uint64_t>();
+                if (u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                    out.ok = false;
+                    out.err = "The phone sent an invalid mtime.";
+                    return out;
+                }
+                ms = static_cast<std::int64_t>(u);
+            } else if (node["mtime"].is_number_integer()) {
                 ms = node["mtime"].get<std::int64_t>();
+            }
             if (ms > 0) {
                 out.mtime_ms = ms;
                 out.mtime_known = true;
@@ -1193,16 +1299,21 @@ struct DiskResult {
         return out;
     }
     std::string base;
-    if (!detail::route_for(*peer, base, out.err))
+    if (!detail::route_for(*peer, base, out.err, nullptr, cancel))
         return out;
+    if (end - start == std::numeric_limits<std::uint64_t>::max()) {
+        out.err = "byte range overflow";
+        return out;
+    }
     const std::uint64_t want = end - start + 1;
+    const std::string token = peer->token;
     std::string path = "/v1/vfs/read";
     path = detail::append_query_param(path, "mount", mount);
     path = detail::append_query_param(path, "path", rel);
     pm::commons::net::Request req;
     req.method = "GET";
     req.url = detail::join_origin_path(base, path);
-    req.bearer = peer->token;
+    req.bearer = token;
     req.spki_sha256_hex = peer->tls_fp;
     // Bound idle/total wait so Explorer/drive attr storms cannot hang forever
     // on a wedged peer (large desktop copies still use read_to_file).
@@ -1211,9 +1322,11 @@ struct DiskResult {
     req.max_bytes = want;
     req.cancel = std::move(cancel);
 
+    std::optional<std::uint64_t> declared_total;
+    std::optional<std::uint64_t> declared_end;
     pm::commons::net::StreamOptions opts;
     opts.range = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
-    opts.on_headers = [start, end, want](
+    opts.on_headers = [start, end, want, &declared_total, &declared_end](
                           long status,
                           const std::string& /*ctype*/,
                           std::uint64_t content_length,
@@ -1221,24 +1334,37 @@ struct DiskResult {
         if (status != 206 && !(status == 200 && start == 0))
             return false;
         if (status == 206) {
-            // Minimal Content-Range check: "bytes START-..."
+            // Content-Range: bytes START-END/TOTAL  or  bytes START-END/*
             if (content_range.rfind("bytes ", 0) != 0)
                 return false;
             const auto dash = content_range.find('-');
-            if (dash == std::string::npos)
+            const auto slash = content_range.find('/');
+            if (dash == std::string::npos || slash == std::string::npos || slash <= dash)
                 return false;
             try {
-                const auto got_start =
-                    std::stoull(content_range.substr(6, dash - 6));
-                if (got_start != start)
+                const auto got_start = std::stoull(content_range.substr(6, dash - 6));
+                const auto got_end = std::stoull(content_range.substr(dash + 1, slash - dash - 1));
+                if (got_start != start || got_end < got_start)
+                    return false;
+                if (got_end > end)
+                    return false;
+                declared_end = got_end;
+                const auto total_s = content_range.substr(slash + 1);
+                if (total_s != "*") {
+                    const auto total = std::stoull(total_s);
+                    declared_total = total;
+                    if (got_end >= total)
+                        return false;
+                }
+                const std::uint64_t span = got_end - got_start + 1;
+                if (content_length > 0 && content_length != span)
                     return false;
             } catch (...) {
                 return false;
             }
-            (void)end;
-        }
-        if (content_length > 0 && content_length != want)
+        } else if (content_length > 0 && content_length > want) {
             return false;
+        }
         return true;
     };
     opts.on_body = [&out, want](const char* data, std::size_t n) {
@@ -1252,8 +1378,34 @@ struct DiskResult {
     if (!resp.ok || (resp.status != 206 && !(resp.status == 200 && start == 0))) {
         out.err = resp.error.empty() ? "phone range read failed" : resp.error;
         out.body.clear();
+        if (!resp.ok && resp.status == 0 && resp.error.rfind("curl_easy_perform:", 0) == 0)
+            detail::forget_route_if(peer->id, base);
+        else if (resp.status == 401)
+            detail::drop_token_if_matches(peer->id, token);
         return out;
     }
+    if (declared_end) {
+        const std::uint64_t expect = *declared_end - start + 1;
+        if (out.body.size() != expect) {
+            out.err = "phone range body length mismatch";
+            out.body.clear();
+            out.ok = false;
+            return out;
+        }
+    } else if (resp.status == 200) {
+        // Full-body 200 for a prefix window must not exceed the request.
+        if (out.body.size() > want) {
+            out.err = "phone range body too large";
+            out.body.clear();
+            return out;
+        }
+    } else if (out.body.size() != want) {
+        // EOF-clamped 206 should have set declared_end; otherwise require exact want.
+        out.err = "phone range body length mismatch";
+        out.body.clear();
+        return out;
+    }
+    (void)declared_total;
     out.ok = true;
     return out;
 }
@@ -1282,7 +1434,7 @@ struct DiskResult {
     }
     const std::string token = peer->token;
     std::string base;
-    if (!detail::route_for(*peer, base, out.err))
+    if (!detail::route_for(*peer, base, out.err, nullptr, options.cancel))
         return out;
     std::string path = "/v1/vfs/read";
     path = detail::append_query_param(path, "mount", mount);
@@ -1296,18 +1448,24 @@ struct DiskResult {
     req.connect_timeout_ms = 5'000L;
     req.max_bytes = k_max_read;
     req.cancel = std::move(options.cancel);
+    // Never open @p dest until the transfer succeeds — request_to_file truncates.
+    auto stage = dest;
+    stage += "."
+        + std::to_string(static_cast<unsigned long long>(
+              std::chrono::steady_clock::now().time_since_epoch().count()))
+        + ".tanit-download";
     pm::commons::net::FileOptions file_opts;
     if (options.expected_size)
         file_opts.expected_size = *options.expected_size;
     file_opts.on_progress = std::move(options.on_progress);
     logger::debug(std::string("[phone-vfs] GET-FILE ") + req.url);
-    const auto resp = pm::commons::net::request_to_file(req, dest, std::move(file_opts));
+    const auto resp = pm::commons::net::request_to_file(req, stage, std::move(file_opts));
     const long http = resp.status;
     const bool transport_ok = resp.ok;
     const bool http_ok = transport_ok && http >= 200 && http < 300;
+    std::error_code remove_ec;
     if (!http_ok) {
-        std::error_code remove_ec;
-        std::filesystem::remove(dest, remove_ec);
+        std::filesystem::remove(stage, remove_ec);
         // Only transport failures clear the route. Cancel, HTTP refusals, size
         // caps and local I/O leave a working address alone.
         if (!transport_ok && http == 0 && resp.error.rfind("curl_easy_perform:", 0) == 0)
@@ -1315,7 +1473,6 @@ struct DiskResult {
         if (http == 401)
             detail::drop_token_if_matches(peer->id, token);
         if (http == 401 || http == 403) {
-            // Refusal body was discarded by the file sink; use the status text.
             out.err = detail::refusal_text(std::string(device), {}, http);
         } else {
             out.err = resp.error.empty() ? "phone read failed" : resp.error;
@@ -1323,6 +1480,43 @@ struct DiskResult {
         logger::info(std::string("[phone-vfs] GET-FILE failed http=") + std::to_string(http)
                      + " err=" + out.err);
         return out;
+    }
+    std::error_code ec;
+    const auto dest_status = std::filesystem::symlink_status(dest, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        std::filesystem::remove(stage, remove_ec);
+        out.err = "could not publish downloaded file";
+        return out;
+    }
+    if (!std::filesystem::exists(dest_status)) {
+        std::filesystem::rename(stage, dest, ec);
+        if (ec) {
+            std::filesystem::remove(stage, remove_ec);
+            out.err = "could not publish downloaded file";
+            return out;
+        }
+    } else {
+        // Replace without truncating dest first: park the old file, then publish.
+        auto parked = dest;
+        parked += "."
+            + std::to_string(static_cast<unsigned long long>(
+                  std::chrono::steady_clock::now().time_since_epoch().count()))
+            + ".tanit-prev";
+        std::filesystem::rename(dest, parked, ec);
+        if (ec) {
+            std::filesystem::remove(stage, remove_ec);
+            out.err = "could not publish downloaded file";
+            return out;
+        }
+        std::filesystem::rename(stage, dest, ec);
+        if (ec) {
+            std::error_code restore_ec;
+            std::filesystem::rename(parked, dest, restore_ec);
+            std::filesystem::remove(stage, remove_ec);
+            out.err = "could not publish downloaded file";
+            return out;
+        }
+        std::filesystem::remove(parked, remove_ec);
     }
     out.ok = true;
     std::error_code size_ec;
@@ -1356,8 +1550,10 @@ struct DiskResult {
     return out;
 }
 
+/// In-memory create-only write. Conditional replace must use @ref write_file.
 [[nodiscard]] inline OpResult write_bytes(std::string_view device, std::string_view browse_path,
-                                          const void* data, std::size_t size)
+                                          const void* data, std::size_t size,
+                                          std::string_view operation_id = {})
 {
     OpResult out;
     std::string mount;
@@ -1377,9 +1573,10 @@ struct DiskResult {
     std::string path = "/v1/vfs/write";
     path = detail::append_query_param(path, "mount", mount);
     path = detail::append_query_param(path, "path", rel);
+    path = detail::append_query_param(path, "create", "1");
     long http = 0;
     std::string response;
-    if (!detail::put_bytes(device, path, data, size, http, response, out.err))
+    if (!detail::put_bytes(device, path, data, size, http, response, out.err, operation_id))
         return out;
     if (http < 200 || http >= 300) {
         out.err = detail::refusal_text(std::string(device), response, http);
@@ -1390,17 +1587,23 @@ struct DiskResult {
 }
 
 /// Stream a local file to the phone (no full-file RAM buffer). Cap @ref k_max_write.
+/// Requires create_only xor match_dest — the phone rejects unconditional writes.
 [[nodiscard]] inline OpResult write_file(
     std::string_view device, std::string_view browse_path, const std::filesystem::path& local_path,
     pm::commons::net::Progress on_progress = {}, pm::commons::net::CancelCheck cancel = {},
     std::int64_t mtime_ms = 0, bool create_only = false,
-    bool match_dest = false, std::uint64_t expect_size = 0, std::int64_t expect_mtime_ms = 0)
+    bool match_dest = false, std::uint64_t expect_size = 0, std::int64_t expect_mtime_ms = 0,
+    std::string_view operation_id = {})
 {
     OpResult out;
     std::string mount;
     std::string rel;
     if (!split(device, browse_path, mount, rel) || rel.empty()) {
         out.err = "Phone write needs a file inside a shared folder.";
+        return out;
+    }
+    if (create_only == match_dest) {
+        out.err = "write requires create_only or match_dest (not both)";
         return out;
     }
     std::error_code ec;
@@ -1426,7 +1629,8 @@ struct DiskResult {
     }
     long http = 0;
     std::string response;
-    if (!detail::put_file(device, path, local_path, size, on_progress, cancel, http, response, out.err))
+    if (!detail::put_file(device, path, local_path, size, on_progress, cancel, http, response, out.err,
+                          operation_id))
         return out;
     out.http = http;
     if (http < 200 || http >= 300) {
@@ -1637,6 +1841,15 @@ inline void forget_revoked_device(std::string_view id)
 {
     detail::ensure_dial_book();
     pm::node::forget_revoked_device(id);
+}
+
+/// Drop the pinned HTTPS origin for @p device so the next dial re-probes
+/// announced URLs with the short /health timeout instead of hanging on a
+/// stale active route (full GET timeout). Used when a letter marks the phone
+/// offline after transport failure.
+inline void forget_route(std::string_view device)
+{
+    detail::forget_route(std::string(device));
 }
 
 inline bool forget_peer(std::string_view authority, std::string& err)
