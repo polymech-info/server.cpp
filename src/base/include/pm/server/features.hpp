@@ -109,6 +109,7 @@ inline RouteGrant route_grant(std::string_view path)
     if (path == "/v1/lan/pair/begin" || path == "/v1/lan/devices"
         || path == "/v1/lan/devices/revoke" || path == "/v1/host-tool-providers"
         || path == "/v1/browser/page-model/rank"
+        || path == "/v1/chat/account" || path == "/v1/chat/credit"
         || path == "/v1/chat/typeahead-presets" || path == "/v1/chat/search-names")
         return RouteGrant::LocalAdmin;
     if (path == "/v1/models" || path == "/v1/lan/info" || path == "/v1/lan/grant")

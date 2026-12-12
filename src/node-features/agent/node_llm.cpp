@@ -1,5 +1,6 @@
 // Desktop node: models, credit, completions, each, decide, path tools.
 #include "node_internal.hpp"
+#include "core/account_balance.hpp"
 
 namespace media_cli {
 namespace node_detail {
@@ -162,7 +163,7 @@ TurnOutcome run_one_completion(const AgentServerOptions& opt,
             // The named preset owns its model. A process-level --model from the
             // previous chat (text-fast on an OpenAI preset) must not stick.
             launch_spec.model.clear();
-        } else {
+        } else if (req_model != "default") {
             launch_spec.model = req_model;
         }
     }
@@ -636,6 +637,8 @@ TurnOutcome run_one_completion(const AgentServerOptions& opt,
 
     if (!result.ok) {
         out.error = result.error.empty() ? "agent turn failed" : result.error;
+        if (out.error == "Unauthorized" || out.error == "LLM error: Unauthorized")
+            out.error += " (provider: " + prov.router + "). Check the selected chat preset and provider sign-in.";
         return out;
     }
     out.ok         = true;
@@ -761,13 +764,28 @@ void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, In
         res.set_content(models_list_json().dump(), "application/json");
     });
 
-    svr.Get("/v1/credit", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/v1/chat/account", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
         if (!require_v1_auth(req, res))
             return;
+        nlohmann::json summary;
+        std::string err;
+        const bool ok = pm_zitadel_oauth_read_summary_json(summary, err);
+        nlohmann::json data{{"read_ok", ok}};
+        for (const auto key : {"logged_in", "oauth_file_present", "access_token_expired_est"})
+            if (ok && summary.contains(key) && summary[key].is_boolean())
+                data[key] = summary[key];
+        res.status = 200;
+        res.set_content(nlohmann::json{{"ok", true}, {"data", data}}.dump(), "application/json");
+    });
+
+    const auto credit = [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
+        if (!require_v1_auth(req, res))
+            return;
+        const bool account = req.path == "/v1/chat/credit";
         // Prefer per-request Zitadel bearer (pm-pics), else process `tanit-cli login`.
         std::string token;
         std::string token_err;
-        if (req.has_header("X-Tanit-Provider-Key"))
+        if (!account && req.has_header("X-Tanit-Provider-Key"))
             token = trim_ascii(req.get_header_value("X-Tanit-Provider-Key"));
         if (token.empty()
             && (!pm_zitadel_oauth_read_access_token(token, token_err) || token.empty())) {
@@ -781,7 +799,7 @@ void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, In
         std::string api_key;
         std::string base_url;
         media::runtime_settings::merge_provider_credentials("tanit", false, api_key, base_url);
-        if (req.has_header("X-Tanit-Provider-Base-Url")) {
+        if (!account && req.has_header("X-Tanit-Provider-Base-Url")) {
             const std::string h = trim_ascii(req.get_header_value("X-Tanit-Provider-Base-Url"));
             if (!h.empty())
                 base_url = h;
@@ -801,10 +819,14 @@ void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, In
             data["max_budget"] = info.max_budget;
         else
             data["max_budget"] = nullptr;
+        if (account)
+            pm::account::add_remaining_credit(data, token);
         res.status = 200;
         res.set_content(nlohmann::json{{"ok", true}, {"data", std::move(data)}}.dump(),
                         "application/json");
-    });
+    };
+    svr.Get("/v1/credit", credit);
+    svr.Get("/v1/chat/credit", credit);
 
     svr.Post("/v1/llm/path-tools/call",
              [&opt, &gate, require_v1_auth](const httplib::Request& req, httplib::Response& res) {
