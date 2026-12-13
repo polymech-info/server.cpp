@@ -83,11 +83,14 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
     media_cli::node_detail::register_lan_routes(server, require_v1_auth, options.features);
     server.Get("/v1/models", [options](const httplib::Request& req, httplib::Response& res) {
         // The agent list while that process is up. Presets when it is down.
+        // A node with no serve key still answers: the agent checks the phone's
+        // bearer, and a stopped agent leaves the preset list.
+        const bool gate = !options.serve_api_key.empty();
         if (agent_loopback_up()) {
-            forward_agent_request(options, req, res);
+            forward_agent_request(options, req, res, gate);
             return;
         }
-        if (!media_cli::node_detail::desktop_authorize(options, req, res))
+        if (gate && !media_cli::node_detail::desktop_authorize(options, req, res))
             return;
         res.status = 200;
         res.set_content(preset_models_json().dump(), "application/json");

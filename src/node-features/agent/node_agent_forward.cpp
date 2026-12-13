@@ -338,10 +338,16 @@ bool agent_loopback_up()
 }
 
 void forward_agent_request(const pm::server::ListenOptions& options, const httplib::Request& req,
-                           httplib::Response& res)
+                           httplib::Response& res, bool gate)
 {
-    if (!media_cli::node_detail::desktop_authorize(options, req, res))
+    if (gate) {
+        if (!media_cli::node_detail::desktop_authorize(options, req, res))
+            return;
+    } else if (media_cli::node_detail::lan_hop_present(req)
+               && !media_cli::node_detail::lan_hop_ok(req)) {
+        write_error(res, 400, "invalid LAN hop", "server_error", "agent_error");
         return;
+    }
     if (req.method != "GET" && req.method != "POST" && req.method != "DELETE") {
         write_error(res, 405, "method not allowed", "invalid_request_error", "method_not_allowed");
         return;
@@ -416,7 +422,9 @@ void mount_agent_forward(httplib::Server& server, const pm::server::ListenOption
         g_features = options.features;
     }
     auto handle = [options](const httplib::Request& req, httplib::Response& res) {
-        forward_agent_request(options, req, res);
+        // A node with no serve key is still the public port. The agent checks
+        // the bearer the phone already has.
+        forward_agent_request(options, req, res, !options.serve_api_key.empty());
     };
     static constexpr std::string_view k_paths[] = {
         "/v1/chat/completions",

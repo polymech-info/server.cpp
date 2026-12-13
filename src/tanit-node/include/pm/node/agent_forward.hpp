@@ -23,8 +23,10 @@ bool agent_loopback_up();
 void mount_agent_forward(httplib::Server& server, const pm::server::ListenOptions& options);
 
 /// Forwards one allowlisted request. 404 when the agent is down.
+/// [gate] checks this node's serve key or pair token first. A node started
+/// without a serve key leaves that check to the agent.
 void forward_agent_request(const pm::server::ListenOptions& options, const httplib::Request& req,
-                           httplib::Response& res);
+                           httplib::Response& res, bool gate = true);
 
 /// Manifest for a serve key or a paired token. Empty for everyone else.
 std::optional<nlohmann::json> authenticated_service_map(const httplib::Request& req);
