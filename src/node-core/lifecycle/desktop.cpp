@@ -298,7 +298,8 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
             return nlohmann::json{{"type", "error"}, {"error", "no pairing scope is enabled"}};
         media_cli::lan::PairingTicket ticket;
         std::string err;
-        if (!lan_service->open_pairing(offered, 300, ticket, err)) {
+        const auto preferred_host = req.value("pairHost", std::string{});
+        if (!lan_service->open_pairing(offered, 300, ticket, err, preferred_host)) {
             return nlohmann::json{{"type", "error"},
                                   {"error", err.empty() ? "could not open a ticket" : err}};
         }
@@ -306,7 +307,11 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
         const media_cli::lan::PublicInfo pub = lan_service->info();
         const std::string fingerprint = ticket.fingerprint_colon.empty()
             ? ticket.fingerprint : ticket.fingerprint_colon;
+        auto addresses = nlohmann::json::array();
+        for (const auto& address : ticket.addresses)
+            addresses.push_back({{"host", address.host}, {"adapter", address.adapter}});
         return nlohmann::json{{"type", "pair"},
+                              {"addresses", std::move(addresses)},
                               {"ok", true},
                               {"uri", ticket.uri},
                               {"expires_at", ticket.expires_at},

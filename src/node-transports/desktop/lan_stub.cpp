@@ -31,7 +31,8 @@ PublicInfo Service::info() const { return {}; }
 bool Service::hop_matches(const std::string&) const { return false; }
 bool Service::proxy_peer(const std::string&) const { return false; }
 
-bool Service::open_pairing(const std::vector<std::string>&, int, PairingTicket&, std::string& err)
+bool Service::open_pairing(const std::vector<std::string>&, int, PairingTicket&, std::string& err,
+                           const std::string&)
 {
     err = k_unsupported;
     return false;

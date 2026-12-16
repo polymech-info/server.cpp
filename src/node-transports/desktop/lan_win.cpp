@@ -427,6 +427,7 @@ bool import_ticket_file(const fs::path& path, std::string& err)
 
 struct AdapterIp {
     std::string text;
+    std::string adapter;
     unsigned char bytes[4]{};
     int rank = 5;
 };
@@ -485,6 +486,7 @@ std::vector<AdapterIp> lan_ipv4()
             if (!inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)))
                 continue;
             ip.text = text;
+            ip.adapter = wide_to_utf8(friendly);
             ip.rank = ip_rank(ip.bytes);
             found.push_back(ip);
         }
@@ -1843,7 +1845,7 @@ bool Service::hop_matches(const std::string& presented) const
 }
 
 bool Service::open_pairing(const std::vector<std::string>& scopes, int ttl_sec, PairingTicket& out,
-                           std::string& err)
+                           std::string& err, const std::string& preferred_host)
 {
     err.clear();
     out = {};
@@ -1853,6 +1855,16 @@ bool Service::open_pairing(const std::vector<std::string>& scopes, int ttl_sec, 
     }
     if (scopes.empty()) {
         err = "pair scopes are empty";
+        return false;
+    }
+    // VPN adapters can appear after the listener starts. Only advertise local addresses.
+    for (const auto& ip : lan_ipv4()) {
+        if (out.addresses.empty() || out.addresses.back().host != ip.text)
+            out.addresses.push_back({ip.text, ip.adapter});
+    }
+    if (!preferred_host.empty() && std::none_of(out.addresses.begin(), out.addresses.end(),
+            [&](const auto& address) { return address.host == preferred_host; })) {
+        err = "That network address is no longer available. Open pairing again.";
         return false;
     }
     ttl_sec = std::clamp(ttl_sec, 30, 900);
@@ -1875,7 +1887,12 @@ bool Service::open_pairing(const std::vector<std::string>& scopes, int ttl_sec, 
     out.fingerprint = impl_->fingerprint;
     out.fingerprint_colon = impl_->fingerprint_colon;
     out.expires_at = iso_after(ttl_sec);
-    out.host = impl_->addresses.empty() ? impl_->mdns_host : impl_->addresses.front();
+    impl_->addresses.clear();
+    for (const auto& address : out.addresses)
+        impl_->addresses.push_back(address.host);
+    out.host = preferred_host.empty()
+        ? (out.addresses.empty() ? impl_->mdns_host : out.addresses.front().host)
+        : preferred_host;
     out.uri = "tanit://pair?v=1&host=" + url_encode(out.host) + "&port=" + std::to_string(out.port)
               + "&fp=" + impl_->fingerprint + "&secret=" + url_encode(out.secret)
               + "&name=" + url_encode(impl_->name);
@@ -2232,6 +2249,39 @@ bool Service::vfs_mount_ok(const std::string& id, std::string_view mount)
     return false;
 }
 
+std::string host_of_dial_url(const std::string& url)
+{
+    constexpr std::string_view prefix = "https://";
+    if (url.rfind("https://", 0) != 0 || url.size() < prefix.size())
+        return {};
+    std::string_view rest(url.data() + prefix.size(), url.size() - prefix.size());
+    if (rest.empty())
+        return {};
+    if (rest.front() == '[') {
+        const auto end = rest.find(']');
+        if (end == std::string_view::npos || end < 2)
+            return {};
+        return std::string(rest.substr(1, end - 1));
+    }
+    const auto slash = rest.find('/');
+    const auto colon = rest.find(':');
+    const auto host_end = (std::min)(slash, colon);
+    if (host_end == 0)
+        return {};
+    return std::string(rest.substr(0, host_end == std::string_view::npos ? rest.size() : host_end));
+}
+
+void copy_dial_hosts(const std::vector<std::string>& urls, std::vector<std::string>& out)
+{
+    out.clear();
+    for (const auto& url : urls) {
+        std::string host = host_of_dial_url(url);
+        if (host.empty() || std::find(out.begin(), out.end(), host) != out.end())
+            continue;
+        out.push_back(std::move(host));
+    }
+}
+
 std::vector<DeviceInfo> Service::devices()
 {
     std::vector<DeviceInfo> out;
@@ -2263,6 +2313,7 @@ std::vector<DeviceInfo> Service::devices()
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
+        copy_dial_hosts(d.urls, info.addresses);
         info.revoked = d.trust != pm::lan::Trust::Paired;
         out.push_back(std::move(info));
     }
@@ -2315,6 +2366,7 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
         info.revision = d.allow_peer.revision;
         info.created = d.created;
         info.last_seen = d.last_seen;
+        copy_dial_hosts(d.urls, info.addresses);
         info.revoked = d.trust != pm::lan::Trust::Paired;
         out.push_back(std::move(info));
     }
