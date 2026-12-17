@@ -1,6 +1,7 @@
 // Desktop node: models, credit, completions, each, decide, path tools.
 #include "node_internal.hpp"
 #include "core/account_balance.hpp"
+#include <ctime>
 
 namespace media_cli {
 namespace node_detail {
@@ -769,12 +770,29 @@ void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, In
             return;
         nlohmann::json summary;
         std::string err;
-        const bool ok = pm_zitadel_oauth_read_summary_json(summary, err);
+        bool ok = pm_zitadel_oauth_read_summary_json(summary, err);
+        // The extension can run against a node without a desktop frame. Only
+        // attempt due renewals here, on the HTTP worker, never in the webview.
+        if (ok && summary.value("has_refresh_token", false)) {
+            const auto refresh = summary.value("refresh_at_unix", std::int64_t{});
+            const bool due = refresh > 0 ? refresh <= std::time(nullptr) : !summary.value("logged_in", false);
+            if (due) {
+                std::string token;
+                (void)pm_zitadel_oauth_read_access_token(token, err);
+                ok = pm_zitadel_oauth_read_summary_json(summary, err);
+            }
+        }
         nlohmann::json data{{"read_ok", ok}};
         for (const auto key : {"logged_in", "oauth_file_present", "access_token_expired_est"})
             if (ok && summary.contains(key) && summary[key].is_boolean())
                 data[key] = summary[key];
+        if (ok && summary.contains("session_state") && summary["session_state"].is_string())
+            data["session_state"] = summary["session_state"];
+        for (const auto key : {"refresh_at_unix", "expires_at_unix"})
+            if (ok && summary.contains(key) && summary[key].is_number_integer())
+                data[key] = summary[key];
         res.status = 200;
+        res.set_header("Cache-Control", "no-store");
         res.set_content(nlohmann::json{{"ok", true}, {"data", data}}.dump(), "application/json");
     });
 
