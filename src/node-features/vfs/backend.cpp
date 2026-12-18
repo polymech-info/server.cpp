@@ -102,13 +102,9 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
     std::uint64_t sequential = 0;
     static constexpr std::uint64_t k_window_small = 256u * 1024u;
     static constexpr std::uint64_t k_window_large = 4u * 1024u * 1024u;
-    /// Photos / thumbs: one Range for the whole object instead of 256 KiB chips.
-    static constexpr std::uint64_t k_whole_file = 2u * 1024u * 1024u;
 
     [[nodiscard]] std::uint64_t next_window_cap(std::uint64_t prefer) const
     {
-        if (size > 0 && size <= k_whole_file)
-            return size;
         // Cover the caller's request at least; sequential copy grows to 4 MiB.
         const std::uint64_t base =
             sequential >= k_window_small ? k_window_large : k_window_small;
@@ -148,7 +144,7 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
                     (std::min)(next_window_cap(prefer), size - pos);
                 if (want == 0)
                     break;
-                const auto got = pm::vfs::phone::read_range(
+                auto got = pm::vfs::phone::read_range(
                     device, browse_path, pos, pos + want - 1, cancel);
                 if (!got.ok) {
                     err = phone_error("phone range read failed", got.err);
@@ -161,8 +157,10 @@ struct StreamingNodeRead final : pm::vfs::OpenedRead {
                 }
                 window = std::move(got.body);
                 window_base = pos;
-                if (window.empty())
-                    break;
+                if (window.empty()) {
+                    err = pm::vfs::Error::make("EIO", "phone range ended early");
+                    return written;
+                }
             }
             const std::size_t win_off =
                 static_cast<std::size_t>(pos - window_base);
