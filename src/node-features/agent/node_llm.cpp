@@ -216,6 +216,9 @@ TurnOutcome run_one_completion(const AgentServerOptions& opt,
     media::llm::agent::Turn turn;
     turn.user_prompt        = parsed.user_prompt;
     turn.seed_chat_messages = parsed.seed_chat_messages;
+    // The HTTP client sent the thread. An empty prior list means no prior,
+    // not "fill it from the session store".
+    turn.chat_history_policy = media::llm::agent::Turn::ChatHistoryPolicy::ClientOnly;
     turn.folder_hint        = folder;
     turn.selection          = resolve_request_selection(body);
     std::vector<std::pair<std::string, std::string>> staged_files;
