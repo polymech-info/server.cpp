@@ -68,6 +68,7 @@ function(pm_server_agent_sources out_var)
     "${_agent}/node_llm.cpp"
     "${_agent}/node_chat.cpp"
     "${_agent}/node_realtime.cpp"
+    "${_agent}/node_live.cpp"
     "${_root}/src/node-features/audio/node_audio.cpp"
     "${_root}/src/node-features/video/node_video.cpp"
     "${_agent}/node_host.cpp"

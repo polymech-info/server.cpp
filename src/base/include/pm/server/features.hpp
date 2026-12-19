@@ -67,6 +67,7 @@ inline bool route_enabled(const ServerFeatures& features, std::string_view path)
         return features.lan || features.llm;
     if (path == "/v1/credit" || path.rfind("/v1/chat/", 0) == 0
         || path.rfind("/v1/speak", 0) == 0 || path.rfind("/v1/realtime/", 0) == 0
+        || path.rfind("/v1/live/", 0) == 0
         || path == "/v1/chat/completions")
         return features.llm;
     if (path.rfind("/v1/", 0) == 0)
@@ -128,7 +129,7 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Search;
     if (path == "/v1/ui/open-file")
         return RouteGrant::FilesOrTools;
-    if (path == "/v1/realtime/start")
+    if (path == "/v1/realtime/start" || path == "/v1/live/start")
         return RouteGrant::ChatAndTools;
     if (path == "/v1/llm/path-tools/call" || path == "/v1/chat/commands/run"
         || path == "/v1/llm/each" || path == "/v1/llm/decide" || path == "/v1/ui/open"
@@ -142,7 +143,10 @@ inline RouteGrant route_grant(std::string_view path)
         || path == "/v1/chat/recent-paths" || path == "/v1/chat/xblox-artifacts"
         || path == "/v1/chat/sessions" || path == "/v1/chat/session"
         || path == "/v1/realtime/stop" || path == "/v1/realtime/ptt"
-        || path == "/v1/realtime/speaker" || path == "/v1/realtime/events")
+        || path == "/v1/realtime/speaker" || path == "/v1/realtime/events"
+        || path == "/v1/live/stop" || path == "/v1/live/mute" || path == "/v1/live/video"
+        || path == "/v1/live/events" || path == "/v1/live/status" || path == "/v1/live/sources"
+        || path == "/v1/live/preview" || path == "/v1/live/frame")
         return RouteGrant::Chat;
     if (path.rfind("/v1/", 0) == 0)
         return RouteGrant::Closed;

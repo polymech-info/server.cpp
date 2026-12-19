@@ -273,6 +273,8 @@ void register_chat_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                           const std::function<std::vector<media_cli::VfsRoot>()>& shared_roots);
 void register_realtime_routes(httplib::Server& svr, const AgentServerOptions& opt,
                               const AuthFn& require_v1_auth);
+void register_live_routes(httplib::Server& svr, const AgentServerOptions& opt,
+                          const AuthFn& require_v1_auth);
 void register_log_routes(httplib::Server& svr, const AuthFn& require_v1_auth);
 
 } // namespace node_detail

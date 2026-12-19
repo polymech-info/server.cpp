@@ -1,6 +1,6 @@
 // OpenAI HTTP server for `llm agent --serve`.
 // Feature routes are node_llm.cpp, node_chat.cpp, node_realtime.cpp,
-// node_audio.cpp, node_video.cpp, node_host.cpp, and node_lan.cpp.
+// node_live.cpp, node_audio.cpp, node_video.cpp, node_host.cpp, and node_lan.cpp.
 // pm-llm does not link these translation units.
 
 #include "node_internal.hpp"
@@ -110,6 +110,7 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
     register_llm_routes(svr, opt, gate, require_v1_auth);
     register_chat_routes(svr, require_v1_auth, shared_roots);
     register_realtime_routes(svr, opt, require_v1_auth);
+    register_live_routes(svr, opt, require_v1_auth);
     register_video_routes(svr, require_v1_auth);
     register_audio_routes(svr, require_v1_auth);
     register_log_routes(svr, require_v1_auth);
