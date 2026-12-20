@@ -7,6 +7,25 @@
 #include "pm/video/capture.hpp"
 #include "pm/video/screen.hpp"
 #endif
+#if defined(_WIN32) && defined(FEATURE_ASSISTANT) && FEATURE_ASSISTANT
+#include "video/video_picker_input_spec.hpp"
+#include "core/host_backends.hpp"
+#include "inspect/inspect.hpp"
+#include <objbase.h>
+
+namespace {
+struct LivePickBackend {
+    LivePickBackend()
+    {
+        auto table = pm::host_backends::get();
+        if (!table.pick_window) {
+            table.pick_window = &media::win::inspect::pick_window;
+            pm::host_backends::set(table);
+        }
+    }
+} g_live_pick_backend;
+} // namespace
+#endif
 
 namespace media_cli {
 namespace node_detail {
@@ -220,6 +239,7 @@ void register_live_routes(httplib::Server& svr, const AgentServerOptions& opt,
     svr.Post("/v1/live/mute", unavailable);
     svr.Post("/v1/live/video", unavailable);
     svr.Post("/v1/live/preview", unavailable);
+    svr.Post("/v1/live/pick", unavailable);
     svr.Post("/v1/live/frame", unavailable);
     (void)opt;
     return;
@@ -270,6 +290,36 @@ void register_live_routes(httplib::Server& svr, const AgentServerOptions& opt,
         res.status = 200;
         res.set_content(nlohmann::json{{"ok", true}, {"id", spec}, {"image", image}}.dump(),
                         "application/json");
+    });
+
+    svr.Post("/v1/live/pick", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
+        if (!require_v1_auth(req, res))
+            return;
+        nlohmann::json body{{"ok", false}, {"cancelled", true}};
+#if defined(_WIN32) && defined(FEATURE_ASSISTANT) && FEATURE_ASSISTANT
+        const HRESULT coi = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool need_uninit = (coi == S_OK || coi == S_FALSE);
+        const auto pick = pm::video::pick_live_video_input();
+        if (need_uninit)
+            ::CoUninitialize();
+        if (!pick.error.empty()) {
+            body["error"] = pick.error;
+        } else if (!pick.cancelled) {
+            body = {
+                {"ok", true},
+                {"cancelled", false},
+                {"id", pick.spec},
+                {"label", pick.label},
+                {"kind", pick.kind},
+            };
+        } else {
+            body["ok"] = true;
+        }
+#else
+        body["error"] = "window picker requires Windows assistant";
+#endif
+        res.status = 200;
+        res.set_content(body.dump(), "application/json");
     });
 
     svr.Post("/v1/live/frame", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
@@ -363,7 +413,7 @@ void register_live_routes(httplib::Server& svr, const AgentServerOptions& opt,
                       + " source=" + (request.video_input.empty() ? "(none)" : request.video_input));
 
         try {
-            std::thread([epoch, request = std::move(request), consent_ui = opt.consent_ui,
+            std::thread([epoch, started_call, request = std::move(request), consent_ui = opt.consent_ui,
                          consent_owner = opt.consent_owner]() mutable {
                 try {
 #if defined(PM_CLI_CONSENT_UI) && PM_CLI_CONSENT_UI
