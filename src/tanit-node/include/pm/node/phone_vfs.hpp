@@ -55,8 +55,9 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
                           const std::string& video, const std::string& search, std::string& json,
                           std::string& err);
 
-/// True when @p path is a real directory that is not the profile, not inside
-/// it, and not a parent of it. The check uses the canonical directory.
+/// True when @p path is a real directory that may be published. The Tanit
+/// profile and folders inside it may. A parent of the profile may not.
+/// The check uses the canonical directory.
 bool phone_folder_may_share(const std::string& profile_dir, const std::string& path, std::string& err);
 
 /// Shares or unshares one folder in this profile's settings.json. A new folder
@@ -72,7 +73,7 @@ bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
 /// Registers @p path when @p access is read or write and the folder is not
 /// shared yet, then sets that peer's access to off, read, or write. Other
 /// peers are not given a newly registered folder. Off does not unpublish it.
-/// The application profile cannot be shared.
+/// The Tanit profile may be shared. A parent of it may not.
 bool phone_lan_grant_folder(const std::string& profile_dir, const std::string& id,
                             const std::string& path, const std::string& label, const std::string& access,
                             std::string& json, std::string& err);

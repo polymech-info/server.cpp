@@ -73,6 +73,37 @@ pm::lan::ConnectionContext connection_of(const httplib::Request& req)
 
 namespace {
 
+/// Query `mount=` on GET/PUT. POST delete/touch/mkdir/move name the mount in JSON.
+std::string vfs_request_mount(const httplib::Request& req)
+{
+    std::string mount = req.get_param_value("mount");
+    if (mount.empty() && !req.body.empty() && req.body.size() <= 64 * 1024) {
+        const nlohmann::json parsed = nlohmann::json::parse(req.body, nullptr, false);
+        if (parsed.is_object() && parsed.contains("mount") && parsed["mount"].is_string())
+            mount = parsed["mount"].get<std::string>();
+    }
+    if (mount.empty() || mount.size() > 64)
+        return {};
+    for (unsigned char c : mount) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                        || c == '.' || c == '_' || c == '-';
+        if (!ok)
+            return {};
+    }
+    return mount;
+}
+
+std::string vfs_request_path(const httplib::Request& req)
+{
+    std::string path = req.get_param_value("path");
+    if (path.empty() && !req.body.empty() && req.body.size() <= 64 * 1024) {
+        const nlohmann::json parsed = nlohmann::json::parse(req.body, nullptr, false);
+        if (parsed.is_object() && parsed.contains("path") && parsed["path"].is_string())
+            path = parsed["path"].get<std::string>();
+    }
+    return path;
+}
+
 void send(httplib::Response& res, int status, const nlohmann::json& body)
 {
     res.status = status;
@@ -99,10 +130,10 @@ struct Shared {
     std::string where(const httplib::Request& req) const
     {
         std::string line = "[phone-vfs] " + req.method + " " + req.path;
-        const std::string mount = req.get_param_value("mount");
+        const std::string mount = vfs_request_mount(req);
         if (!mount.empty())
             line += " mount=" + mount;
-        const std::string path = req.get_param_value("path");
+        const std::string path = vfs_request_path(req);
         if (!path.empty())
             line += " path=" + path.substr(0, 160);
         line += " from=" + req.remote_addr + " on=" + arrived_on(req);
@@ -730,7 +761,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         }
         const std::string arrived = arrived_on(req);
         const pm::lan::ConnectionContext connection = connection_of(req);
-        const std::string mount = req.get_param_value("mount");
+        const std::string mount = vfs_request_mount(req);
         const std::string guarded = mount.empty() ? std::string{} : "mount:" + mount;
         {
             const pm::lan::Decision first =

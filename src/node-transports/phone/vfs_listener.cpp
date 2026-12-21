@@ -499,7 +499,14 @@ bool shareable_dir(const std::string& profile, const std::string& path, std::str
         else
             guarded = parent;
     }
-    if (folder_contains(root, folder) || folder_contains(folder, root) || folder_contains(guarded, folder)
+    // The Tanit profile itself, and folders inside it, may be published.
+    // A parent of the profile, and the rest of the app data directory, may not.
+    if (folder_contains(root, folder)) {
+        if (fault)
+            *fault = ShareFault::None;
+        return true;
+    }
+    if (folder_contains(folder, root) || folder_contains(guarded, folder)
         || folder_contains(folder, guarded)) {
         if (fault)
             *fault = ShareFault::Profile;
@@ -592,18 +599,70 @@ bool mount_is_retired(const nlohmann::json& doc, const std::string& name)
     return false;
 }
 
-/// Writes a stable mount id onto shared rows that do not have one, and turns
-/// off a folder whose canonical path is the profile, inside it, or a parent of it.
-bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc)
+void unretire_mount(nlohmann::json& doc, const std::string& name)
+{
+    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
+        return;
+    auto& retired = doc["retired_mounts"];
+    for (auto it = retired.begin(); it != retired.end();) {
+        if (it->is_string() && it->get<std::string>() == name)
+            it = retired.erase(it);
+        else
+            ++it;
+    }
+}
+
+bool generated_mount_id(const std::string& name)
+{
+    if (name.size() != 33 || name.front() != 'f')
+        return false;
+    for (std::size_t i = 1; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+std::string path_leaf(const std::string& path)
+{
+    const auto slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string named_mount_id(const nlohmann::json& doc, const std::string& label, const std::string& path,
+                           const std::set<std::string>& used, bool allow_retired)
+{
+    const std::string base = pm::server::vfs_mount_token(label.empty() ? path_leaf(path) : label);
+    auto taken = [&](const std::string& name) {
+        const bool retired = mount_is_retired(doc, name);
+        // taken_mount_ids also lists retired names. Those stay free when a
+        // generated hash is being renamed back to the folder label.
+        if (used.count(name) && !(allow_retired && retired))
+            return true;
+        return !allow_retired && retired;
+    };
+    if (!taken(base))
+        return base;
+    for (int n = 2; n < 1000; ++n) {
+        const std::string next = base + "-" + std::to_string(n);
+        if (!taken(next) && mount_token_ok(next))
+            return next;
+    }
+    return fresh_mount_id(path, used);
+}
+
+/// Writes a stable mount id onto shared rows that do not have one, replaces a
+/// generated hash with the folder label, and turns off a folder that may not
+/// be shared. @p renamed maps a replaced hash to the new name.
+bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc,
+                        std::map<std::string, std::string>* renamed = nullptr)
 {
     if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
         return false;
     auto& marks = doc["bookmarks"];
     if (!marks.contains("items") || !marks["items"].is_array())
         return false;
-    std::vector<media::settings::BookmarkItem> rows;
-    items_from_settings(doc, rows);
-    const auto roots = pm::server::vfs_roots_from_bookmarks(rows);
     std::set<std::string> taken;
     taken_mount_ids(doc, taken);
     std::set<std::string> seen;
@@ -614,23 +673,27 @@ bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc)
         if (!el.contains("share") || !el["share"].is_boolean() || !el["share"].get<bool>())
             continue;
         const std::string path = el["path"].get<std::string>();
+        const std::string label = el.contains("label") && el["label"].is_string() ? el["label"].get<std::string>()
+                                                                                 : std::string{};
         const bool named = el.contains("mount") && el["mount"].is_string()
             && mount_token_ok(el["mount"].get<std::string>());
         const std::string current = named ? el["mount"].get<std::string>() : std::string{};
-        // The first valid id stays. A duplicate or a retired id is a new resource.
-        const bool keep = named && !mount_is_retired(doc, current) && seen.insert(current).second;
+        // A readable id stays. A generated hash is renamed to the folder label.
+        const bool keep = named && !generated_mount_id(current) && !mount_is_retired(doc, current)
+            && seen.insert(current).second;
         if (!keep) {
-            std::string picked;
-            for (const auto& root : roots) {
-                if (root.path != path || !mount_token_ok(root.name) || mount_is_retired(doc, root.name))
-                    continue;
-                if (taken.count(root.name) || !seen.insert(root.name).second)
-                    continue;
-                picked = root.name;
-                break;
+            if (named)
+                taken.erase(current);
+            const std::string picked = named_mount_id(doc, label, path, taken, generated_mount_id(current));
+            if (generated_mount_id(current) && picked != current) {
+                retire_mount(doc, current);
+                unretire_mount(doc, picked);
+                if (!doc.contains("mount_renames") || !doc["mount_renames"].is_object())
+                    doc["mount_renames"] = nlohmann::json::object();
+                doc["mount_renames"][current] = picked;
+                if (renamed)
+                    (*renamed)[current] = picked;
             }
-            if (picked.empty())
-                picked = fresh_mount_id(path, taken);
             el["mount"] = picked;
             taken.insert(picked);
             seen.insert(picked);
@@ -647,6 +710,95 @@ bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc)
         }
     }
     return changed;
+}
+
+std::map<std::string, std::string> mount_renames_from(const nlohmann::json& doc)
+{
+    std::map<std::string, std::string> out;
+    if (!doc.contains("mount_renames") || !doc["mount_renames"].is_object())
+        return out;
+    for (auto it = doc["mount_renames"].begin(); it != doc["mount_renames"].end(); ++it) {
+        if (!it.value().is_string())
+            continue;
+        const std::string to = it.value().get<std::string>();
+        if (mount_token_ok(it.key()) && mount_token_ok(to))
+            out[it.key()] = to;
+    }
+    return out;
+}
+
+/// Restricted grants still name the previous hash. Unrestricted grants keep
+/// seeing every published folder and are left alone.
+bool rewrite_restricted_grants(const std::string& profile, const std::map<std::string, std::string>& renamed)
+{
+    if (renamed.empty())
+        return true;
+    std::string err;
+    pm::lan::PairStore store(pair_file(profile));
+    std::vector<pm::lan::Peer> peers;
+    if (!store.load(peers, err)) {
+        note(true, std::string("[phone-vfs] ") + err);
+        return false;
+    }
+    for (const auto& peer : peers) {
+        if (peer.trust != pm::lan::Trust::Paired)
+            continue;
+        if (pm::lan::grant_resource_policy(peer.allow_peer, pm::lan::k_cap_vfs) != pm::lan::ResourcePolicy::Restricted)
+            continue;
+        std::vector<std::string> reads;
+        std::vector<std::string> writes;
+        const auto found = peer.allow_peer.capability_extra.find(std::string(pm::lan::k_cap_vfs));
+        if (found != peer.allow_peer.capability_extra.end() && found->second.is_object()
+            && found->second.contains("rules") && found->second["rules"].is_array()) {
+            std::map<std::string, std::string> mode;
+            for (const auto& rule : found->second["rules"]) {
+                if (!rule.is_object() || !rule.contains("resources") || !rule["resources"].is_array())
+                    continue;
+                const std::string level = json_string(rule, "level");
+                if (level != "read" && level != "write")
+                    continue;
+                for (const auto& item : rule["resources"]) {
+                    if (!item.is_string())
+                        continue;
+                    std::string name = item.get<std::string>();
+                    if (name.rfind("mount:", 0) == 0)
+                        name.erase(0, 6);
+                    if (name.empty())
+                        continue;
+                    if (level == "write" || !mode.count(name))
+                        mode[name] = level;
+                }
+            }
+            for (const auto& [name, level] : mode) {
+                if (level == "write")
+                    writes.push_back(name);
+                else
+                    reads.push_back(name);
+            }
+        }
+        bool changed = false;
+        auto apply = [&](std::vector<std::string>& names) {
+            for (auto& name : names) {
+                const auto it = renamed.find(name);
+                if (it == renamed.end() || it->second == name)
+                    continue;
+                name = it->second;
+                changed = true;
+            }
+        };
+        apply(reads);
+        apply(writes);
+        if (!changed)
+            continue;
+        pm::lan::Peer saved;
+        if (!store.set_vfs_folders(peer.id, reads, writes, saved, err, peer.allow_peer.revision)) {
+            note(true, std::string("[phone-vfs] ") + err);
+            return false;
+        }
+        note(false, "[phone-vfs] renamed mounts peer=" + peer.id
+                        + " folders=" + std::to_string(reads.size() + writes.size()));
+    }
+    return true;
 }
 
 std::vector<media_cli::VfsRoot> live_roots(const std::string& profile, std::vector<media_cli::VfsRoot> roots)
@@ -727,6 +879,7 @@ std::vector<media_cli::VfsRoot> cached_roots(const std::string& profile)
         doc = persisted;
         note(true, std::string("[phone-vfs] ") + err);
     }
+    const bool grants_ok = rewrite_restricted_grants(profile, mount_renames_from(doc));
     ec.clear();
     const bool exists_now = std::filesystem::exists(file, ec) && !ec;
     std::filesystem::file_time_type stamp_now{};
@@ -740,7 +893,7 @@ std::vector<media_cli::VfsRoot> cached_roots(const std::string& profile)
     snap.roots = roots;
     snap.have_stamp = stamped_now;
     snap.stamp = stamp_now;
-    snap.good = true;
+    snap.good = grants_ok;
     return snap.roots;
 }
 
@@ -1285,8 +1438,19 @@ bool publish_folder(const std::string& profile, const std::string& path, const s
         }
         const std::string current = el.contains("mount") && el["mount"].is_string() ? el["mount"].get<std::string>()
                                                                                      : std::string{};
-        if (share && (!mount_token_ok(current) || mount_is_retired(doc, current))) {
-            const std::string id = fresh_mount_id(path, used);
+        const std::string row_label = !label.empty() ? label
+            : (el.contains("label") && el["label"].is_string() ? el["label"].get<std::string>() : std::string{});
+        if (share && (!mount_token_ok(current) || mount_is_retired(doc, current) || generated_mount_id(current))) {
+            if (generated_mount_id(current)) {
+                retire_mount(doc, current);
+                used.insert(current);
+            }
+            const std::string id = named_mount_id(doc, row_label, path, used, false);
+            if (generated_mount_id(current) && id != current) {
+                if (!doc.contains("mount_renames") || !doc["mount_renames"].is_object())
+                    doc["mount_renames"] = nlohmann::json::object();
+                doc["mount_renames"][current] = id;
+            }
             el["mount"] = id;
             used.insert(id);
         }
@@ -1294,12 +1458,13 @@ bool publish_folder(const std::string& profile, const std::string& path, const s
         break;
     }
     if (!found && share) {
+        const std::string shown = label.empty() ? "Folder" : label;
         items.push_back({
             {"kind", "node"},
             {"node_kind", "folder"},
             {"path", path},
-            {"label", label.empty() ? "Folder" : label},
-            {"mount", fresh_mount_id(path, used)},
+            {"label", shown},
+            {"mount", named_mount_id(doc, shown, path, used, false)},
             {"searchable", false},
             {"share", true},
         });
@@ -1314,6 +1479,10 @@ bool publish_folder(const std::string& profile, const std::string& path, const s
         return false;
     if (changed)
         invalidate_roots();
+    nlohmann::json saved;
+    std::string read_err;
+    if (read_profile_settings(profile, saved, read_err))
+        rewrite_restricted_grants(profile, mount_renames_from(saved));
     return true;
 }
 

@@ -796,6 +796,15 @@ inline bool post_json(std::string_view device, const std::string& path, const st
     err = net.err;
     logger::debug(std::string("[phone-vfs] POST ") + base + path + " http=" + std::to_string(http)
                   + (err.empty() ? std::string{} : " err=" + err));
+    if (got && (http < 200 || http >= 300)) {
+        std::string code;
+        const nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
+        if (parsed.is_object())
+            code = json_string(parsed, "code");
+        logger::info(std::string("[phone-vfs] ") + path + " http=" + std::to_string(http)
+                     + " code=" + (code.empty() ? "-" : code)
+                     + " fp=" + pm::lan::token_fingerprint(token));
+    }
     if (transport_failed(got, http, err))
         forget_route_if(peer->id, base);
     else if (http == 401)
