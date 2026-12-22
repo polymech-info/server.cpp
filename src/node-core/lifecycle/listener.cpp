@@ -1057,6 +1057,8 @@ std::string peer_state_json(const pm::lan::PairStore& store, const std::string& 
                 {"has_token", !row.token_sha256.empty()},
                 {"token_fp", row.token_sha256.size() >= 8 ? row.token_sha256.substr(0, 8) : std::string{}},
                 {"last_seen", row.last_seen},
+                {"urls", row.urls},
+                {"pin", row.tls_fp},
             });
         }
     }

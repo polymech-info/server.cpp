@@ -87,7 +87,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/// `{authority, peers:[…], networks:[…]}` for the owner's own screen. No hash and no token.
+/// `{authority, peers:[…], networks:[…]}` for the owner's own screen.
+/// Each peer includes stored dial `urls` and the TLS `pin`. No token.
 [[nodiscard]] std::string peer_state_json(const pm::lan::PairStore& store, const std::string& authority,
                                           const std::vector<LocalNetwork>& networks);
 
