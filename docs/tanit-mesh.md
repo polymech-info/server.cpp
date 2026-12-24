@@ -150,15 +150,15 @@ Compile-time `FEATURE_*` stays only where the code cannot exist on the platform:
 | `audio` | `/v1/audio/*` | on when the binary has capture | on when this device publishes a mic |
 | `video` | `/v1/video/*` except `/control` | on when the binary has capture | on when this device publishes a camera |
 | `video_control` | `POST /v1/video/control` | on | off |
-| `llm` | completions, sessions, models, credit, speak, realtime, consent, ask | on | off |
-| `tools` | path-tools, each, decide, commands, `ui/open` | on | off |
+| `llm` | completions, sessions, models, credit, speak, realtime, consent, ask | on | on while a live chat grant exists. The phone mounts models, credit, sessions, events, completions, consent, and ask. Speak and realtime stay unregistered |
+| `tools` | path-tools, each, decide, commands, `ui/open` | on | on while a live tools grant exists. The phone mounts `POST /v1/llm/path-tools/call`. Each, decide, commands, and `ui/open` stay unregistered. A tools-on completion still runs the in-turn agent loop |
 | `host` | host-tool providers, page-model rank, sysprobe, Win32 file open | on | not compiled |
 
 `llm` is one feature. Turning it off skips the turn loop, the completion inflight slots, and provider setup. Health, the payload cap, and the auth gate stay. They are the server, not the chat feature.
 
 Registration is one function per feature. The feature names its routes, the capability each route requires, and its body limit. The router checks that before the handler runs. There is no plugin list and no second HTTP stack. An unregistered route is 404, including a `/v1/` path no feature claimed. Today `route_enabled` treats every other `/v1/` path as `llm`. That fallback goes away: a new feature must not inherit the agent, and the agent must not inherit a route it did not register. A registered route the peer's grant does not cover is 403. The handler still checks the object, such as this mount or this stream. The serve key does not see a feature this process turned off, and it does not receive a feature just because the process turned that feature on.
 
-A desktop that passes no feature override keeps today's routes. Android fills the struct with `llm`, `tools`, `video_control`, and `host` off.
+A desktop that passes no feature override keeps today's routes. Android starts from `phone_features()` with `llm`, `tools`, `video_control`, and `host` off, then turns `llm` and `tools` on from a live chat or tools grant.
 
 ### Layout
 

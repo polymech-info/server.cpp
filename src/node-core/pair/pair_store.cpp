@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <shared_mutex>
@@ -323,6 +324,13 @@ bool rules_valid(const nlohmann::json& rules, std::string& err)
             return false;
         }
         for (auto it = rule["conditions"].begin(); it != rule["conditions"].end(); ++it) {
+            if (it.key() == "until" || it.key() == "idle_sec") {
+                if (!it.value().is_number_integer() || it.value().get<std::int64_t>() < 0) {
+                    err = "the pair file is not valid";
+                    return false;
+                }
+                continue;
+            }
             if (it.key() != "networks" || !it.value().is_array()) {
                 err = "the pair file is not valid";
                 return false;
@@ -573,6 +581,9 @@ bool read_doc(std::string_view text, std::string& identity, std::vector<Peer>& o
         }
         peer.created = text_of(row, "created");
         peer.last_seen = text_of(row, "last_seen");
+        peer.guest = row.contains("guest") && row["guest"].is_boolean() && row["guest"].get<bool>();
+        if (row.contains("token_until") && row["token_until"].is_number_integer())
+            peer.token_until = row["token_until"].get<std::int64_t>();
         for (const auto& have : out) {
             if (have.id == peer.id
                 || (!peer.token_sha256.empty() && have.token_sha256 == peer.token_sha256)) {
@@ -603,6 +614,8 @@ bool write_doc(const std::filesystem::path& file, std::string_view identity,
             {"allow_peer_revision", peer.allow_peer.revision},
             {"created", peer.created},
             {"last_seen", peer.last_seen},
+            {"guest", peer.guest},
+            {"token_until", peer.token_until},
         });
     }
     std::error_code ec;
@@ -993,6 +1006,18 @@ bool peer_id_valid(std::string_view id) noexcept
     return true;
 }
 
+bool guest_peer_id(std::string_view id) noexcept
+{
+    if (id.size() < 5 || id.size() > 64 || id.rfind("web-", 0) != 0)
+        return false;
+    return peer_id_valid(id);
+}
+
+bool peer_is_guest(const Peer& peer) noexcept
+{
+    return peer.guest || guest_peer_id(peer.id);
+}
+
 bool grant_scope_known(std::string_view scope) noexcept
 {
     return scope == "files" || scope == "audio" || scope == "video" || scope == "chat" ||
@@ -1281,7 +1306,13 @@ bool rule_network_ok(const nlohmann::json& rule, std::string_view local_ipv4, bo
     if (!rule.contains("conditions"))
         return true;
     const auto& conditions = rule["conditions"];
-    if (!conditions.is_object() || !conditions.contains("networks") || !conditions["networks"].is_array())
+    if (!conditions.is_object())
+        return false;
+    // Lifetime (`until`, `idle_sec`) can sit on a rule with no network list.
+    // That is not a deny: the rule still matches every arrival address.
+    if (!conditions.contains("networks"))
+        return true;
+    if (!conditions["networks"].is_array())
         return false;
     // An empty list is the saved form of "no restriction". It must not deny
     // every arrival address: that is how a paired phone lost folder calls
@@ -1490,9 +1521,13 @@ bool allow_peer_from_json(const nlohmann::json& node, Grant& grant, std::string&
             continue;
         const std::string level = rules[0]["level"].get<std::string>();
         std::vector<std::string> networks;
-        if (rules[0].contains("conditions")) {
-            for (const auto& row : rules[0]["conditions"]["networks"])
-                networks.push_back(row.get<std::string>());
+        if (rules[0].contains("conditions") && rules[0]["conditions"].is_object()
+            && rules[0]["conditions"].contains("networks")
+            && rules[0]["conditions"]["networks"].is_array()) {
+            for (const auto& row : rules[0]["conditions"]["networks"]) {
+                if (row.is_string())
+                    networks.push_back(row.get<std::string>());
+            }
         }
         if (id == k_cap_vfs) {
             if (level == "ask") {
@@ -1936,11 +1971,19 @@ bool PairStore::clear_dial_token(std::string_view id, std::string& err) const
 
 bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
                              const std::vector<std::string>& urls, std::string_view sealed_dial,
-                             std::string& token, Peer& out, std::string& err) const
+                             std::string& token, Peer& out, std::string& err, bool guest) const
 {
     token.clear();
     if (!peer_id_valid(id)) {
         err = "the device id is not valid";
+        return false;
+    }
+    if (guest && !guest_peer_id(id)) {
+        err = "the guest id is not valid";
+        return false;
+    }
+    if (guest && (!urls.empty() || !sealed_dial.empty() || !tls_fp.empty())) {
+        err = "a guest pairing has no return address";
         return false;
     }
     const bool dial = !urls.empty() || !sealed_dial.empty();
@@ -1980,6 +2023,8 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
             if (!label.empty())
                 row->name = label;
             row->last_seen = now;
+            row->guest = guest;
+            row->token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + 3600 : 0;
             // A new pairing replaces the previous dial row. Missing fields do not
             // keep the credentials from the pairing this one replaces.
             if (pin_hex(tls_fp))
@@ -2016,6 +2061,8 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
             peer.token_sha256 = hash;
             peer.created = now;
             peer.last_seen = now;
+            peer.guest = guest;
+            peer.token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + 3600 : 0;
             if (pin_hex(tls_fp))
                 peer.tls_fp = std::string(tls_fp);
             if (dial) {
@@ -2379,6 +2426,26 @@ bool PairStore::set_caps(std::string_view id, VfsGrant vfs, std::string_view aud
     if (tools_changed)
         store_rule(grant, k_cap_tools_call, tools_flag == "on" ? "use" : tools_flag.c_str(), nullptr,
                    kept(k_cap_tools_call));
+    if (chat_changed || tools_changed || vfs_changed) {
+        auto stamp = [&](const char* cap) {
+            auto found = grant.capability_extra.find(cap);
+            if (found == grant.capability_extra.end() || !found->second.is_object()
+                || !found->second.contains("rules") || !found->second["rules"].is_array())
+                return;
+            for (auto& rule : found->second["rules"]) {
+                if (!rule.is_object() || rule_inactive(rule))
+                    continue;
+                nlohmann::json conditions = rule.contains("conditions") && rule["conditions"].is_object()
+                                                ? rule["conditions"]
+                                                : nlohmann::json::object();
+                if (!grant.networks.empty())
+                    conditions["networks"] = grant.networks;
+                rule["conditions"] = std::move(conditions);
+            }
+        };
+        stamp(k_cap_chat_turn);
+        stamp(k_cap_tools_call);
+    }
     if (!write_doc(file_, identity, rows, err))
         return false;
     out = *row;
@@ -2802,12 +2869,124 @@ bool PairStore::set_access(std::string_view id, VfsGrant vfs, const std::vector<
         store_rule(grant, k_cap_video_capture, grant.video == "on" ? "use" : grant.video.c_str(), nullptr);
     if (search_changed)
         store_rule(grant, k_cap_search, grant.search.c_str(), nullptr);
+    if (vfs_changed) {
+        auto stamp = [&](const char* cap) {
+            auto found = grant.capability_extra.find(cap);
+            if (found == grant.capability_extra.end() || !found->second.is_object()
+                || !found->second.contains("rules") || !found->second["rules"].is_array())
+                return;
+            for (auto& rule : found->second["rules"]) {
+                if (!rule.is_object() || rule_inactive(rule))
+                    continue;
+                nlohmann::json conditions = rule.contains("conditions") && rule["conditions"].is_object()
+                                                ? rule["conditions"]
+                                                : nlohmann::json::object();
+                if (!grant.networks.empty())
+                    conditions["networks"] = grant.networks;
+                rule["conditions"] = std::move(conditions);
+            }
+        };
+        stamp(k_cap_chat_turn);
+        stamp(k_cap_tools_call);
+    }
     if (!write_doc(file_, identity, rows, err))
         return false;
     out = *row;
     gate.unlock();
     for (const auto& capability : dropped)
         pm::node::sessions_cancel(id, capability);
+    return true;
+}
+
+bool PairStore::stamp_chat_networks(std::string_view id, Peer& out, std::string& err) const
+{
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row || (row->trust != Trust::Paired && row->trust != Trust::Verifying)) {
+        err = "this device is not paired";
+        return false;
+    }
+    Grant& grant = row->allow_peer;
+    auto stamp = [&](const char* cap) {
+        auto found = grant.capability_extra.find(cap);
+        if (found == grant.capability_extra.end() || !found->second.is_object()
+            || !found->second.contains("rules") || !found->second["rules"].is_array())
+            return;
+        for (auto& rule : found->second["rules"]) {
+            if (!rule.is_object() || rule_inactive(rule))
+                continue;
+            nlohmann::json conditions = rule.contains("conditions") && rule["conditions"].is_object()
+                                            ? rule["conditions"]
+                                            : nlohmann::json::object();
+            if (!grant.networks.empty())
+                conditions["networks"] = grant.networks;
+            rule["conditions"] = std::move(conditions);
+        }
+    };
+    stamp(k_cap_chat_turn);
+    stamp(k_cap_tools_call);
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    out = *row;
+    return true;
+}
+
+bool PairStore::set_chat_lifetime(std::string_view id, std::int64_t until, int idle_sec, Peer& out,
+                                  std::string& err) const
+{
+    if (until < 0 || idle_sec < 0) {
+        err = "chat lifetime is not valid";
+        return false;
+    }
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row || (row->trust != Trust::Paired && row->trust != Trust::Verifying)) {
+        err = "this device is not paired";
+        return false;
+    }
+    Grant& grant = row->allow_peer;
+    auto found = grant.capability_extra.find(k_cap_chat_turn);
+    if (found == grant.capability_extra.end() || !found->second.is_object()
+        || !found->second.contains("rules") || !found->second["rules"].is_array()
+        || found->second["rules"].empty() || !found->second["rules"][0].is_object()) {
+        store_rule(grant, k_cap_chat_turn, grant.chat == "on" ? "use" : grant.chat.c_str(),
+                   grant.networks.empty() ? nullptr : &grant.networks);
+        found = grant.capability_extra.find(k_cap_chat_turn);
+    }
+    auto& rule = found->second["rules"][0];
+    nlohmann::json conditions = rule.contains("conditions") && rule["conditions"].is_object()
+                                    ? rule["conditions"]
+                                    : nlohmann::json::object();
+    if (until > 0)
+        conditions["until"] = until;
+    else
+        conditions.erase("until");
+    if (idle_sec > 0)
+        conditions["idle_sec"] = idle_sec;
+    else
+        conditions.erase("idle_sec");
+    if (!grant.networks.empty())
+        conditions["networks"] = grant.networks;
+    rule["conditions"] = std::move(conditions);
+    ++grant.revision;
+    ++grant.chat_revision;
+    if (peer_is_guest(*row))
+        row->token_until = until;
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    out = *row;
     return true;
 }
 
@@ -2954,6 +3133,9 @@ Access PairStore::authorize(std::string_view token) const
         else if (row.trust == Trust::Revoked)
             access.verdict = Verdict::Revoked;
         else
+            access.verdict = Verdict::Unknown;
+        if (access.verdict == Verdict::Paired && peer_is_guest(row) && row.token_until > 0
+            && static_cast<std::int64_t>(std::time(nullptr)) >= row.token_until)
             access.verdict = Verdict::Unknown;
         return access;
     }

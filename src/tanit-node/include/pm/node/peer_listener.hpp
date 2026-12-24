@@ -13,6 +13,7 @@
 //      Otherwise 403 with the grant revision.
 
 #include "lan/pair_store.hpp"
+#include "pm/server/features.hpp"
 #include "pm/server/vfs_root.hpp"
 
 #include <filesystem>
@@ -20,6 +21,12 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace httplib {
+class Server;
+struct Request;
+struct Response;
+}
 
 namespace pm::node {
 
@@ -33,6 +40,14 @@ struct LocalNetwork {
     std::string name;
     /// This device's address on it.
     std::string address;
+};
+
+/// Inflight served turns. The chat host fills this; the listener only reports it.
+struct ListenerTurnStats {
+    int concurrency = 1;
+    int inflight = 0;
+    int waiting = 0;
+    int max_waiting = 0;
 };
 
 struct PeerListenerHost {
@@ -57,6 +72,19 @@ struct PeerListenerHost {
     std::string bind_host = "0.0.0.0";
     int port_first = 8092;
     int port_last = 8100;
+    /// Route groups this start mounts. Unset keeps today's phone surface
+    /// (lan, vfs, search). Chat share fills llm from the live grant.
+    std::function<pm::server::ServerFeatures()> features;
+    /// Extra routes after vfs and search. @p admit is the listener's token
+    /// and network check. Unset mounts nothing.
+    std::function<void(httplib::Server&,
+                       const std::function<bool(const httplib::Request&, httplib::Response&, pm::lan::Peer&)>&)>
+        mount;
+    /// Inflight chat turns for `/health`. Unset leaves the phone health body
+    /// without a concurrency block.
+    std::function<ListenerTurnStats()> agent_stats;
+    /// Guest `/v1` allowlist. Unset denies every guest `/v1` path.
+    std::function<bool(const httplib::Request&)> guest_allows;
 };
 
 class PeerListener {
@@ -81,6 +109,10 @@ public:
     bool open_pair_window(const std::string& name, const std::string& host, std::string& uri,
                           std::string& err);
     void close_pair_window();
+    /// Opens a browser-guest ticket. Independent of the native `tanit://pair`
+    /// window. @p secret is the one-time guest secret. Do not log it.
+    bool open_guest_window(std::string& secret, std::string& err);
+    void close_guest_window();
 
 private:
     struct Impl;

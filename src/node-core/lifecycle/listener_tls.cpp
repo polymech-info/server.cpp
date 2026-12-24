@@ -59,6 +59,7 @@ bool phone_tls_post(const std::string&, const std::string&, const std::string&, 
 #else
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <arpa/inet.h>
 #endif
 
@@ -67,12 +68,19 @@ bool phone_tls_post(const std::string&, const std::string&, const std::string&, 
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/asn1.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/x509.h>
 #include <mbedtls/x509_crt.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -143,35 +151,107 @@ bool write_text(const std::filesystem::path& path, const char* text)
     return static_cast<bool>(out);
 }
 
-bool make_identity(const std::filesystem::path& key_path, const std::filesystem::path& crt_path,
-                   Rng& rng, std::string& err)
+bool parse_ipv4(const std::string& text, std::array<unsigned char, 4>& out)
+{
+    unsigned a = 0;
+    unsigned b = 0;
+    unsigned c = 0;
+    unsigned d = 0;
+    char extra = 0;
+    if (std::sscanf(text.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4)
+        return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255)
+        return false;
+    out = {static_cast<unsigned char>(a), static_cast<unsigned char>(b),
+           static_cast<unsigned char>(c), static_cast<unsigned char>(d)};
+    return true;
+}
+
+std::vector<std::string> unique_ips(const std::vector<std::string>& ips)
+{
+    std::vector<std::string> out;
+    auto add = [&](const std::string& ip) {
+        std::array<unsigned char, 4> parsed{};
+        if (!parse_ipv4(ip, parsed))
+            return;
+        for (const auto& have : out) {
+            if (have == ip)
+                return;
+        }
+        out.push_back(ip);
+    };
+    add("127.0.0.1");
+    for (const auto& ip : ips)
+        add(ip);
+    return out;
+}
+
+bool make_key(const std::filesystem::path& key_path, Rng& rng, std::string& err)
 {
     mbedtls_pk_context key;
     mbedtls_pk_init(&key);
-    mbedtls_x509write_cert crt;
-    mbedtls_x509write_crt_init(&crt);
-    mbedtls_mpi serial;
-    mbedtls_mpi_init(&serial);
     bool ok = false;
     if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0
         || mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key), Rng::cb, &rng) != 0) {
         err = "could not create the phone listener key";
     } else {
-        mbedtls_mpi_lset(&serial, 1);
-        mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
-        mbedtls_x509write_crt_set_subject_key(&crt, &key);
-        mbedtls_x509write_crt_set_issuer_key(&crt, &key);
-        mbedtls_x509write_crt_set_subject_name(&crt, "CN=tanit-phone");
-        mbedtls_x509write_crt_set_issuer_name(&crt, "CN=tanit-phone");
-        mbedtls_x509write_crt_set_serial(&crt, &serial);
-        mbedtls_x509write_crt_set_validity(&crt, "20260101000000", "20351231235959");
         unsigned char key_pem[4096];
-        unsigned char crt_pem[4096];
         if (mbedtls_pk_write_key_pem(&key, key_pem, sizeof key_pem) != 0
-            || mbedtls_x509write_crt_pem(&crt, crt_pem, sizeof crt_pem, Rng::cb, &rng) != 0) {
-            err = "could not write the phone listener certificate";
-        } else if (!write_text(key_path, reinterpret_cast<char*>(key_pem))
-                   || !write_text(crt_path, reinterpret_cast<char*>(crt_pem))) {
+            || !write_text(key_path, reinterpret_cast<char*>(key_pem))) {
+            err = "could not store the phone listener key";
+        } else {
+            ok = true;
+        }
+    }
+    mbedtls_pk_free(&key);
+    return ok;
+}
+
+bool write_cert(const std::filesystem::path& crt_path, mbedtls_pk_context& key, Rng& rng,
+                const std::vector<std::string>& ips, std::string& err)
+{
+    mbedtls_x509write_cert crt;
+    mbedtls_x509write_crt_init(&crt);
+    mbedtls_mpi serial;
+    mbedtls_mpi_init(&serial);
+    bool ok = false;
+    const auto names = unique_ips(ips);
+    std::vector<std::array<unsigned char, 4>> raw_ips(names.size());
+    std::vector<mbedtls_x509_san_list> sans(1 + names.size());
+    unsigned char dns[] = "tanit-phone";
+    sans[0].node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    sans[0].node.san.unstructured_name.p = dns;
+    sans[0].node.san.unstructured_name.len = 11;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        parse_ipv4(names[i], raw_ips[i]);
+        sans[i + 1].node.type = MBEDTLS_X509_SAN_IP_ADDRESS;
+        sans[i + 1].node.san.unstructured_name.p = raw_ips[i].data();
+        sans[i + 1].node.san.unstructured_name.len = 4;
+    }
+    for (std::size_t i = 0; i < sans.size(); ++i)
+        sans[i].next = i + 1 < sans.size() ? &sans[i + 1] : nullptr;
+    mbedtls_asn1_sequence server_auth{};
+    server_auth.buf.tag = MBEDTLS_ASN1_OID;
+    server_auth.buf.p = reinterpret_cast<unsigned char*>(const_cast<char*>(MBEDTLS_OID_SERVER_AUTH));
+    server_auth.buf.len = MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH);
+    const auto serial_n = static_cast<int>(std::time(nullptr) & 0x7fffffff);
+    mbedtls_mpi_lset(&serial, serial_n == 0 ? 1 : serial_n);
+    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_crt_set_subject_key(&crt, &key);
+    mbedtls_x509write_crt_set_issuer_key(&crt, &key);
+    mbedtls_x509write_crt_set_subject_name(&crt, "CN=tanit-phone");
+    mbedtls_x509write_crt_set_issuer_name(&crt, "CN=tanit-phone");
+    mbedtls_x509write_crt_set_serial(&crt, &serial);
+    if (mbedtls_x509write_crt_set_validity(&crt, "20260101000000", "20351231235959") != 0
+        || mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1) != 0
+        || mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE) != 0
+        || mbedtls_x509write_crt_set_ext_key_usage(&crt, &server_auth) != 0
+        || mbedtls_x509write_crt_set_subject_alternative_name(&crt, sans.data()) != 0) {
+        err = "could not write the phone listener certificate";
+    } else {
+        unsigned char crt_pem[4096];
+        if (mbedtls_x509write_crt_pem(&crt, crt_pem, sizeof crt_pem, Rng::cb, &rng) != 0
+            || !write_text(crt_path, reinterpret_cast<char*>(crt_pem))) {
             err = "could not store the phone listener certificate";
         } else {
             ok = true;
@@ -179,8 +259,62 @@ bool make_identity(const std::filesystem::path& key_path, const std::filesystem:
     }
     mbedtls_mpi_free(&serial);
     mbedtls_x509write_crt_free(&crt);
-    mbedtls_pk_free(&key);
     return ok;
+}
+
+bool cert_covers(const mbedtls_x509_crt& crt, const std::vector<std::string>& ips)
+{
+    if (crt.v3_ext.len == 0)
+        return false;
+    bool dns = false;
+    std::vector<std::string> have;
+    for (const mbedtls_x509_sequence* cur = &crt.subject_alt_names; cur != nullptr; cur = cur->next) {
+        if (cur->buf.p == nullptr || cur->buf.len == 0)
+            continue;
+        mbedtls_x509_subject_alternative_name san;
+        std::memset(&san, 0, sizeof san);
+        if (mbedtls_x509_parse_subject_alt_name(&cur->buf, &san) != 0)
+            continue;
+        if (san.type == MBEDTLS_X509_SAN_DNS_NAME && san.san.unstructured_name.len == 11
+            && std::memcmp(san.san.unstructured_name.p, "tanit-phone", 11) == 0) {
+            dns = true;
+        } else if (san.type == MBEDTLS_X509_SAN_IP_ADDRESS && san.san.unstructured_name.len == 4) {
+            char text[16];
+            std::snprintf(text, sizeof text, "%u.%u.%u.%u", san.san.unstructured_name.p[0],
+                          san.san.unstructured_name.p[1], san.san.unstructured_name.p[2],
+                          san.san.unstructured_name.p[3]);
+            have.push_back(text);
+        }
+        mbedtls_x509_free_subject_alt_name(&san);
+    }
+    if (!dns)
+        return false;
+    for (const auto& ip : unique_ips(ips)) {
+        bool found = false;
+        for (const auto& row : have)
+            found = found || row == ip;
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+bool make_identity(const std::filesystem::path& key_path, const std::filesystem::path& crt_path,
+                   Rng& rng, std::string& err)
+{
+    if (!std::filesystem::exists(key_path) && !make_key(key_path, rng, err))
+        return false;
+    mbedtls_pk_context key;
+    mbedtls_pk_init(&key);
+    const std::string key_utf8 = key_path.string();
+    if (mbedtls_pk_parse_keyfile(&key, key_utf8.c_str(), nullptr, Rng::cb, &rng) != 0) {
+        mbedtls_pk_free(&key);
+        err = "could not read the phone listener key";
+        return false;
+    }
+    const bool wrote = write_cert(crt_path, key, rng, {"127.0.0.1"}, err);
+    mbedtls_pk_free(&key);
+    return wrote;
 }
 
 std::string local_address(const mbedtls_net_context& client)
@@ -318,6 +452,8 @@ void serve_one(mbedtls_ssl_context& ssl, mbedtls_net_context& backend, const std
             break;
         body.append(reinterpret_cast<char*>(buf), static_cast<size_t>(n));
     }
+    if (body.size() < need)
+        return;
     const std::string request = head + body.substr(0, need);
     size_t sent = 0;
     while (sent < request.size()) {
@@ -359,32 +495,128 @@ struct Bound {
     Bound() { mbedtls_net_init(&net); }
 };
 
-struct PhoneTls {
-    Rng rng;
+struct TlsIdentity {
     mbedtls_pk_context key{};
     mbedtls_x509_crt crt{};
     mbedtls_ssl_config conf{};
-    std::atomic<bool> stop{false};
-    std::vector<std::thread> workers;
-    std::mutex workers_mu;
-    std::mutex mu;
-    std::vector<std::unique_ptr<Bound>> bounds;
-    int port = 0;
-    int backend = 0;
 
-    PhoneTls()
+    TlsIdentity()
     {
         mbedtls_pk_init(&key);
         mbedtls_x509_crt_init(&crt);
         mbedtls_ssl_config_init(&conf);
     }
-    ~PhoneTls()
+    ~TlsIdentity()
     {
         mbedtls_ssl_config_free(&conf);
         mbedtls_x509_crt_free(&crt);
         mbedtls_pk_free(&key);
     }
+    TlsIdentity(const TlsIdentity&) = delete;
+    TlsIdentity& operator=(const TlsIdentity&) = delete;
 };
+
+struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+    int fd = -1;
+};
+
+struct PhoneTls {
+    Rng rng;
+    std::shared_ptr<TlsIdentity> identity;
+    std::atomic<bool> stop{false};
+    std::vector<Worker> workers;
+    std::mutex workers_mu;
+    std::mutex mu;
+    std::mutex identity_mu;
+    std::vector<std::unique_ptr<Bound>> bounds;
+    std::filesystem::path key_path;
+    std::filesystem::path crt_path;
+    int port = 0;
+    int backend = 0;
+};
+
+constexpr int k_max_workers = 32;
+constexpr int k_socket_timeout_sec = 180;
+
+void set_socket_timeout(int fd)
+{
+    if (fd < 0)
+        return;
+#if defined(_WIN32)
+    const DWORD timeout = static_cast<DWORD>(k_socket_timeout_sec) * 1000;
+    setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+               sizeof timeout);
+    setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout),
+               sizeof timeout);
+#else
+    timeval timeout{};
+    timeout.tv_sec = k_socket_timeout_sec;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+#endif
+}
+
+void cancel_socket(int fd)
+{
+    if (fd < 0)
+        return;
+#if defined(_WIN32)
+    shutdown(static_cast<SOCKET>(fd), SD_BOTH);
+#else
+    shutdown(fd, SHUT_RDWR);
+#endif
+}
+
+std::shared_ptr<TlsIdentity> current_identity(PhoneTls* tls)
+{
+    std::lock_guard<std::mutex> lock(tls->identity_mu);
+    return tls->identity;
+}
+
+bool prepare_identity(TlsIdentity& identity, PhoneTls& tls, std::string& err)
+{
+    const std::string key_utf8 = tls.key_path.string();
+    const std::string crt_utf8 = tls.crt_path.string();
+    if (mbedtls_pk_parse_keyfile(&identity.key, key_utf8.c_str(), nullptr, Rng::cb, &tls.rng) != 0
+        || mbedtls_x509_crt_parse_file(&identity.crt, crt_utf8.c_str()) != 0) {
+        err = "could not load the phone listener certificate";
+        return false;
+    }
+    if (mbedtls_ssl_config_defaults(&identity.conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0
+        || mbedtls_ssl_conf_own_cert(&identity.conf, &identity.crt, &identity.key) != 0) {
+        err = "could not prepare the phone listener";
+        return false;
+    }
+    mbedtls_ssl_conf_rng(&identity.conf, Rng::cb, &tls.rng);
+    mbedtls_ssl_conf_authmode(&identity.conf, MBEDTLS_SSL_VERIFY_NONE);
+    return true;
+}
+
+void reap_workers(PhoneTls& tls)
+{
+    std::vector<Worker> finished;
+    {
+        std::lock_guard<std::mutex> lock(tls.workers_mu);
+        auto keep = tls.workers.begin();
+        for (auto it = tls.workers.begin(); it != tls.workers.end(); ++it) {
+            if (it->done && it->done->load())
+                finished.push_back(std::move(*it));
+            else {
+                if (keep != it)
+                    *keep = std::move(*it);
+                ++keep;
+            }
+        }
+        tls.workers.erase(keep, tls.workers.end());
+    }
+    for (auto& worker : finished) {
+        if (worker.thread.joinable())
+            worker.thread.join();
+    }
+}
 
 void accept_loop(PhoneTls* raw, Bound* bound)
 {
@@ -397,36 +629,60 @@ void accept_loop(PhoneTls* raw, Bound* bound)
                 break;
             continue;
         }
+        reap_workers(*raw);
+        {
+            std::lock_guard<std::mutex> lock(raw->workers_mu);
+            if (static_cast<int>(raw->workers.size()) >= k_max_workers) {
+                mbedtls_net_free(&client);
+                continue;
+            }
+        }
+        set_socket_timeout(client.fd);
         std::string arrived = local_address(client);
         if (arrived == "0.0.0.0")
             arrived = bound->address;
         const std::string peer = peer_address(client);
         const int backend_port = raw->backend;
-        std::thread worker([raw, client, arrived, peer, backend_port]() mutable {
+        auto identity = current_identity(raw);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        const int fd = client.fd;
+        std::thread worker([raw, client, arrived, peer, backend_port, identity, done]() mutable {
             mbedtls_ssl_context ssl;
             mbedtls_ssl_init(&ssl);
             mbedtls_net_context backend_sock;
             mbedtls_net_init(&backend_sock);
             const std::string backend_port_text = std::to_string(backend_port);
-            if (mbedtls_ssl_setup(&ssl, &raw->conf) == 0) {
-                mbedtls_ssl_set_bio(&ssl, &client, mbedtls_net_send, mbedtls_net_recv, nullptr);
-                int hs = 0;
-                while ((hs = mbedtls_ssl_handshake(&ssl)) != 0) {
-                    if (hs != MBEDTLS_ERR_SSL_WANT_READ && hs != MBEDTLS_ERR_SSL_WANT_WRITE)
-                        break;
+            bool ready = false;
+            int hs = -1;
+            if (identity) {
+                ready = mbedtls_ssl_setup(&ssl, &identity->conf) == 0;
+                if (ready) {
+                    mbedtls_ssl_set_bio(&ssl, &client, mbedtls_net_send, mbedtls_net_recv, nullptr);
+                    hs = 0;
+                    while ((hs = mbedtls_ssl_handshake(&ssl)) != 0) {
+                        if (raw->stop.load())
+                            break;
+                        if (hs != MBEDTLS_ERR_SSL_WANT_READ && hs != MBEDTLS_ERR_SSL_WANT_WRITE)
+                            break;
+                    }
                 }
+            }
+            if (ready) {
                 if (hs == 0
                     && mbedtls_net_connect(&backend_sock, "127.0.0.1", backend_port_text.c_str(),
-                                           MBEDTLS_NET_PROTO_TCP) == 0)
+                                           MBEDTLS_NET_PROTO_TCP) == 0) {
+                    set_socket_timeout(backend_sock.fd);
                     serve_one(ssl, backend_sock, arrived, peer);
+                }
                 mbedtls_ssl_close_notify(&ssl);
             }
             mbedtls_net_free(&backend_sock);
             mbedtls_ssl_free(&ssl);
             mbedtls_net_free(&client);
+            done->store(true);
         });
         std::lock_guard<std::mutex> lock(raw->workers_mu);
-        raw->workers.push_back(std::move(worker));
+        raw->workers.push_back(Worker{std::move(worker), done, fd});
     }
 }
 
@@ -460,15 +716,22 @@ bool phone_tls_ensure(const std::filesystem::path& pair_file, std::string& pin, 
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);
     const std::string key_utf8 = key_path.string();
-    const std::string crt_utf8 = crt_path.string();
-    const bool parsed = mbedtls_pk_parse_keyfile(&key, key_utf8.c_str(), nullptr, Rng::cb, &rng) == 0
-                        && mbedtls_x509_crt_parse_file(&crt, crt_utf8.c_str()) == 0;
+    std::string crt_utf8 = crt_path.string();
+    bool parsed = mbedtls_pk_parse_keyfile(&key, key_utf8.c_str(), nullptr, Rng::cb, &rng) == 0
+                  && mbedtls_x509_crt_parse_file(&crt, crt_utf8.c_str()) == 0;
+    if (parsed && !cert_covers(crt, {"127.0.0.1"})) {
+        mbedtls_x509_crt_free(&crt);
+        mbedtls_x509_crt_init(&crt);
+        parsed = write_cert(crt_path, key, rng, {"127.0.0.1"}, err)
+                 && mbedtls_x509_crt_parse_file(&crt, crt_utf8.c_str()) == 0;
+    }
     if (parsed)
         pin = spki_pin(key);
     mbedtls_x509_crt_free(&crt);
     mbedtls_pk_free(&key);
     if (!parsed || pin.size() != 64) {
-        err = "could not read the phone listener certificate";
+        if (err.empty())
+            err = "could not read the phone listener certificate";
         return false;
     }
     return true;
@@ -489,21 +752,12 @@ PhoneTls* phone_tls_open(const std::filesystem::path& pair_file, int port, int b
         return nullptr;
     }
     const auto dir = pair_file.parent_path();
-    const std::string key_utf8 = (dir / "listener.key").string();
-    const std::string crt_utf8 = (dir / "listener.crt").string();
-    if (mbedtls_pk_parse_keyfile(&tls->key, key_utf8.c_str(), nullptr, Rng::cb, &tls->rng) != 0
-        || mbedtls_x509_crt_parse_file(&tls->crt, crt_utf8.c_str()) != 0) {
-        err = "could not load the phone listener certificate";
+    tls->key_path = dir / "listener.key";
+    tls->crt_path = dir / "listener.crt";
+    auto identity = std::make_shared<TlsIdentity>();
+    if (!prepare_identity(*identity, *tls, err))
         return nullptr;
-    }
-    if (mbedtls_ssl_config_defaults(&tls->conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
-                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0
-        || mbedtls_ssl_conf_own_cert(&tls->conf, &tls->crt, &tls->key) != 0) {
-        err = "could not prepare the phone listener";
-        return nullptr;
-    }
-    mbedtls_ssl_conf_rng(&tls->conf, Rng::cb, &tls->rng);
-    mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_NONE);
+    tls->identity = std::move(identity);
     tls->backend = backend;
     tls->port = port;
     return tls.release();
@@ -524,6 +778,19 @@ bool phone_tls_set_addresses(PhoneTls* tls, const std::vector<std::string>& addr
             seen = seen || have == address;
         if (!seen)
             want.push_back(address);
+    }
+    auto identity = current_identity(tls);
+    if (!identity || !cert_covers(identity->crt, want)) {
+        std::lock_guard<std::mutex> lock(tls->identity_mu);
+        identity = tls->identity;
+        if (!identity || !cert_covers(identity->crt, want)) {
+            if (!identity || !write_cert(tls->crt_path, identity->key, tls->rng, want, err))
+                return false;
+            auto next = std::make_shared<TlsIdentity>();
+            if (!prepare_identity(*next, *tls, err))
+                return false;
+            tls->identity = std::move(next);
+        }
     }
     std::vector<std::unique_ptr<Bound>> dropped;
     std::vector<std::string> missing;
@@ -593,14 +860,19 @@ void phone_tls_close(PhoneTls* tls)
     }
     for (auto& bound : bounds)
         stop_bound(*bound);
-    std::vector<std::thread> workers;
+    std::vector<Worker> workers;
     {
         std::lock_guard<std::mutex> lock(tls->workers_mu);
+        for (auto& worker : tls->workers) {
+            if (!worker.done || !worker.done->load())
+                cancel_socket(worker.fd);
+        }
         workers.swap(tls->workers);
     }
-    for (auto& worker : workers)
-        if (worker.joinable())
-            worker.join();
+    for (auto& worker : workers) {
+        if (worker.thread.joinable())
+            worker.thread.join();
+    }
     delete tls;
 }
 
@@ -779,8 +1051,6 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
         if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || n == 0)
             break;
         if (n < 0) {
-            if (!raw.empty())
-                break;
             err = "the peer closed the connection";
             finish();
             return false;
@@ -811,6 +1081,12 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
         code = code * 10 + (status[i] - '0');
     http = code;
     body = raw.substr(split + 4);
+    const std::string head = raw.substr(0, split);
+    const std::size_t need = content_length(head);
+    if (need > 0 && body.size() < need) {
+        err = "the peer response was truncated";
+        return false;
+    }
     return code >= 200 && code < 300;
 }
 

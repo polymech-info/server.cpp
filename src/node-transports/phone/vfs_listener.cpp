@@ -7,6 +7,8 @@
 #include "android/constants_android.hpp"
 #include "android/pm_android_secure_store.hpp"
 #include "android/pm_android_servers.hpp"
+#include "pm/node/phone_host.hpp"
+#include "pm/node/phone_share_presets.hpp"
 
 #include "core/settings_portable.hpp"
 #include "core/settings_store.hpp"
@@ -25,7 +27,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <arpa/inet.h>
+#include <functional>
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
@@ -35,6 +39,7 @@
 #include <ifaddrs.h>
 #include <map>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -53,10 +58,18 @@ namespace {
 std::mutex g_mu;
 std::mutex folder_mu;
 std::uint64_t g_generation = 0;
+std::uint64_t g_ticket_seq = 0;
 std::uint64_t g_ticket = 0;
+std::uint64_t g_guest_ticket = 0;
 PeerListener g_listener;
 std::string g_profile;
 std::string g_authority;
+
+std::string live_profile()
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_profile;
+}
 
 std::string json_string(const nlohmann::json& obj, const char* key)
 {
@@ -153,7 +166,8 @@ std::vector<LocalNetwork> read_interface_networks()
 
 struct NetCache {
     std::mutex mu;
-    std::uint64_t epoch = 0;
+    std::condition_variable cv;
+    bool scanning = false;
     std::int64_t at_ms = 0;
     std::vector<LocalNetwork> rows;
 };
@@ -166,25 +180,24 @@ std::vector<LocalNetwork> local_networks()
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
-    {
-        std::lock_guard<std::mutex> lock(cache.mu);
-        if (cache.at_ms > 0 && now >= cache.at_ms && now - cache.at_ms < 2000)
-            return cache.rows;
+    std::unique_lock<std::mutex> lock(cache.mu);
+    if (cache.at_ms > 0 && now >= cache.at_ms && now - cache.at_ms < 2000)
+        return cache.rows;
+    if (cache.scanning) {
+        cache.cv.wait(lock, [&] { return !cache.scanning; });
+        return cache.rows;
     }
-    std::uint64_t mine = 0;
-    {
-        std::lock_guard<std::mutex> lock(cache.mu);
-        mine = ++cache.epoch;
-    }
+    cache.scanning = true;
+    lock.unlock();
     auto rows = read_interface_networks();
     const auto finished = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now().time_since_epoch())
                               .count();
-    std::lock_guard<std::mutex> lock(cache.mu);
-    if (cache.epoch != mine)
-        return cache.rows;
+    lock.lock();
     cache.rows = std::move(rows);
     cache.at_ms = finished;
+    cache.scanning = false;
+    cache.cv.notify_all();
     return cache.rows;
 }
 
@@ -935,6 +948,13 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"audio", peer.allow_peer.audio.empty() ? "off" : peer.allow_peer.audio},
         {"video", peer.allow_peer.video.empty() ? "off" : peer.allow_peer.video},
         {"search", peer.allow_peer.search.empty() ? "off" : peer.allow_peer.search},
+        {"chat", peer.allow_peer.chat.empty() ? "off" : peer.allow_peer.chat},
+        {"tools", peer.allow_peer.tools.empty() ? "off" : peer.allow_peer.tools},
+        {"share_preset",
+         share_preset_for_peer(live_profile(), peer.id, pm::lan::peer_is_guest(peer),
+                               peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use",
+                               peer.allow_peer.tools == "on" || peer.allow_peer.tools == "use")
+             .id},
         {"mounts", std::move(mounts)},
         {"folders", std::move(folders)},
         {"allMounts", all_mounts},
@@ -943,6 +963,7 @@ nlohmann::json peer_json(const pm::lan::Peer& peer)
         {"networks", peer.allow_peer.networks},
         {"allow_peer", pm::lan::allow_peer_json(peer.allow_peer)},
         {"has_token", !peer.token_sha256.empty()},
+        {"guest", pm::lan::peer_is_guest(peer)},
     };
 }
 
@@ -1054,7 +1075,8 @@ std::vector<std::string> order_dial_urls(const std::string& id, const std::vecto
         bool rejected = false;
         if (hit != marks.end()) {
             rejected = hit->second.pin_rejected;
-            if (!rejected && hit->second.ok_ms > 0 && now - hit->second.ok_ms < 5 * 60 * 1000)
+            if (!rejected && hit->second.ok_ms > 0 && hit->second.ok_ms >= hit->second.fail_ms
+                && now - hit->second.ok_ms < 5 * 60 * 1000)
                 ok = hit->second.ok_ms;
             cooled = !rejected && hit->second.retry_after_ms > now;
         }
@@ -1078,6 +1100,29 @@ std::vector<std::string> order_dial_urls(const std::string& id, const std::vecto
     for (const auto& item : items)
         ordered.push_back(item.url);
     return ordered;
+}
+
+bool refuse_guest_files(const pm::lan::Peer& peer, std::string& err)
+{
+    if (!pm::lan::peer_is_guest(peer))
+        return false;
+    err = "a guest can only use chat";
+    return true;
+}
+
+bool refuse_guest_access(const pm::lan::Peer& peer, pm::lan::VfsGrant vfs, const std::string& audio,
+                         const std::string& video, const std::string& search, std::string& err)
+{
+    if (!pm::lan::peer_is_guest(peer))
+        return false;
+    const bool files = vfs != pm::lan::VfsGrant::Off;
+    const bool mic = audio == "on" || audio == "use";
+    const bool cam = video == "on" || video == "use";
+    const bool lib = search == "metadata" || search == "content" || search == "ask";
+    if (!files && !mic && !cam && !lib)
+        return false;
+    err = "a guest can only use chat";
+    return true;
 }
 
 } // namespace
@@ -1137,6 +1182,10 @@ PhoneVfsInfo sync_listener(const std::string& profile_dir)
         return pm::android::secure_encrypt(token, stored, err);
     };
     host.networks = [] { return local_networks(); };
+    phone_chat_bind_listener(host, profile_dir);
+    host.enter = [profile_dir] {
+        media::portable_settings::set_profile_dir_override(profile_dir);
+    };
     if (!g_listener.start(std::move(host), err)) {
         info.authority = authority;
         info.error = err.empty() ? "could not start the shared-folder listener" : err;
@@ -1183,12 +1232,45 @@ std::string phone_lan_state(const std::string& profile_dir)
 {
     if (!profile_ok(profile_dir))
         return "{\"peers\":[],\"networks\":[]}";
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (g_profile.empty())
+            g_profile = profile_dir;
+    }
     std::string err;
     const std::string authority = load_or_create_authority(profile_dir, err);
+    pm::lan::PairStore store(pair_file(profile_dir));
     nlohmann::json body = nlohmann::json::parse(
-        peer_state_json(pm::lan::PairStore(pair_file(profile_dir)), authority, local_networks()), nullptr, false);
+        peer_state_json(store, authority, local_networks()), nullptr, false);
     if (!body.is_object()) {
         body = nlohmann::json{{"peers", nlohmann::json::array()}, {"networks", nlohmann::json::array()}};
+    }
+    if (body.contains("peers") && body["peers"].is_array()) {
+        std::vector<pm::lan::Peer> rows;
+        std::string load_err;
+        if (!store.load(rows, load_err))
+            rows.clear();
+        for (auto& row : body["peers"]) {
+            if (!row.is_object())
+                continue;
+            const std::string id = row.value("id", "");
+            const pm::lan::Peer* peer = nullptr;
+            for (const auto& candidate : rows) {
+                if (candidate.id == id) {
+                    peer = &candidate;
+                    break;
+                }
+            }
+            const bool guest = peer ? pm::lan::peer_is_guest(*peer) : id.rfind("web-", 0) == 0;
+            const std::string chat = row.value("chat", "off");
+            const std::string tools = row.value("tools", "off");
+            const bool chat_on = chat == "on" || chat == "use";
+            const bool tools_on = tools == "on" || tools == "use";
+            row["guest"] = guest;
+            row["share_preset"] = chat_on
+                ? share_preset_for_peer(profile_dir, id, guest, chat_on, tools_on).id
+                : "off";
+        }
     }
     if (authority.empty()) {
         const std::string why = err.empty() ? "could not name this phone" : err;
@@ -1253,7 +1335,12 @@ bool phone_lan_set_grant(const std::string& profile_dir, const std::string& id, 
     }
     std::lock_guard<std::mutex> hold(folder_mu);
     pm::lan::Peer peer;
-    if (!pm::lan::PairStore(pair_file(profile_dir)).set_grant(id, grant, networks, peer, err))
+    pm::lan::PairStore store(pair_file(profile_dir));
+    if (!store.find(id, peer, err))
+        return false;
+    if (refuse_guest_access(peer, grant, "off", "off", "off", err))
+        return false;
+    if (!store.set_grant(id, grant, networks, peer, err))
         return false;
     note(false, "[phone-vfs] grant peer=" + peer.id + " vfs=" + pm::lan::vfs_grant_name(peer.allow_peer.vfs)
                     + " networks=" + std::to_string(peer.allow_peer.networks.size())
@@ -1289,8 +1376,12 @@ bool phone_lan_set_access(const std::string& profile_dir, const std::string& id,
     }
     std::lock_guard<std::mutex> hold(folder_mu);
     pm::lan::Peer peer;
-    if (!pm::lan::PairStore(pair_file(profile_dir))
-             .set_access(id, grant, networks, audio, video, search, peer, err))
+    pm::lan::PairStore store(pair_file(profile_dir));
+    if (!store.find(id, peer, err))
+        return false;
+    if (refuse_guest_access(peer, grant, audio, video, search, err))
+        return false;
+    if (!store.set_access(id, grant, networks, audio, video, search, peer, err))
         return false;
     note(false, "[phone-vfs] access peer=" + peer.id + " audio=" + peer.allow_peer.audio
                     + " video=" + peer.allow_peer.video + " search=" + peer.allow_peer.search);
@@ -1325,6 +1416,8 @@ bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,
         err = "this device is not paired";
         return false;
     }
+    if (refuse_guest_files(current, err))
+        return false;
     pm::lan::Peer peer;
     if (!store.set_grant(id, current.allow_peer.vfs, current.allow_peer.networks, peer, err,
                          current.allow_peer.revision, {}, &mounts))
@@ -1594,6 +1687,8 @@ bool phone_lan_grant_folder(const std::string& profile_dir, const std::string& i
         err = "folder access is off, read, or write";
         return false;
     }
+    if (access != "off" && refuse_guest_files(*target, err))
+        return false;
     const bool already = bookmark_shared(profile_dir, path, err);
     if (!err.empty())
         return false;
@@ -1986,11 +2081,20 @@ bool phone_lan_announce(const std::string& profile_dir, const std::string& id, c
         err = "no profile";
         return false;
     }
-    const PhoneVfsInfo info = sync_listener(profile_dir);
-    if (!info.listening || info.authority.empty()) {
-        err = info.error.empty() ? "this phone is not listening" : info.error;
+    // Announce must not start the socket. Pause and a closed share keep the
+    // pair and the pin, and they publish no address.
+    std::string uris;
+    PhoneVfsInfo info = phone_vfs_status(uris);
+    if (info.authority.empty())
+        info.authority = load_or_create_authority(profile_dir, err);
+    if (info.authority.empty())
         return false;
+    if (info.pin.size() != 64) {
+        if (!phone_tls_ensure(pair_file(profile_dir), info.pin, err))
+            return false;
     }
+    if (!info.listening)
+        info.port = 0;
     return peer_announce_json(pm::lan::PairStore(pair_file(profile_dir)), id, info.authority, name, info.port,
                               info.pin, local_networks(), rotate, json, err);
 }
@@ -2070,8 +2174,8 @@ std::string phone_lan_open_ticket(const std::string& profile_dir, const std::str
             return nlohmann::json{{"ok", false}, {"error", "this phone is not listening"}}.dump();
         }
         ++g_generation;
-        ++g_ticket;
-        ticket_id = g_ticket;
+        ticket_id = ++g_ticket_seq;
+        g_ticket = ticket_id;
         if (!g_listener.open_pair_window(name, host, uri, err)) {
             return nlohmann::json{{"ok", false}, {"error", err.empty() ? "could not open a pairing window" : err}}
                 .dump();
@@ -2120,8 +2224,15 @@ std::string phone_lan_open_ticket(const std::string& profile_dir, const std::str
 void phone_lan_close_ticket(std::uint64_t ticket)
 {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (ticket != 0 && ticket == g_ticket)
+    if (ticket == 0)
+        return;
+    if (ticket == g_ticket) {
+        g_ticket = 0;
         g_listener.close_pair_window();
+    } else if (ticket == g_guest_ticket) {
+        g_guest_ticket = 0;
+        g_listener.close_guest_window();
+    }
 }
 
 bool phone_lan_remember_peer(const std::string& profile_dir, const std::string& id,
@@ -2197,6 +2308,96 @@ bool phone_lan_remember_mutual(const std::string& profile_dir, const std::string
     pm::lan::Peer peer;
     return pm::lan::PairStore(pair_file(profile_dir))
         .set_dial(id, name, std::vector<std::string>{url}, tls_fp, stored, inbound, peer, err);
+}
+
+bool phone_host_profile_ok(const std::string& profile_dir)
+{
+    return profile_ok(profile_dir);
+}
+
+std::filesystem::path phone_host_pair_file(const std::string& profile_dir)
+{
+    return pair_file(profile_dir);
+}
+
+std::string phone_host_live_profile()
+{
+    return live_profile();
+}
+
+void phone_host_bind_profile_if_empty(const std::string& profile_dir)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_profile.empty())
+        g_profile = profile_dir;
+}
+
+nlohmann::json phone_host_peer_json(const pm::lan::Peer& peer)
+{
+    return peer_json(peer);
+}
+
+std::vector<LocalNetwork> phone_host_local_networks()
+{
+    return local_networks();
+}
+
+std::vector<LocalNetwork> phone_host_ticket_networks()
+{
+    return ticket_networks();
+}
+
+void phone_host_note(bool warn, const std::string& line)
+{
+    note(warn, line);
+}
+
+std::mutex& phone_host_folder_mu()
+{
+    return folder_mu;
+}
+
+PhoneHostGuestWindow phone_host_open_guest_window(const std::string& profile_dir)
+{
+    PhoneHostGuestWindow out;
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!g_listener.listening() || g_profile != profile_dir) {
+        out.error = "this phone is not listening";
+        return out;
+    }
+    ++g_generation;
+    out.ticket = ++g_ticket_seq;
+    g_guest_ticket = out.ticket;
+    if (!g_listener.open_guest_window(out.secret, out.error)) {
+        if (out.error.empty())
+            out.error = "could not open a guest ticket";
+        return out;
+    }
+    out.port = g_listener.port();
+    out.pin = g_listener.pin();
+    out.ok = true;
+    return out;
+}
+
+bool phone_host_guest_window_live(const std::string& profile_dir, std::uint64_t ticket, int& port,
+                                  std::string& pin)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_guest_ticket != ticket || g_profile != profile_dir || !g_listener.listening()) {
+        if (g_guest_ticket == ticket)
+            g_listener.close_guest_window();
+        return false;
+    }
+    port = g_listener.port();
+    pin = g_listener.pin();
+    return true;
+}
+
+void phone_host_close_guest_window(std::uint64_t ticket)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (ticket != 0 && ticket == g_guest_ticket)
+        g_listener.close_guest_window();
 }
 
 } // namespace pm::node

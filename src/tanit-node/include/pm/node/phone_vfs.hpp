@@ -5,8 +5,11 @@
 // and the interfaces. Pair rows and the grant check are shared C++.
 //
 // The socket lives in the app process. It is up while a folder bookmark is
-// shared. A sleeping process is an offline peer. This is not a second daemon.
+// shared, a pairing window is open, or chat share starts it. A sleeping
+// process is an offline peer. This is not a second daemon. Chat grants and
+// the guest browser ticket are pm/node/phone_chat.hpp.
 
+#include <cstdint>
 #include <string>
 
 namespace pm::node {

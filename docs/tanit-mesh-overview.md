@@ -14,8 +14,8 @@ A cell is **serve** when that platform mounts the route, **call** when an app on
 | Folders (`/v1/vfs`) | serve | serve | serve | call, both ways |
 | Live mic / speakers (`/v1/audio`) | serve, when `FEATURE_AUDIO_SOURCES` | serve, same flag | not mounted | call the desktop only |
 | Live camera / screen (`/v1/video`) | serve, when `FEATURE_VIDEO` and `FEATURE_VIDEO_STREAM`. `video_control` stays off | serve, including `/v1/video/control` | not mounted | no caller |
-| Chat and the LLM | not mounted. `/v1/models` is the one exception below | serve | not mounted (`llm` off) | call the desktop agent |
-| Tools, host, consent | not mounted | serve | not mounted | call consent and completions on the desktop agent |
+| Chat and the LLM | not mounted. `/v1/models` is the one exception below | serve | serve a chat slice while a live chat grant is on: models, credit, session list, completions. Guest pages on the same TLS port | call the desktop agent. Compose Chat stays local or LAN |
+| Tools, host, consent | not mounted | serve | tools grant can run the in-turn loop. Host stays off. Consent and ask routes are stubs | call consent and completions on the desktop agent |
 
 `node serve` features are `node_features()` in `packages/server.cpp/src/base/include/pm/server/options.hpp`. The phone listener's feature struct is `phone_features()` in `features.hpp`. Audio and video stay off there until those routes are registered.
 
@@ -50,18 +50,21 @@ The phone sends the token from the computer QR, stored as the LAN server `api_ke
 
 ### Chat (LLM server)
 
-The LLM is a desktop process: `llm agent --serve`. The phone is a client of that process.
+Desktop `llm agent --serve` is the full daemon. The phone listener mounts a
+chat slice of the same turn loop. Phone Chat can still dial a desktop agent.
+The remaining phone gaps are in `android/docs/llm-server-android.md`.
 
 | Piece | Role |
 |---|---|
 | Completions, sessions, models, speak, realtime | Desktop agent routes in `node-features/agent/`. The turn loop stays in `packages/llm.cpp`. |
-| Phone Chat | `LanAgentSession.kt` posts `/v1/chat/completions` to the saved LAN server. `PhoneHost.kt` posts `/v1/chat/consent`. |
+| Phone Chat | Local Compose, or `LanAgentSession.kt` posting `/v1/chat/completions` to the saved LAN server. `PhoneHost.kt` posts `/v1/chat/consent`. |
 | A computer pairing code | Stores that LAN server (`lan-agent` + `pair_id`) and remembers the peer via `nativeLanRememberPeer`. `LanPair.kt` / `LanComputer.kt`. |
 | `node serve` | `llm`, `tools`, and `host` are off. `/v1/chat/completions` is 404. `/v1/models` is allowed when `lan` is on; no feature flip. |
-| Phone listener | `llm` is off. Completions are not registered. |
-| Phone → phone chat | Missing. Neither phone mounts the agent. |
+| Phone listener | `phone_agent.cpp` mounts models, credit, sessions, events, completions, consent, ask, and path-tools/call while a live chat grant is on. Guest browsers pair at `/pair` and load the web shell from the same TLS port. |
+| Phone → phone chat | The serving phone can answer. Phone Chat cannot yet pick another phone as its LAN agent. |
+| Guest browser | Phone only. Desktop does not serve the web shell. |
 
-Chat on the pair row is a grant (`on` / `off`). It is not a second server. A phone with `chat=off` on the desktop's row is refused by the desktop agent. The phone's own row cannot host the agent.
+Chat on the pair row is a grant (`on` / `off`). It is not a second server. A phone with `chat=off` on the desktop's row is refused by the desktop agent.
 
 ## 2. Pairing and grants
 
@@ -71,7 +74,7 @@ Each device stores its own `lan/devices.json` (`PairStore` version 3). A new con
 |---|---|---|
 | Listener | HTTP on loopback, Schannel TLS proxy on the LAN. Tray node is `node serve` on 8092 / TLS 8093. The agent stays on 8090 / 8091. | `PeerListener`: httplib on 127.0.0.1, mbedtls on the public port. The default range is 8092–8100 (`peer_listener.hpp`). |
 | Pair file | `%APPDATA%\PolyMech\tanit\lan\devices.json` | `files/tanit-profile/lan/devices.json` |
-| Who edits the grant | Settings → Devices. Folder access is Off / Read / Write. Audio, video, chat, tools, and wake are switches. | Paired devices. Folder access and networks only. `nativeLanSetGrant` writes `vfs` and networks. It does not write audio, video, chat, tools, or wake. |
+| Who edits the grant | Settings → Devices. Folder access is Off / Read / Write. Audio, video, chat, tools, and wake are switches. | Paired devices writes folders, networks, Chat, Tools, and chat lifetime. Share Tanit Chat turns Chat on for a guest and grants the share networks. Audio, video, and wake stay off. |
 | What a computer QR does on the phone | — | Saves the LAN chat server. Opens chat. Does not add a paired-device card. |
 | What a phone QR does on the other phone | — | `nativeLanRememberPeer` writes the pair row (`urls`, pin, wrapped dial token). |
 
@@ -629,7 +632,7 @@ Rows 1–6 in `tanit-mesh.md` §11 are done. These are the gaps this map still s
 | 2 | Places dials `lan/peers.json` while the grant lives in `devices.json` | done | `phone::peers()` prefers dialable rows from `devices.json`; `peers.json` is fallback |
 | 3 | The phone treats a computer QR as a chat server and a phone QR as a pair | done (chat transport partial) | Computer QR writes `nativeLanRememberPeer` and the `lan-agent` row keeps the pair id as `pair_id` (`ServerProfile`). Folders, the sidebar's Shared folders, audio, the phone announce, the log shipper, and the Settings chat key resolve through `LanComputer` → `nativeLanPeerDial(pair_id)`. A profile with only the legacy `lan-agent` key falls back to that key. `nativeLanPeerDial` no longer needs `allow_peer.vfs`, because that grant is what the peer may do on this phone, not how this phone dials it. Still open inside this row: the native chat/realtime session reads `base_url` and `api_key` from the `lan-agent` row, not from the pair row |
 | 4 | The phone sidebar names folders `vfs://peer/<id>/` | done | New refs are `vfs://<device-id>/<mount>/…`. Old `vfs://peer/` bookmarks still resolve |
-| 5 | Paired devices on the phone can edit folders only | done | Card edits folders and networks only. Audio/video stay off in `phone_features` |
+| 5 | Paired devices on the phone can edit folders only | done | Card edits folders, networks, Chat, Tools, and chat lifetime. Share Tanit Chat turns Chat on for a guest. Audio/video stay off in `phone_features` |
 | 6 | No client pulls a phone mic or a phone camera, and no phone client pulls desktop video | open | Blocked, not stubbed. `listener.cpp` mounts no `/v1/audio/*` or `/v1/video/*` route and `phone_features()` keeps both off (todo 1). No flag path or thin route exists to build on, and this pass does not invent a mic or camera stack. Needs phone audio/video routes first (gated by `audio.capture` / `video.capture`), then desktop and phone clients |
 | 7 | `node serve` flips `llm` on to authorize `/v1/models` | done | `/v1/models` is allowed when `lan` is on. No feature flip |
 | 8 | Both listener pins are not in the QR | parked | Same as `tanit-mesh.md` |

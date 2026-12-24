@@ -23,7 +23,7 @@ The target source groups are [node-core](src/node-core/README.md),
 | Module | Where | Who compiles it |
 | --- | --- | --- |
 | VFS routes | [vfs.cpp](src/node-features/vfs/vfs.cpp), [vfs.hpp](src/base/include/pm/server/vfs.hpp) | `pm-server-lib`, and the phone image |
-| Route flags | [features.hpp](src/base/include/pm/server/features.hpp) | header only. Phone turns llm, tools, and host off |
+| Route flags | [features.hpp](src/base/include/pm/server/features.hpp) | header only. Phone starts with llm, tools, and host off. A live chat grant turns llm on |
 | Node options | [options.hpp](src/base/include/pm/server/options.hpp) | header only. Listener limits, features, LAN, serve-key capabilities |
 | Desktop seams | [desktop.hpp](src/tanit-node/include/pm/node/desktop.hpp) | header only. Principals, route policies, router registration, optional agent layer |
 | Bearer parse | [secret.hpp](src/base/include/pm/server/secret.hpp) | header only |
@@ -33,7 +33,7 @@ The target source groups are [node-core](src/node-core/README.md),
 | Desktop listener | [node.cpp](src/node-features/agent/node.cpp) and [node_llm](src/node-features/agent/node_llm.cpp), [node_chat](src/node-features/agent/node_chat.cpp), [node_realtime](src/node-features/agent/node_realtime.cpp), [node_audio](src/node-features/audio/node_audio.cpp), [node_video](src/node-features/video/node_video.cpp), [node_host](src/node-features/agent/node_host.cpp), [node_lan](src/node-features/agent/node_lan.cpp) | host, via `pm_llm_sources(cli)`. Includes the agent and settings |
 | LAN proxy | [lan_win.cpp](src/node-transports/desktop/lan_win.cpp) / [lan_stub.cpp](src/node-transports/desktop/lan_stub.cpp), [lan_qr.cpp](src/node-transports/desktop/lan_qr.cpp) | `pm_server_add_lan` |
 | mDNS | [mdns_win.cpp](src/node-transports/desktop/mdns_win.cpp) / [mdns_stub.cpp](src/node-transports/desktop/mdns_stub.cpp) | `pm_server_add_mdns` |
-| Phone glue | [node.cpp](src/node-core/lifecycle/node.cpp), [vfs_listener.cpp](src/node-transports/phone/vfs_listener.cpp), [phone_vfs.hpp](src/tanit-node/include/pm/node/phone_vfs.hpp) | Android `tanit_node_phone` only |
+| Phone glue | [node.cpp](src/node-core/lifecycle/node.cpp), [vfs_listener.cpp](src/node-transports/phone/vfs_listener.cpp), [phone_vfs.hpp](src/tanit-node/include/pm/node/phone_vfs.hpp), [phone_chat_host.cpp](src/node-transports/phone/phone_chat_host.cpp), [phone_chat.hpp](src/tanit-node/include/pm/node/phone_chat.hpp) | Android `tanit_node_phone` only |
 | Host wiring | [host.cmake](cmake/host.cmake) | included by the repo root |
 | Source ownership | [sources.cmake](cmake/sources.cmake) | canonical portable, transport, agent, bookmark, and phone groups while files move |
 | Version CLI | [cli/main.cpp](cli/main.cpp) | top-level `pm-server` only. The host does not build it |

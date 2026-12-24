@@ -163,6 +163,12 @@ struct Shared {
             send(res, 403, body);
             return false;
         }
+        if (pm::lan::peer_is_guest(peer)
+            && !(host.guest_allows && host.guest_allows(req))) {
+            note(true, where(req) + " deny guest route peer=" + peer.id);
+            send(res, 403, refusal("EGUEST", "This guest can only use chat."));
+            return false;
+        }
         note(false, where(req) + " ok peer=" + peer.id);
         return true;
     }
@@ -187,6 +193,12 @@ struct PeerListener::Impl {
     std::chrono::steady_clock::time_point pair_expires{};
     int pair_failures = 0;
     std::chrono::steady_clock::time_point pair_locked{};
+    std::atomic<bool> guest_open{false};
+    std::string guest_secret;
+    bool guest_held = false;
+    std::uint64_t guest_generation = 0;
+    std::uint64_t guest_held_generation = 0;
+    std::chrono::steady_clock::time_point guest_expires{};
 };
 
 bool fill_random(std::uint8_t* out, std::size_t n)
@@ -320,7 +332,7 @@ std::string PeerListener::pin() const
 
 bool PeerListener::pairing() const
 {
-    return impl_->pair_open.load();
+    return impl_->pair_open.load() || impl_->guest_open.load();
 }
 
 bool PeerListener::open_pair_window(const std::string& name, const std::string& host, std::string& uri,
@@ -385,6 +397,46 @@ void PeerListener::close_pair_window()
     ++impl_->pair_generation;
 }
 
+bool PeerListener::open_guest_window(std::string& secret, std::string& err)
+{
+    secret.clear();
+    err.clear();
+    std::uint8_t raw[16];
+    if (!fill_random(raw, sizeof raw)) {
+        err = "could not open a guest ticket";
+        return false;
+    }
+    const std::string next = "tg1_" + media::strutil::base64url(raw, sizeof raw);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (!impl_->server || impl_->pin.size() != 64 || impl_->port <= 0) {
+            err = "this phone is not listening";
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (impl_->pair_failures >= 8 && now < impl_->pair_locked) {
+            err = "too many pairing attempts";
+            return false;
+        }
+        ++impl_->guest_generation;
+        impl_->guest_secret = next;
+        impl_->guest_held = false;
+        impl_->guest_open = true;
+        impl_->guest_expires = now + std::chrono::seconds(300);
+    }
+    secret = next;
+    return true;
+}
+
+void PeerListener::close_guest_window()
+{
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->guest_open = false;
+    impl_->guest_secret.clear();
+    impl_->guest_held = false;
+    ++impl_->guest_generation;
+}
+
 void PeerListener::stop()
 {
     impl_->watch_stop.store(true);
@@ -404,6 +456,10 @@ void PeerListener::stop()
         impl_->pair_secret.clear();
         impl_->pair_held = false;
         ++impl_->pair_generation;
+        impl_->guest_open = false;
+        impl_->guest_secret.clear();
+        impl_->guest_held = false;
+        ++impl_->guest_generation;
     }
     if (watch.joinable())
         watch.join();
@@ -443,7 +499,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
 
     // Step 1. A network nobody was granted learns nothing, not even the name.
     // Reject oversized Content-Length before the body is buffered.
-    server->set_pre_routing_handler([shared](const httplib::Request& req, httplib::Response& res) {
+    server->set_pre_routing_handler([this, shared](const httplib::Request& req, httplib::Response& res) {
         if (shared->host.enter)
             shared->host.enter();
         if (req.has_header("Content-Length")) {
@@ -459,13 +515,20 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         }
         if (req.method == "POST" && req.path == "/v1/lan/pair")
             return httplib::Server::HandlerResponse::Unhandled;
-        if (!shared->store.any_peer_on(arrived_on(req))) {
+        // Guest pages are not a /v1 route. A pairing window has to show /pair
+        // before any grant names this network. After that, a live chat share
+        // is enough to load the shell. The token still gates /v1.
+        const auto features = shared->host.features ? shared->host.features() : pm::server::phone_features();
+        const bool guest_get = req.method == "GET" && req.path.rfind("/v1/", 0) != 0
+                               && req.path != "/health" && req.path != "/ready";
+        const bool guest_page =
+            guest_get && (impl_->guest_open.load() || impl_->pair_open.load() || features.llm);
+        if (!guest_page && !shared->store.any_peer_on(arrived_on(req))) {
             shared->note(true, shared->where(req) + " deny network");
             send(res, 403, refusal("ENETWORK", "This network is not granted."));
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (req.path.rfind("/v1/", 0) == 0
-            && !pm::server::route_enabled(pm::server::phone_features(), req.path)) {
+        if (req.path.rfind("/v1/", 0) == 0 && !pm::server::route_enabled(features, req.path)) {
             send(res, 404, refusal("ENOTFOUND", "That route is not on this device."));
             return httplib::Server::HandlerResponse::Handled;
         }
@@ -481,18 +544,25 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         const std::string secret = body.value("secret", std::string{});
         const std::string device_id = body.value("device_id", std::string{});
         const std::string device_name = body.value("device_name", std::string{});
+        bool guest_ticket = false;
         bool mismatch = false;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
             const auto now = std::chrono::steady_clock::now();
-            if (!impl_->pair_open) {
-                send(res, 404, refusal("EPAIR", "No pairing window is open."));
-                return;
-            }
-            if (now >= impl_->pair_expires) {
+            if (impl_->pair_open && now >= impl_->pair_expires) {
                 impl_->pair_open = false;
                 impl_->pair_secret.clear();
-                send(res, 410, refusal("EPAIR", "The pairing window expired."));
+                impl_->pair_held = false;
+                ++impl_->pair_generation;
+            }
+            if (impl_->guest_open && now >= impl_->guest_expires) {
+                impl_->guest_open = false;
+                impl_->guest_secret.clear();
+                impl_->guest_held = false;
+                ++impl_->guest_generation;
+            }
+            if (!impl_->pair_open && !impl_->guest_open) {
+                send(res, 404, refusal("EPAIR", "No pairing window is open."));
                 return;
             }
             if (impl_->pair_failures >= 8 && now < impl_->pair_locked) {
@@ -500,7 +570,11 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 send(res, 429, refusal("EPAIR", "Too many pairing attempts."));
                 return;
             }
-            if (!same_secret(secret, impl_->pair_secret)) {
+            const bool native_ok = impl_->pair_open && same_secret(secret, impl_->pair_secret);
+            const bool guest_ok = impl_->guest_open && same_secret(secret, impl_->guest_secret);
+            if (guest_ok)
+                guest_ticket = true;
+            else if (!native_ok) {
                 ++impl_->pair_failures;
                 if (impl_->pair_failures >= 8)
                     impl_->pair_locked = now + std::chrono::seconds(30);
@@ -520,6 +594,15 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         const std::string return_token = body.value("return_token", std::string{});
         const std::string tls_fp = body.value("tls_fp", std::string{});
         const bool mutual = !listen.empty() || !return_token.empty();
+        if (guest_ticket) {
+            if (!pm::lan::guest_peer_id(device_id) || mutual || !tls_fp.empty()) {
+                send(res, 400, refusal("EPAIR", "A guest pairing is not valid."));
+                return;
+            }
+        } else if (pm::lan::guest_peer_id(device_id)) {
+            send(res, 400, refusal("EPAIR", "A guest pairing is not valid."));
+            return;
+        }
         bool pin_ok = tls_fp.size() == 64;
         for (unsigned char c : tls_fp) {
             if (!pin_ok)
@@ -533,19 +616,29 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         std::uint64_t generation = 0;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
-            if (impl_->pair_held) {
+            bool& held = guest_ticket ? impl_->guest_held : impl_->pair_held;
+            if (held) {
                 send(res, 409, refusal("EPAIR", "Pairing is already being saved."));
                 return;
             }
-            if (!impl_->pair_open) {
+            const bool open = guest_ticket ? impl_->guest_open.load() : impl_->pair_open.load();
+            const auto expires = guest_ticket ? impl_->guest_expires : impl_->pair_expires;
+            const std::string& held_secret = guest_ticket ? impl_->guest_secret : impl_->pair_secret;
+            if (!open) {
                 send(res, 404, refusal("EPAIR", "No pairing window is open."));
                 return;
             }
             const auto now = std::chrono::steady_clock::now();
-            if (now >= impl_->pair_expires) {
-                impl_->pair_open = false;
-                impl_->pair_secret.clear();
-                ++impl_->pair_generation;
+            if (now >= expires) {
+                if (guest_ticket) {
+                    impl_->guest_open = false;
+                    impl_->guest_secret.clear();
+                    ++impl_->guest_generation;
+                } else {
+                    impl_->pair_open = false;
+                    impl_->pair_secret.clear();
+                    ++impl_->pair_generation;
+                }
                 send(res, 410, refusal("EPAIR", "The pairing window expired."));
                 return;
             }
@@ -554,18 +647,27 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                 send(res, 429, refusal("EPAIR", "Too many pairing attempts."));
                 return;
             }
-            if (!same_secret(secret, impl_->pair_secret)) {
+            if (!same_secret(secret, held_secret)) {
                 send(res, 404, refusal("EPAIR", "No pairing window is open."));
                 return;
             }
-            impl_->pair_held = true;
-            impl_->pair_held_generation = impl_->pair_generation;
-            generation = impl_->pair_generation;
+            held = true;
+            if (guest_ticket) {
+                impl_->guest_held_generation = impl_->guest_generation;
+                generation = impl_->guest_generation;
+            } else {
+                impl_->pair_held_generation = impl_->pair_generation;
+                generation = impl_->pair_generation;
+            }
         }
-        auto release_hold = [this, generation]() {
+        auto release_hold = [this, generation, guest_ticket]() {
             std::lock_guard<std::mutex> lock(impl_->mu);
-            if (impl_->pair_held_generation == generation)
+            if (guest_ticket) {
+                if (impl_->guest_held_generation == generation)
+                    impl_->guest_held = false;
+            } else if (impl_->pair_held_generation == generation) {
                 impl_->pair_held = false;
+            }
         };
         std::string sealed;
         std::string err;
@@ -582,7 +684,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         std::string token;
         const std::vector<std::string> urls = mutual ? std::vector<std::string>{listen} : std::vector<std::string>{};
         if (!shared->store.confirm_pair(device_id, device_name, mutual ? tls_fp : std::string{}, urls, sealed,
-                                        token, peer, err)) {
+                                        token, peer, err, guest_ticket)) {
             release_hold();
             const std::string why = err.empty() ? "Pairing was refused." : err;
             shared->note(true, shared->where(req) + " pair refuse " + why);
@@ -592,7 +694,15 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         std::string pin;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
-            if (impl_->pair_held_generation == generation) {
+            if (guest_ticket) {
+                if (impl_->guest_held_generation == generation) {
+                    if (same_secret(secret, impl_->guest_secret)) {
+                        impl_->guest_open = false;
+                        impl_->guest_secret.clear();
+                    }
+                    impl_->guest_held = false;
+                }
+            } else if (impl_->pair_held_generation == generation) {
                 if (same_secret(secret, impl_->pair_secret)) {
                     impl_->pair_open = false;
                     impl_->pair_secret.clear();
@@ -614,11 +724,29 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
     });
 
     server->Get("/health", [shared](const httplib::Request&, httplib::Response& res) {
-        send(res, 200, {
+        const auto features = shared->host.features ? shared->host.features() : pm::server::phone_features();
+        nlohmann::json body{
             {"ok", true},
             {"role", shared->host.role},
             {"vfs", true},
-        });
+        };
+        if (features.llm) {
+            const auto stats = shared->host.agent_stats ? shared->host.agent_stats() : pm::node::ListenerTurnStats{};
+            body["service"] = "tanit-llm-agent";
+            body["ready"] = true;
+            body["concurrency"] = {
+                {"limit", stats.concurrency},
+                {"inflight", stats.inflight},
+                {"waiting", stats.waiting},
+                {"max_waiting", stats.max_waiting},
+            };
+        }
+        send(res, 200, body);
+    });
+
+    server->Get("/ready", [shared](const httplib::Request&, httplib::Response& res) {
+        const auto features = shared->host.features ? shared->host.features() : pm::server::phone_features();
+        send(res, 200, {{"ok", true}, {"ready", true}, {"llm", features.llm}, {"tools", features.tools}});
     });
 
     // The caller's own allow_peer row. A peer whose vfs is off still gets 200
@@ -914,6 +1042,11 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             return false;
         });
     media_cli::register_llm_vfs_routes(*server, std::move(vfs));
+    if (shared->host.mount) {
+        shared->host.mount(*server, [shared](const httplib::Request& req, httplib::Response& res, pm::lan::Peer& peer) {
+            return shared->admit(req, res, peer);
+        });
+    }
 
     const int backend = server->bind_to_any_port("127.0.0.1");
     if (backend <= 0) {
@@ -953,15 +1086,22 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             while (!impl_->watch_stop.load()) {
                 {
                     std::lock_guard<std::mutex> lock(impl_->mu);
-                    if (impl_->pair_open && std::chrono::steady_clock::now() >= impl_->pair_expires) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (impl_->pair_open && now >= impl_->pair_expires) {
                         impl_->pair_open = false;
                         impl_->pair_secret.clear();
                         impl_->pair_held = false;
                         ++impl_->pair_generation;
                     }
+                    if (impl_->guest_open && now >= impl_->guest_expires) {
+                        impl_->guest_open = false;
+                        impl_->guest_secret.clear();
+                        impl_->guest_held = false;
+                        ++impl_->guest_generation;
+                    }
                 }
-                const std::vector<std::string> addresses =
-                    listen_addresses(shared->host, shared->store, impl_->pair_open);
+                const std::vector<std::string> addresses = listen_addresses(
+                    shared->host, shared->store, impl_->pair_open.load() || impl_->guest_open.load());
                 std::string now;
                 for (const auto& address : addresses)
                     now += address + " ";
@@ -1049,6 +1189,8 @@ std::string peer_state_json(const pm::lan::PairStore& store, const std::string& 
                 {"video", row.allow_peer.video.empty() ? "off" : row.allow_peer.video},
                 {"wake", row.allow_peer.wake.empty() ? "off" : row.allow_peer.wake},
                 {"search", row.allow_peer.search.empty() ? "off" : row.allow_peer.search},
+                {"chat", row.allow_peer.chat.empty() ? "off" : row.allow_peer.chat},
+                {"tools", row.allow_peer.tools.empty() ? "off" : row.allow_peer.tools},
                 {"mounts", std::move(mounts)},
                 {"folders", std::move(folders)},
                 {"allMounts", all_mounts},

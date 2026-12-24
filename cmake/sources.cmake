@@ -101,13 +101,25 @@ function(pm_server_add_stream_proxy target)
   target_sources(${target} PRIVATE "${_root}/src/node-features/vfs/stream_proxy.cpp")
 endfunction()
 
+function(pm_server_phone_agent_sources out_var)
+  _pm_server_root(_root)
+  set(${out_var}
+    "${_root}/src/node-features/agent/phone_agent.cpp"
+    "${_root}/src/node-features/agent/phone_guest.cpp"
+    "${_root}/src/node-features/agent/phone_share_presets.cpp"
+    PARENT_SCOPE)
+endfunction()
+
 function(pm_server_phone_sources out_var)
   pm_server_portable_sources(_portable)
+  pm_server_phone_agent_sources(_agent)
   _pm_server_root(_root)
   set(${out_var}
     ${_portable}
+    ${_agent}
     "${_root}/src/node-core/lifecycle/node.cpp"
     "${_root}/src/node-transports/phone/vfs_listener.cpp"
+    "${_root}/src/node-transports/phone/phone_chat_host.cpp"
     "${_root}/src/node-transports/desktop/lan_qr.cpp"
     PARENT_SCOPE)
 endfunction()

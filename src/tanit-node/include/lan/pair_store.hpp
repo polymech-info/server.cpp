@@ -34,6 +34,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -224,6 +225,10 @@ struct Peer {
     Grant allow_peer;
     std::string created;
     std::string last_seen;
+    /// Browser guest paired through `/pair`. Native Tanit rows stay false.
+    bool guest = false;
+    /// Unix seconds when a guest token stops working. 0 means no extra expiry.
+    std::int64_t token_until = 0;
 };
 
 enum class Verdict {
@@ -252,6 +257,10 @@ struct Access {
 /// Stable row id for a peer known by a fingerprint or an address: 16 hex of its SHA-256.
 [[nodiscard]] std::string derive_peer_id(std::string_view key);
 [[nodiscard]] bool peer_id_valid(std::string_view id) noexcept;
+/// Browser guest ids are `web-` plus the pair-page random suffix.
+[[nodiscard]] bool guest_peer_id(std::string_view id) noexcept;
+/// Guest flag, or a stored `web-` row from before the flag existed.
+[[nodiscard]] bool peer_is_guest(const Peer& peer) noexcept;
 /// One `https://` dial address: no userinfo, no spaces, at most 200 characters.
 [[nodiscard]] bool pair_listen_url(std::string_view url) noexcept;
 /// A `tn1_` token the scanner minted for the listener to store and present later.
@@ -333,7 +342,7 @@ public:
     /// One write. A failure leaves the file as it was.
     bool confirm_pair(std::string_view id, std::string_view name, std::string_view tls_fp,
                       const std::vector<std::string>& urls, std::string_view sealed_dial,
-                      std::string& token, Peer& out, std::string& err) const;
+                      std::string& token, Peer& out, std::string& err, bool guest = false) const;
 
     /// Local edit of `vfs` and its networks. Only the vfs revision (and the
     /// generation) move, and only when something changed.
@@ -360,6 +369,15 @@ public:
     /// Bool form: true → `on`, false → `off`. Prefer the string overload for `ask`.
     bool set_caps(std::string_view id, VfsGrant vfs, bool audio, bool video, bool chat, bool tools,
                   Peer& out, std::string& err, int expected = -1) const;
+
+    /// Copies this peer's network list onto live chat.turn and tools.call rules
+    /// so a chat-only grant still names the arrival address. Other conditions stay.
+    bool stamp_chat_networks(std::string_view id, Peer& out, std::string& err) const;
+
+    /// `until` is unix seconds, 0 = forever. `idle_sec` 0 = no token gap.
+    /// Chat and tools levels stay. The next request refuses an expired grant.
+    bool set_chat_lifetime(std::string_view id, std::int64_t until, int idle_sec, Peer& out,
+                           std::string& err) const;
 
     /// `off`, `metadata`, `content`, or `ask`. Other words fail. Networks and the
     /// other capabilities stay. The search revision moves only when the level changes.

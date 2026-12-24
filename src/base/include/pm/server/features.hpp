@@ -29,8 +29,9 @@ struct ServerFeatures {
 inline ServerFeatures phone_features()
 {
     ServerFeatures features;
-    // The phone listener mounts lan and vfs only. Audio and video turn on when
-    // those routes are registered on the same listener.
+    // The phone listener mounts lan and vfs. Audio and video turn on when
+    // those routes are registered. llm and tools start off and follow a live
+    // chat or tools grant in android_listener_features().
     features.audio = false;
     features.video = false;
     features.video_control = false;
