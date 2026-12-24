@@ -71,6 +71,8 @@ function(pm_server_agent_sources out_var)
     "${_agent}/node_live.cpp"
     "${_root}/src/node-features/audio/node_audio.cpp"
     "${_root}/src/node-features/video/node_video.cpp"
+    "${_root}/src/node-features/wake/wake_lan.cpp"
+    "${_root}/src/node-features/wake/node_wake.cpp"
     "${_agent}/node_host.cpp"
     "${_agent}/node_logs.cpp"
     PARENT_SCOPE)

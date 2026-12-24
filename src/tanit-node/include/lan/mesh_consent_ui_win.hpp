@@ -82,6 +82,8 @@ inline const char* capability_label(const pm::security::ui::i18n::MeshStrings& s
         return s.cap_audio_capture;
     if (capability == k_cap_video_capture)
         return s.cap_video_capture;
+    if (capability == k_cap_host_wake)
+        return s.cap_other;
     if (capability == k_cap_chat_turn)
         return s.cap_chat_turn;
     if (capability == k_cap_tools_call)

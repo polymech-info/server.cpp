@@ -2101,6 +2101,9 @@ bool scope_capability(std::string_view scope, const char*& capability, const cha
     } else if (scope == "search.content") {
         capability = pm::lan::k_cap_search;
         operation = "read";
+    } else if (scope == "wake") {
+        capability = pm::lan::k_cap_host_wake;
+        operation = "send";
     } else {
         capability = nullptr;
         return false;
@@ -2301,6 +2304,7 @@ std::vector<DeviceInfo> Service::devices()
         info.video = d.allow_peer.video.empty() ? "off" : d.allow_peer.video;
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
+        info.wake = d.allow_peer.wake.empty() ? "off" : d.allow_peer.wake;
         info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
         info.all_mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs)
                           != pm::lan::ResourcePolicy::Restricted;
@@ -2354,6 +2358,7 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
         info.video = d.allow_peer.video.empty() ? "off" : d.allow_peer.video;
         info.chat = d.allow_peer.chat.empty() ? "off" : d.allow_peer.chat;
         info.tools = d.allow_peer.tools.empty() ? "off" : d.allow_peer.tools;
+        info.wake = d.allow_peer.wake.empty() ? "off" : d.allow_peer.wake;
         info.search = d.allow_peer.search.empty() ? "off" : d.allow_peer.search;
         info.all_mounts = pm::lan::grant_resource_policy(d.allow_peer, pm::lan::k_cap_vfs)
                           != pm::lan::ResourcePolicy::Restricted;
@@ -2750,6 +2755,8 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
                             edit.value("tools", std::string{"off"}), peer, err, expected, {}, {}, mounts_ptr);
     } else if (kind == "search") {
         ok = store.set_search(id, edit.value("search", std::string{}), peer, err, expected);
+    } else if (kind == "wake") {
+        ok = store.set_wake(id, edit.value("wake", std::string{}), peer, err, expected);
     } else {
         err = "unknown pair edit";
         return false;
@@ -3137,6 +3144,37 @@ bool set_paired_device_search(const std::string& id, const std::string& level, s
         return false;
     }
     logger::info(std::string("lan pair: search ") + id + "=" + level);
+    return true;
+}
+
+bool set_paired_device_wake(const std::string& id, const std::string& level, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "grant.set"},
+                              {"kind", "wake"},
+                              {"id", id},
+                              {"expected", peer.allow_peer.revision},
+                              {"wake", level}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    logger::info(std::string("lan pair: wake ") + id + "=" + level);
     return true;
 }
 

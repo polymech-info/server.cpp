@@ -955,7 +955,7 @@ bool network_granted(const Grant& grant, std::string_view local_ipv4) noexcept
     // An inactive rule does not. A rule with no network list does not match.
     bool saw_rules = false;
     const char* ids[] = {k_cap_vfs, k_cap_audio_capture, k_cap_video_capture,
-                         k_cap_chat_turn, k_cap_tools_call, k_cap_search};
+                         k_cap_chat_turn, k_cap_tools_call, k_cap_search, k_cap_host_wake};
     for (const char* id : ids) {
         const auto found = grant.capability_extra.find(id);
         if (found == grant.capability_extra.end() || !found->second.is_object()
@@ -996,7 +996,7 @@ bool peer_id_valid(std::string_view id) noexcept
 bool grant_scope_known(std::string_view scope) noexcept
 {
     return scope == "files" || scope == "audio" || scope == "video" || scope == "chat" ||
-           scope == "tools" || scope == "search";
+           scope == "tools" || scope == "search" || scope == "wake";
 }
 
 bool grant_set_scope(Grant& grant, std::string_view scope)
@@ -1029,6 +1029,10 @@ bool grant_set_scope(Grant& grant, std::string_view scope)
         grant.search = "metadata";
         id = k_cap_search;
         level = "metadata";
+    } else if (scope == "wake") {
+        grant.wake = "on";
+        id = k_cap_host_wake;
+        level = "use";
     }
     if (!id)
         return false;
@@ -1054,6 +1058,7 @@ std::vector<std::string> grant_scopes(const Grant& grant)
         {"tools", k_cap_tools_call, "call"},
         {"search", k_cap_search, "query"},
         {"search.content", k_cap_search, "read"},
+        {"wake", k_cap_host_wake, "send"},
     };
     std::vector<std::string> scopes;
     for (const Scope& scope : table) {
@@ -1066,7 +1071,8 @@ std::vector<std::string> grant_scopes(const Grant& grant)
 bool capability_known(std::string_view id) noexcept
 {
     return id == k_cap_vfs || id == k_cap_audio_capture || id == k_cap_video_capture ||
-           id == k_cap_chat_turn || id == k_cap_tools_call || id == k_cap_search;
+           id == k_cap_chat_turn || id == k_cap_tools_call || id == k_cap_search ||
+           id == k_cap_host_wake;
 }
 
 bool capability_reserved(std::string_view id) noexcept
@@ -1235,7 +1241,8 @@ Decision level_decision(std::string_view capability, std::string_view level, std
     const bool known_op = (capability == k_cap_audio_capture && operation == "start")
                           || (capability == k_cap_video_capture && operation == "start")
                           || (capability == k_cap_chat_turn && operation == "turn")
-                          || (capability == k_cap_tools_call && operation == "call");
+                          || (capability == k_cap_tools_call && operation == "call")
+                          || (capability == k_cap_host_wake && (operation == "send" || operation == "start"));
     if (!known_op)
         return Decision::Deny;
     if (level == "use")
@@ -1356,6 +1363,8 @@ int grant_capability_revision(const Grant& grant, std::string_view name) noexcep
         return grant.tools_revision;
     if (name == k_cap_search || name == "search" || name == "search.content")
         return grant.search_revision;
+    if (name == k_cap_host_wake || name == "wake")
+        return grant.wake_revision;
     return 0;
 }
 
@@ -1376,6 +1385,8 @@ nlohmann::json allow_peer_json(const Grant& grant)
         {k_cap_tools_call,
          emit_capability(grant, k_cap_tools_call, grant.tools_revision, switch_level(grant.tools), nullptr)},
         {k_cap_search, emit_capability(grant, k_cap_search, grant.search_revision, search_level, nullptr)},
+        {k_cap_host_wake,
+         emit_capability(grant, k_cap_host_wake, grant.wake_revision, switch_level(grant.wake), nullptr)},
     };
     for (const auto& entry : grant.unknown_capabilities) {
         if (!capability_known(entry.first))
@@ -1471,8 +1482,10 @@ bool allow_peer_from_json(const nlohmann::json& node, Grant& grant, std::string&
             grant.chat_revision = revision;
         else if (id == k_cap_tools_call)
             grant.tools_revision = revision;
-        else
+        else if (id == k_cap_search)
             grant.search_revision = revision;
+        else
+            grant.wake_revision = revision;
         if (rules.size() != 1)
             continue;
         const std::string level = rules[0]["level"].get<std::string>();
@@ -1507,6 +1520,8 @@ bool allow_peer_from_json(const nlohmann::json& node, Grant& grant, std::string&
             slot = &grant.video;
         else if (id == k_cap_chat_turn)
             slot = &grant.chat;
+        else if (id == k_cap_host_wake)
+            slot = &grant.wake;
         if (!read_switch_level(level, *slot, err))
             return false;
     }
@@ -1522,6 +1537,7 @@ void grant_clear(Grant& grant)
     grant.chat = "off";
     grant.tools = "off";
     grant.search = "off";
+    grant.wake = "off";
     grant.networks.clear();
     grant.capability_extra.clear();
     grant.unknown_capabilities.clear();
@@ -1531,6 +1547,7 @@ void grant_clear(Grant& grant)
     ++grant.chat_revision;
     ++grant.tools_revision;
     ++grant.search_revision;
+    ++grant.wake_revision;
     ++grant.revision;
 }
 
@@ -2430,6 +2447,62 @@ bool PairStore::set_search(std::string_view id, std::string_view level, Peer& ou
     if (narrower) {
         gate.unlock();
         pm::node::sessions_cancel(id, "search");
+    }
+    return true;
+}
+
+bool PairStore::set_wake(std::string_view id, std::string_view level, Peer& out, std::string& err,
+                         int expected) const
+{
+    std::string flag;
+    if (level.empty() || level == "off")
+        flag = "off";
+    else if (level == "on" || level == "use")
+        flag = "on";
+    else if (level == "ask")
+        flag = "ask";
+    else {
+        err = "wake level is off, ask, or on";
+        return false;
+    }
+    StoreGate gate(file_, err);
+    if (!gate)
+        return false;
+    std::vector<Peer> rows;
+    std::string identity;
+    if (!read_cached(file_, identity, rows, err))
+        return false;
+    Peer* row = row_of(rows, id);
+    if (!row || (row->trust != Trust::Paired && row->trust != Trust::Verifying)) {
+        err = "this device is not paired";
+        return false;
+    }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
+    if (!rules_editable(row->allow_peer, k_cap_host_wake, err))
+        return false;
+    if (row->allow_peer.wake == flag && row->trust == Trust::Paired) {
+        out = *row;
+        return true;
+    }
+    row->trust = Trust::Paired;
+    if (row->allow_peer.wake == flag) {
+        if (!write_doc(file_, identity, rows, err))
+            return false;
+        out = *row;
+        return true;
+    }
+    const bool leaving_on = row->allow_peer.wake == "on" && flag != "on";
+    row->allow_peer.wake = flag;
+    ++row->allow_peer.wake_revision;
+    ++row->allow_peer.revision;
+    store_rule(row->allow_peer, k_cap_host_wake, flag == "on" ? "use" : flag.c_str(), nullptr);
+    if (!write_doc(file_, identity, rows, err))
+        return false;
+    out = *row;
+    if (leaving_on) {
+        gate.unlock();
+        pm::node::sessions_cancel(id, "wake");
     }
     return true;
 }

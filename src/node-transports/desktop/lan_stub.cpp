@@ -126,6 +126,11 @@ bool set_paired_device_search(const std::string&, const std::string&, std::strin
     err = k_unsupported;
     return false;
 }
+bool set_paired_device_wake(const std::string&, const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
 bool discover_lan_peers(std::vector<LanSight>&, std::string& err)
 {
     err = k_unsupported;

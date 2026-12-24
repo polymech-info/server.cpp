@@ -102,6 +102,8 @@ std::string route_access_resource(RouteResource kind, std::string_view path, std
         prefix = "audio:";
     else if (kind == RouteResource::Video)
         prefix = "video:";
+    else if (kind == RouteResource::Wake)
+        prefix = "wake:";
     else if (kind == RouteResource::Search)
         prefix = "search:";
     return std::string(prefix) + std::string(path);

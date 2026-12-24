@@ -5,6 +5,7 @@
 #include "pm/node/desktop_run.hpp"
 #include "pm/node/lan_routes.hpp"
 #include "pm/node/media_routes.hpp"
+#include "pm/node/wake_routes.hpp"
 
 #include "logging/logger.h"
 #include "settings/settings_runtime.hpp"
@@ -100,6 +101,9 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
         media_cli::node_detail::register_audio_routes(server, require_v1_auth);
     if (options.features.video)
         media_cli::node_detail::register_video_routes(server, require_v1_auth);
+    if (options.features.wake)
+        media_cli::node_detail::register_wake_routes(server, require_v1_auth, options.port,
+                                                     options.lan ? (options.lan_port > 0 ? options.lan_port : 8093) : 0);
     mount_agent_forward(server, options);
 }
 
@@ -138,6 +142,7 @@ int run_node_serve(const pm::server::ListenOptions& incoming)
     grant("files", options.features.vfs);
     grant("audio", options.features.audio);
     grant("video", options.features.video);
+    grant("wake", options.features.wake);
     grant("chat", options.features.llm);
     grant("tools", options.features.tools);
     if (options.serve_api_key.empty()) {

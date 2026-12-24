@@ -51,6 +51,8 @@ inline constexpr const char* k_cap_tools_call = "tools.call";
 /// `search`. Levels are `off`, `metadata` (titles and excerpts), and `content`
 /// (also open a library artifact). VFS read stays a separate capability.
 inline constexpr const char* k_cap_search = "search";
+/// Local Wake-on-LAN. Levels are `off`, `ask`, or `use`.
+inline constexpr const char* k_cap_host_wake = "host.wake";
 
 /// Registered ids with no route behind them yet. They are stored and returned
 /// unchanged (in `Grant::unknown_capabilities`), and `grant_authorize` answers
@@ -96,6 +98,8 @@ struct Grant {
     /// `off`, `metadata`, `content`, or `ask`. `ask` is stored and never use.
     /// `metadata` answers a library query. `content` also opens a library artifact.
     std::string search = "off";
+    /// `on`, `off`, or `ask`. `host.wake`.
+    std::string wake = "off";
 /// IPv4 networks (`192.168.1.0/24`) this peer may reach this device on.
 /// Empty means none. Clearing the list does not mean every network.
 /// Stored under `vfs.conditions.networks`.
@@ -109,6 +113,7 @@ struct Grant {
     int chat_revision = 1;
     int tools_revision = 1;
     int search_revision = 1;
+    int wake_revision = 1;
 
     /// Members of a known capability this build does not model (`resources`,
     /// extra `conditions`), keyed by capability id. Written back unchanged.
@@ -251,7 +256,7 @@ struct Access {
 [[nodiscard]] bool pair_listen_url(std::string_view url) noexcept;
 /// A `tn1_` token the scanner minted for the listener to store and present later.
 [[nodiscard]] bool pair_return_token(std::string_view token) noexcept;
-/// `files`, `audio`, `video`, `chat`, `tools`, or `search`.
+/// `files`, `audio`, `video`, `chat`, `tools`, `search`, or `wake`.
 [[nodiscard]] bool grant_scope_known(std::string_view scope) noexcept;
 /// `files` becomes vfs write. The others become `on`.
 bool grant_set_scope(Grant& grant, std::string_view scope);
@@ -360,6 +365,11 @@ public:
     /// other capabilities stay. The search revision moves only when the level changes.
     bool set_search(std::string_view id, std::string_view level, Peer& out, std::string& err,
                     int expected = -1) const;
+
+    /// `off`, `ask`, or `on`. Other words fail. Networks and the other
+    /// capabilities stay. The wake revision moves only when the level changes.
+    bool set_wake(std::string_view id, std::string_view level, Peer& out, std::string& err,
+                  int expected = -1) const;
 
     /// One write for vfs, its networks, audio, video, and search. Chat and tools
     /// stay as stored. A failure leaves the previous grant. @p mounts replaces the

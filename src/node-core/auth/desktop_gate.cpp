@@ -29,6 +29,8 @@ const char* grant_name(pm::server::RouteGrant grant)
         return "audio";
     case pm::server::RouteGrant::Video:
         return "video";
+    case pm::server::RouteGrant::Wake:
+        return "wake";
     case pm::server::RouteGrant::Chat:
         return "chat";
     case pm::server::RouteGrant::Tools:
@@ -131,6 +133,9 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
                 break;
             case pm::server::RouteGrant::Video:
                 ok = holds("video", RouteResource::Video);
+                break;
+            case pm::server::RouteGrant::Wake:
+                ok = holds("wake", RouteResource::Wake);
                 break;
             case pm::server::RouteGrant::Chat:
                 ok = holds("chat", RouteResource::Chat);

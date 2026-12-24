@@ -1,5 +1,5 @@
 // Desktop node: camera and screen routes.
-// Capture stays in video_stream_host. JSON parsing is json_utils. Errors use route_error.
+// Capture lives in pm::video::StreamSession. HTTP stays on video_stream_host.
 #include "pm/node/lan_routes.hpp"
 
 #include "json/json_utils.hpp"

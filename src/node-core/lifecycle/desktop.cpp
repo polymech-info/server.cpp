@@ -130,6 +130,7 @@ std::string advertisement_caps(const pm::server::ListenOptions& options, const D
     add("vfs", options.features.vfs);
     add("audio", options.features.audio);
     add("video", options.features.video);
+    add("wake", options.features.wake);
 #if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
     if (hooks.process_kind == media::cmd_ipc::ProcessKind::LlmAgent)
         add("agent", true);

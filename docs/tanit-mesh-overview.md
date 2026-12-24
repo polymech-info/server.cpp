@@ -71,7 +71,7 @@ Each device stores its own `lan/devices.json` (`PairStore` version 3). A new con
 |---|---|---|
 | Listener | HTTP on loopback, Schannel TLS proxy on the LAN. Tray node is `node serve` on 8092 / TLS 8093. The agent stays on 8090 / 8091. | `PeerListener`: httplib on 127.0.0.1, mbedtls on the public port. The default range is 8092–8100 (`peer_listener.hpp`). |
 | Pair file | `%APPDATA%\PolyMech\tanit\lan\devices.json` | `files/tanit-profile/lan/devices.json` |
-| Who edits the grant | Settings → Devices. Folder access is Off / Read / Write. Audio, video, chat, and tools are switches. | Paired devices. Folder access and networks only. `nativeLanSetGrant` writes `vfs` and networks. It does not write audio, video, chat, or tools. |
+| Who edits the grant | Settings → Devices. Folder access is Off / Read / Write. Audio, video, chat, tools, and wake are switches. | Paired devices. Folder access and networks only. `nativeLanSetGrant` writes `vfs` and networks. It does not write audio, video, chat, tools, or wake. |
 | What a computer QR does on the phone | — | Saves the LAN chat server. Opens chat. Does not add a paired-device card. |
 | What a phone QR does on the other phone | — | `nativeLanRememberPeer` writes the pair row (`urls`, pin, wrapped dial token). |
 
@@ -436,7 +436,7 @@ sequenceDiagram
     Route-->>Caller: 200 or 403 EASK or EGRANT
 ```
 
-Default without a UI prompt is Deny (headless / CLI). Desktop Settings Devices exposes Off / Ask / On for audio, video, chat, and tools; folder access is Off / Read / Write (ask for vfs is via `authorize_peer` when level is ask).
+Default without a UI prompt is Deny (headless / CLI). Desktop Settings Devices exposes Off / Ask / On for audio, video, chat, tools, and wake; folder access is Off / Read / Write (ask for vfs is via `authorize_peer` when level is ask).
 
 #### Class map (call chain)
 

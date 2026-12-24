@@ -30,7 +30,7 @@ std::vector<std::string> request_secrets(const httplib::Request& req);
 /// What a route is asking to use. `Files` with an empty mount is the folder
 /// list. A tool call names that tool. A capability with no resource list still
 /// matches.
-enum class RouteResource { Files, Tools, Chat, Audio, Video, Search };
+enum class RouteResource { Files, Tools, Chat, Audio, Video, Search, Wake };
 
 std::string route_access_resource(RouteResource kind, std::string_view path, std::string_view mount,
                                   std::string_view body);

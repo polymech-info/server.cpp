@@ -76,7 +76,7 @@ void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
         if (body.contains("scopes")) {
             if (!body["scopes"].is_array() || body["scopes"].empty()) {
                 res.status = 400;
-                res.set_content(route_error("scopes must list chat, files, tools, video, or audio").dump(),
+                            res.set_content(route_error("scopes must list chat, files, tools, video, audio, or wake").dump(),
                                 "application/json");
                 return;
             }

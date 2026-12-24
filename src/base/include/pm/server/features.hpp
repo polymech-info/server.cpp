@@ -22,6 +22,8 @@ struct ServerFeatures {
     bool host = true;
     /// Library search. Independent of llm. A phone listener keeps this on.
     bool search = true;
+    /// Local Wake-on-LAN. The phone listener leaves this off.
+    bool wake = true;
 };
 
 inline ServerFeatures phone_features()
@@ -35,6 +37,7 @@ inline ServerFeatures phone_features()
     features.llm = false;
     features.tools = false;
     features.host = false;
+    features.wake = false;
     return features;
 }
 
@@ -55,6 +58,8 @@ inline bool route_enabled(const ServerFeatures& features, std::string_view path)
         return features.video;
     if (path.rfind("/v1/audio", 0) == 0)
         return features.audio;
+    if (path.rfind("/v1/wake", 0) == 0)
+        return features.wake;
     if (path == "/v1/host-tool-providers" || path == "/v1/browser/page-model/rank"
         || path == "/v1/ui/open-file" || path == "/v1/sysprobe")
         return features.host;
@@ -84,6 +89,7 @@ enum class RouteGrant {
     Files,
     Audio,
     Video,
+    Wake,
     Chat,
     Tools,
     FilesOrTools,
@@ -121,6 +127,8 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Video;
     if (route_path_is(path, "/v1/audio"))
         return RouteGrant::Audio;
+    if (route_path_is(path, "/v1/wake"))
+        return RouteGrant::Wake;
     if (path.rfind("/v1/vfs", 0) == 0 || path == "/v1/lan/phone-vfs")
         return RouteGrant::Files;
     if (path.rfind("/v1/search/artifacts/", 0) == 0)
@@ -176,6 +184,8 @@ inline bool route_grant_allows(RouteGrant grant, const std::vector<std::string>&
         return capability_named(capabilities, "audio");
     case RouteGrant::Video:
         return capability_named(capabilities, "video");
+    case RouteGrant::Wake:
+        return capability_named(capabilities, "wake");
     case RouteGrant::Chat:
         return capability_named(capabilities, "chat");
     case RouteGrant::Tools:
@@ -210,6 +220,8 @@ inline bool scope_enabled(const ServerFeatures& features, std::string_view scope
         return features.tools;
     if (scope == "search")
         return features.search;
+    if (scope == "wake")
+        return features.wake;
     return false;
 }
 

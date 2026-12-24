@@ -508,7 +508,7 @@ Rows 1 through 6 are fixed. A network refusal names the current vfs, and a lower
 
 Both-pin QR exchange stays parked and is not a row in this table.
 
-The Devices page is its own Settings section (`devices` in `apps/settings`). Folder access is one control: Off, Read, or Write. An enabled audio, video, chat, or tools box uses the primary fill. The page says this PC allows the device, and that phone folders are set on the phone. The pairing code lists the three steps after a confirm and does not list ticket scopes as grants. It needs `npm run build:settings:embed` and a desktop build before it shows.
+The Devices page is its own Settings section (`devices` in `apps/settings`). Folder access is one control: Off, Read, or Write. An enabled audio, video, chat, tools, or wake box uses the primary fill. The page says this PC allows the device, and that phone folders are set on the phone. The pairing code lists the three steps after a confirm and does not list ticket scopes as grants. It needs `npm run build:settings:embed` and a desktop build before it shows.
 
 ### E2EE
 

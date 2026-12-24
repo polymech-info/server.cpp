@@ -38,7 +38,7 @@ bool capability_names(std::string_view ticket, std::string_view want)
         return (ticket == a && want == b) || (ticket == b && want == a);
     };
     return pair("files", "vfs") || pair("audio", "audio.capture") || pair("video", "video.capture")
-           || pair("chat", "chat.turn") || pair("tools", "tools.call");
+           || pair("chat", "chat.turn") || pair("tools", "tools.call") || pair("wake", "host.wake");
 }
 
 void add_ticket_unlocked(const MeshConsentRequest& ask)
@@ -152,6 +152,8 @@ bool apply_mesh_consent_persist(const PairStore& store, Peer& peer, const MeshCo
         chat = "on";
     else if (ask.capability == k_cap_tools_call)
         tools = "on";
+    else if (ask.capability == k_cap_host_wake)
+        return store.set_wake(peer.id, "on", peer, err, ask.document_revision);
     else {
         err = "unknown capability for persist";
         return false;

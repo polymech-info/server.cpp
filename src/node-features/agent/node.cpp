@@ -8,6 +8,7 @@
 #include "pm/node/desktop_gate.hpp"
 #include "pm/node/desktop_run.hpp"
 #include "pm/node/lan_gate.hpp"
+#include "pm/node/wake_routes.hpp"
 #include "pm/node/library_search.hpp"
 #include "pm/server/shared_folder.hpp"
 
@@ -23,7 +24,7 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
         pm::server::ListenOptions gate;
         gate.serve_api_key = opt.serve_api_key;
         gate.features = opt.features;
-        gate.serve_capabilities = {"files", "audio", "video", "chat", "tools", "search", "search.content"};
+        gate.serve_capabilities = {"files", "audio", "video", "wake", "chat", "tools", "search", "search.content"};
         return desktop_authorize(gate, req, res);
     };
 
@@ -113,6 +114,8 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
     register_live_routes(svr, opt, require_v1_auth);
     register_video_routes(svr, require_v1_auth);
     register_audio_routes(svr, require_v1_auth);
+    if (opt.features.wake)
+        register_wake_routes(svr, require_v1_auth, opt.port, opt.lan ? (opt.lan_port > 0 ? opt.lan_port : 8093) : 0);
     register_log_routes(svr, require_v1_auth);
     register_lan_routes(svr, require_v1_auth, opt.features);
     auto search_auth = require_v1_auth;
