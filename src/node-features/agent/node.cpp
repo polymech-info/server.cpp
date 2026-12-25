@@ -24,7 +24,7 @@ void register_routes(httplib::Server& svr, const AgentServerOptions& opt, Inflig
         pm::server::ListenOptions gate;
         gate.serve_api_key = opt.serve_api_key;
         gate.features = opt.features;
-        gate.serve_capabilities = {"files", "audio", "video", "wake", "chat", "tools", "search", "search.content"};
+        gate.serve_capabilities = {"files", "audio", "video", "input.control", "wake", "chat", "tools", "search", "search.content"};
         return desktop_authorize(gate, req, res);
     };
 

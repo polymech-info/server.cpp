@@ -6,10 +6,12 @@
 // units pass values and `Result`, and convert once at the boundary.
 
 #include "lan/pair_store.hpp"
+#include "pm/node/owner_methods.hpp"
 #include "pm/node/peer_access_store.hpp"
 #include "pm/node/peer_listener.hpp"
 #include "pm/node/profile_paths.hpp"
 #include "pm/node/result.hpp"
+#include "pm/node/runtime.hpp"
 #include "pm/server/vfs.hpp"
 
 #include <nlohmann/json.hpp>
@@ -39,10 +41,12 @@ struct PhoneProfile {
 
 /// Fails with `no profile` for an empty path or a content URI.
 Result<PhoneProfile> open_profile(const std::string& profile_dir);
+/// Opens a `Node` bound to @p profile's `devices.json` storage (M7).
+Result<Node> open_profile_node(const PhoneProfile& profile);
 bool profile_ok(const std::string& profile_dir);
 std::filesystem::path pair_file(const std::string& profile_dir);
 
-/// One folder edit at a time: bookmarks, mount names, and the grants that name them.
+/// One folder edit at a time: published folders, mount names, and the grants that name them.
 extern std::mutex folder_mu;
 
 /// Info and warning lines. Never a token, a pair link, or file bytes.
@@ -84,8 +88,10 @@ Result<std::string> load_or_create_authority(const std::string& profile);
 
 /// @p roots without the ones that may no longer be published.
 std::vector<media_cli::VfsRoot> live_roots(const std::string& profile, std::vector<media_cli::VfsRoot> roots);
-/// Published roots, reread when settings.json changed. Repairs mount names first.
+/// Published roots. Read only. Repair is `refresh_published_folders`.
 std::vector<media_cli::VfsRoot> cached_roots(const std::string& profile);
+/// Named write: freeze mount names and follow renames.
+Result<void> refresh_published_folders(const std::string& profile);
 
 // ---- phone_peers.cpp
 

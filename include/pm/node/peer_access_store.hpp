@@ -2,6 +2,7 @@
 
 #include "pm/node/peer_record.hpp"
 #include "pm/node/profile_paths.hpp"
+#include "pm/node/repositories.hpp"
 
 #include <functional>
 #include <optional>
@@ -18,20 +19,28 @@ using SessionNotifier = std::function<void(std::string_view peer_id,
 
 struct SavePeerAccessRequest {
     std::string peer_id;
-    GrantPatch patch;
+    GrantEdit edit;
 };
 
 struct SavePeerAccessResult {
     bool ok = false;
     std::string error;
     PeerRecord peer;
+    std::vector<CapabilityChange> changes;
     std::vector<std::string> affected_capabilities;
     std::vector<std::string> cancel_capabilities;
     bool changed = false;
 };
 
+/// Single Save owner over any `PeerRepository` (in-memory, JSON file, SQLite, NVS).
+/// Plans via `plan_grant_edit`, commits atomically through `PeerRepository::transact`,
+/// and notifies affected sessions outside the transaction lock.
+[[nodiscard]] SavePeerAccessResult commit_grant_edit(PeerRepository& repo,
+                                                     const SavePeerAccessRequest& request,
+                                                     const SessionNotifier& notifier = {});
+
 /// Profile-scoped owner of `lan/devices.json` mutations and reads.
-/// Holds no process globals, so two instances on separate profiles run independently.
+/// Thin adapter over `JsonFilePeerRepository`.
 class PeerAccessStore {
 public:
     explicit PeerAccessStore(ProfilePaths paths);

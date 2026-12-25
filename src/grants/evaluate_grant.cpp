@@ -1,45 +1,9 @@
 #include "pm/node/grants.hpp"
 
 #include <cstdint>
-#include <cstdio>
 
 namespace pm::node {
 namespace {
-
-bool parse_ipv4(std::string_view text, std::uint32_t& out) noexcept
-{
-    unsigned a = 0;
-    unsigned b = 0;
-    unsigned c = 0;
-    unsigned d = 0;
-    char extra = 0;
-    const std::string buf(text);
-    if (std::sscanf(buf.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4)
-        return false;
-    if (a > 255 || b > 255 || c > 255 || d > 255)
-        return false;
-    out = (static_cast<std::uint32_t>(a) << 24)
-        | (static_cast<std::uint32_t>(b) << 16)
-        | (static_cast<std::uint32_t>(c) << 8)
-        | static_cast<std::uint32_t>(d);
-    return true;
-}
-
-bool parse_cidr(std::string_view cidr, std::uint32_t& base, int& prefix) noexcept
-{
-    const auto slash = cidr.find('/');
-    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= cidr.size())
-        return false;
-    if (!parse_ipv4(cidr.substr(0, slash), base))
-        return false;
-    unsigned bits = 0;
-    char extra = 0;
-    const std::string p(cidr.substr(slash + 1));
-    if (std::sscanf(p.c_str(), "%u%c", &bits, &extra) != 1 || bits > 32)
-        return false;
-    prefix = static_cast<int>(bits);
-    return true;
-}
 
 Verdict level_verdict(const CapabilitySpec& spec, std::string_view raw_level, std::string_view operation) noexcept
 {
@@ -75,6 +39,7 @@ Verdict level_verdict(const CapabilitySpec& spec, std::string_view raw_level, st
     case LevelFamily::BinaryAsk: {
         const bool known_op = (spec.id == "audio.capture" && operation == "start")
             || (spec.id == "video.capture" && operation == "start")
+            || (spec.id == "input.control" && (operation == "use" || operation == "send"))
             || (spec.id == "chat.turn" && operation == "turn")
             || (spec.id == "tools.call" && operation == "call")
             || (spec.id == "host.wake" && (operation == "send" || operation == "start"));
@@ -148,7 +113,7 @@ GrantDecision evaluate_impl(const GrantPolicy& policy, const GrantRequest& reque
     if (!spec || spec->status == CapabilityStatus::Reserved)
         return {Verdict::Unsupported, "capability is reserved or unknown"};
 
-    const auto found = policy.capabilities.find(std::string(spec->id));
+    const auto found = policy.capabilities.find(spec->id);
     if (found == policy.capabilities.end() || found->second.rules.empty())
         return {Verdict::Deny, "no rules for capability"};
 
@@ -172,26 +137,6 @@ GrantDecision evaluate_impl(const GrantPolicy& policy, const GrantRequest& reque
 }
 
 } // namespace
-
-bool ipv4_cidr_valid(std::string_view cidr) noexcept
-{
-    std::uint32_t base = 0;
-    int prefix = 0;
-    return parse_cidr(cidr, base, prefix);
-}
-
-bool ipv4_cidr_contains(std::string_view cidr, std::string_view ipv4) noexcept
-{
-    std::uint32_t base = 0;
-    std::uint32_t addr = 0;
-    int prefix = 0;
-    if (!parse_cidr(cidr, base, prefix) || !parse_ipv4(ipv4, addr))
-        return false;
-    if (prefix == 0)
-        return true;
-    const std::uint32_t mask = prefix == 32 ? 0xffffffffu : (~0u << (32 - prefix));
-    return (base & mask) == (addr & mask);
-}
 
 GrantDecision evaluate_grant(const GrantPolicy& policy, const GrantRequest& request,
                              const ArrivalContext& arrival, std::int64_t now_unix)

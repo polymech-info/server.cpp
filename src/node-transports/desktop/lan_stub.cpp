@@ -127,27 +127,10 @@ bool rename_paired_device(const std::string&, const std::string&, std::string& e
     err = k_unsupported;
     return false;
 }
-bool set_paired_device_grant(const std::string&, const std::string&, const std::string&,
-                             const std::string&, const std::string&, const std::string&,
-                             std::string& err, const std::vector<std::string>*)
-{
-    err = k_unsupported;
-    return false;
-}
 bool list_shared_folder_mounts(std::vector<SharedFolderMount>& out, std::string&)
 {
     out.clear();
     return true;
-}
-bool set_paired_device_search(const std::string&, const std::string&, std::string& err)
-{
-    err = k_unsupported;
-    return false;
-}
-bool set_paired_device_wake(const std::string&, const std::string&, std::string& err)
-{
-    err = k_unsupported;
-    return false;
 }
 bool save_paired_device_access(const std::string&, const std::string&, std::string& err)
 {

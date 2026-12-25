@@ -1,7 +1,9 @@
 #include "pm/node/desktop_gate.hpp"
 
 #include "pm/node/lan_gate.hpp"
+#include "pm/node/methods.hpp"
 #include "pm/node/phone_guest.hpp"
+#include "pm/node/runtime.hpp"
 #include "pm/server/features.hpp"
 #include "lan/pair_store.hpp"
 
@@ -31,6 +33,8 @@ const char* grant_name(pm::server::RouteGrant grant)
         return "audio";
     case pm::server::RouteGrant::Video:
         return "video";
+    case pm::server::RouteGrant::InputControl:
+        return "input.control";
     case pm::server::RouteGrant::Wake:
         return "wake";
     case pm::server::RouteGrant::Chat:
@@ -136,6 +140,39 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
             case pm::server::RouteGrant::Video:
                 ok = holds("video", RouteResource::Video);
                 break;
+            case pm::server::RouteGrant::InputControl: {
+                lan::DeviceAuth dev;
+                if (!g_lan->authorize(secret, dev))
+                    break;
+                known = true;
+                if (peer_id.empty())
+                    peer_id = dev.id;
+                if (auto* node = pm::node::active_node()) {
+                    if (auto found = node->peers().find(dev.id); found && found->has_value()) {
+                        pm::node::Admitted admitted;
+                        admitted.peer = **found;
+                        admitted.arrival.carrier = pm::node::CarrierKind::LanTls;
+                        admitted.arrival.local_ipv4 = arrived;
+                        static constexpr pm::node::Method<std::monostate, bool> k_input_gate{
+                            "input.control",
+                            pm::node::Audience::Peer,
+                            pm::node::Shape::Unary,
+                            [](const std::monostate&) -> pm::node::GrantRequest {
+                                return {"input.control", "use", {}};
+                            },
+                            [](pm::node::Node&, const pm::node::Call&, const std::monostate&) -> pm::node::Result<bool> {
+                                return true;
+                            },
+                        };
+                        pm::node::InvokeOptions iopts;
+                        iopts.http_method = req.method;
+                        iopts.http_path = req.path;
+                        auto gated = pm::node::invoke(*node, k_input_gate, admitted, std::monostate{}, iopts);
+                        ok = static_cast<bool>(gated) && *gated;
+                    }
+                }
+                break;
+            }
             case pm::server::RouteGrant::Wake:
                 ok = holds("wake", RouteResource::Wake);
                 break;

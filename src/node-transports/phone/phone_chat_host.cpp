@@ -10,8 +10,12 @@
 #include "pm/node/phone_guest.hpp"
 #include "pm/node/phone_share_presets.hpp"
 #include "pm/node/guest_policy.hpp"
+#include "pm/node/json_file_storage.hpp"
+#include "pm/node/memory_storage.hpp"
+#include "pm/node/owner_methods.hpp"
 #include "pm/node/preset_sharing.hpp"
 #include "pm/node/profile_paths.hpp"
+#include "pm/node/runtime.hpp"
 #include "pm/node/node.hpp"
 
 #include "lan/pair_store.hpp"
@@ -237,10 +241,30 @@ bool phone_lan_set_chat(const std::string& profile_dir, const std::string& id, c
         const bool guest = pm::lan::peer_is_guest(peer);
         const auto& guest_policy = chat::default_guest_policy();
 
-        GrantPatch patch;
-        patch.expected_revision = peer.allow_peer.revision;
-        patch.set_levels["chat.turn"] = chat.empty() ? "off" : chat;
-        patch.set_levels["tools.call"] = tools.empty() ? "off" : tools;
+        CapabilityEdit chat_edit{
+            .capability = "chat.turn",
+            .level = chat.empty() ? "off" : chat,
+        };
+        if (until >= 0) {
+            chat_edit.lifetime = Lifetime{
+                .until = until,
+                .idle_sec = idle_sec,
+            };
+        } else if (enabling && guest) {
+            const auto now = static_cast<std::int64_t>(std::time(nullptr));
+            chat_edit.lifetime = Lifetime{
+                .until = now + guest_policy.default_lifetime_sec,
+                .idle_sec = idle_sec > 0 ? idle_sec : 0,
+            };
+        }
+
+        GrantEdit edit;
+        edit.expected_revision = peer.allow_peer.revision;
+        edit.capabilities.push_back(std::move(chat_edit));
+        edit.capabilities.push_back(CapabilityEdit{
+            .capability = "tools.call",
+            .level = tools.empty() ? "off" : tools,
+        });
 
         // A new guest pair turns Chat on with Basic. Turning Chat on with no
         // network yet also grants the addresses this phone is sharing, so the
@@ -257,35 +281,34 @@ bool phone_lan_set_chat(const std::string& profile_dir, const std::string& id, c
                 err = "this phone is not on a network";
                 return false;
             }
-            patch.replace_networks = std::move(cidrs);
-        } else if (!peer.allow_peer.networks.empty()) {
-            patch.replace_networks = peer.allow_peer.networks;
+            edit.peer_networks = std::move(cidrs);
         }
 
-        if (until >= 0) {
-            patch.lifetime = LifetimeEdit{
-                .capability = "chat.turn",
-                .until = until,
-                .idle_sec = idle_sec,
-            };
-        } else if (enabling && guest) {
-            const auto now = static_cast<std::int64_t>(std::time(nullptr));
-            patch.lifetime = LifetimeEdit{
-                .capability = "chat.turn",
-                .until = now + guest_policy.default_lifetime_sec,
-                .idle_sec = idle_sec > 0 ? idle_sec : 0,
-            };
-        }
-
-        PeerAccessStore access_store(ProfilePaths::for_profile(profile_dir));
-        const auto saved = access_store.save_peer_access({
-            .peer_id = id,
-            .patch = std::move(patch),
-        });
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update chat grant" : saved.error;
+        NodeStorage storage;
+        const auto paths = ProfilePaths::for_profile(profile_dir);
+        storage.peers = std::make_unique<JsonFilePeerRepository>(paths);
+        storage.folders = std::make_unique<MemoryFolderRepository>();
+        storage.identity = std::make_unique<MemoryIdentityRepository>();
+        storage.dial_cache = std::make_unique<JsonFileDialCache>(paths);
+        storage.share_meta = std::make_unique<MemoryShareMetaStore>();
+        HostPorts ports;
+        ports.now_unix = []() -> std::int64_t { return static_cast<std::int64_t>(std::time(nullptr)); };
+        auto node = Node::open(std::move(storage), std::move(ports));
+        if (!node) {
+            err = node.error().message;
             return false;
         }
+        const auto saved = invoke(
+            *node,
+            k_method_peer_access_save,
+            Owner{"jni"},
+            PeerAccessSaveInput{.peer_id = id, .edit = std::move(edit)});
+        if (!saved) {
+            err = saved.error().message.empty() ? "could not update chat grant" : saved.error().message;
+            return false;
+        }
+        if (auto* live = active_node(); live && !saved->changes.empty())
+            live->leases().apply(GrantChanged{id, saved->changes});
         if (!store.find(id, peer, err))
             return false;
         // Resume only when the owner turns Chat on. Re-applying a live grant

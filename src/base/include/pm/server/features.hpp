@@ -90,6 +90,7 @@ enum class RouteGrant {
     Files,
     Audio,
     Video,
+    InputControl,
     Wake,
     Chat,
     Tools,
@@ -124,7 +125,9 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::AnyPaired;
     if (path == "/v1/logs")
         return RouteGrant::Chat;
-    if (path == "/v1/video/control" || route_path_is(path, "/v1/video"))
+    if (path == "/v1/video/control")
+        return RouteGrant::InputControl;
+    if (route_path_is(path, "/v1/video"))
         return RouteGrant::Video;
     if (route_path_is(path, "/v1/audio"))
         return RouteGrant::Audio;
@@ -185,6 +188,8 @@ inline bool route_grant_allows(RouteGrant grant, const std::vector<std::string>&
         return capability_named(capabilities, "audio");
     case RouteGrant::Video:
         return capability_named(capabilities, "video");
+    case RouteGrant::InputControl:
+        return capability_named(capabilities, "input.control");
     case RouteGrant::Wake:
         return capability_named(capabilities, "wake");
     case RouteGrant::Chat:
@@ -215,6 +220,8 @@ inline bool scope_enabled(const ServerFeatures& features, std::string_view scope
         return features.audio;
     if (scope == "video")
         return features.video;
+    if (scope == "input.control")
+        return features.video_control;
     if (scope == "chat")
         return features.llm;
     if (scope == "tools")

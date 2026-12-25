@@ -1,4 +1,4 @@
-// Shared folders: bookmarks, the mount name each one is published under,
+// Shared folders: the mount name each published folder is listed under,
 // and the peer grants that name those mounts.
 //
 // A folder is published under a stable mount name. A name that was ever
@@ -7,13 +7,14 @@
 
 #include "pm/node/phone_vfs.hpp"
 
-#include "core/settings_portable.hpp"
-#include "core/settings_store.hpp"
+#include "node/settings_folder_repository.hpp"
+#include "pm/node/folders.hpp"
 #include "pm/server/shared_folder.hpp"
 
 #include "phone_internal.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <utility>
@@ -23,89 +24,24 @@ using namespace phone_detail;
 
 namespace {
 
-using media::settings::BookmarkItem;
-
-// ---- settings document
-
-Result<nlohmann::json> read_settings(const std::string& profile)
+Result<FolderCatalog> load_catalog(const std::string& profile)
 {
-    nlohmann::json doc;
-    std::string err;
-    if (!media::portable_settings::read_settings_at(profile, doc, err))
-        return fail(std::move(err));
-    return Result<nlohmann::json>(std::move(doc));
+    return SettingsFolderRepository(profile).load();
 }
 
-/// `bookmarks.items`, or null when the document has no such list.
-template <class Json>
-Json* bookmark_items(Json& doc)
+Result<void> save_catalog(const std::string& profile, const FolderCatalog& catalog)
 {
-    if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
-        return nullptr;
-    auto& marks = doc["bookmarks"];
-    if (!marks.contains("items") || !marks["items"].is_array())
-        return nullptr;
-    return &marks["items"];
+    SettingsFolderRepository repo(profile);
+    return repo.transact([&](FolderCatalog& live) -> Result<bool> {
+        live = catalog;
+        return true;
+    });
 }
-
-bool flag_set(const nlohmann::json& el, const char* key)
-{
-    return el.contains(key) && el[key].is_boolean() && el[key].get<bool>();
-}
-
-std::vector<BookmarkItem> bookmark_rows(const nlohmann::json& doc)
-{
-    std::vector<BookmarkItem> rows;
-    const nlohmann::json* items = bookmark_items(doc);
-    if (!items)
-        return rows;
-    for (const auto& el : *items) {
-        BookmarkItem item;
-        item.kind = json_string(el, "kind");
-        item.path = json_string(el, "path");
-        if (item.kind.empty() || item.path.empty())
-            continue;
-        item.node_kind = json_string(el, "node_kind");
-        item.label = json_string(el, "label");
-        item.mount = json_string(el, "mount");
-        item.searchable = flag_set(el, "searchable");
-        item.share = flag_set(el, "share");
-        rows.push_back(std::move(item));
-    }
-    return rows;
-}
-
-/// When settings.json was last written. Two stamps are equal when neither
-/// file exists, or both exist with the same time.
-struct SettingsStamp {
-    bool present = false;
-    std::filesystem::file_time_type time{};
-
-    [[nodiscard]] static SettingsStamp of(const std::filesystem::path& file)
-    {
-        SettingsStamp stamp;
-        std::error_code ec;
-        if (!std::filesystem::exists(file, ec) || ec)
-            return stamp;
-        stamp.time = std::filesystem::last_write_time(file, ec);
-        stamp.present = !ec;
-        return stamp;
-    }
-
-    [[nodiscard]] bool operator==(const SettingsStamp& other) const
-    {
-        return present == other.present && (!present || time == other.time);
-    }
-};
-
-// ---- which folders may be published
 
 enum class Shareable {
     Yes,
-    /// Not an absolute path to a directory on this phone.
     NotAFolder,
     NoProfile,
-    /// The app data directory, or a parent of the Tanit profile.
     AppProfile,
 };
 
@@ -116,7 +52,6 @@ bool folder_contains(const std::filesystem::path& parent, const std::filesystem:
         return false;
     if (rel == ".")
         return true;
-    // A path is not a range the algorithms accept on every toolchain.
     for (const auto& part : rel) {
         if (part == "..")
             return false;
@@ -137,8 +72,6 @@ bool plain_absolute_path(const std::string& path)
     return !(path.size() >= 3 && path.compare(path.size() - 3, 3, "/..") == 0);
 }
 
-/// The Tanit profile itself, and folders inside it, may be published.
-/// A parent of the profile, and the rest of the app data directory, may not.
 Shareable shareable(const std::string& profile, const std::string& path)
 {
     if (!plain_absolute_path(path))
@@ -153,8 +86,6 @@ Shareable shareable(const std::string& profile, const std::string& path)
     if (folder_contains(root, folder))
         return Shareable::Yes;
 
-    // `<app data>/files/<profile>` guards the app data directory. Any other
-    // layout guards the profile's parent.
     std::filesystem::path guarded = root;
     if (root.has_parent_path()) {
         const auto parent = root.parent_path();
@@ -176,32 +107,15 @@ Result<void> require_shareable(const std::string& profile, const std::string& pa
     return fail("choose a folder on this phone");
 }
 
-/// Published roots of a settings document. A folder that vanished stays
-/// listed; a folder that guards the app profile does not.
-std::vector<media_cli::VfsRoot> roots_from_doc(const std::string& profile, const nlohmann::json& doc)
+std::vector<media_cli::VfsRoot> roots_from_catalog(const std::string& profile, const FolderCatalog& catalog)
 {
-    std::vector<BookmarkItem> rows = bookmark_rows(doc);
-    std::erase_if(rows, [&](const BookmarkItem& row) {
+    FolderCatalog kept = catalog;
+    std::erase_if(kept.folders, [&](const PublishedFolder& row) {
         return row.share && shareable(profile, row.path) == Shareable::AppProfile;
     });
-    return pm::server::vfs_roots_from_bookmarks(rows);
+    return pm::server::vfs_roots_from_folders(kept);
 }
 
-// ---- mount names
-
-bool mount_token_ok(const std::string& name)
-{
-    if (name.empty() || name.size() > 64)
-        return false;
-    const auto alnum = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
-    if (!alnum(static_cast<unsigned char>(name.front())))
-        return false;
-    return std::ranges::all_of(name, [&](unsigned char c) {
-        return alnum(c) || c == '.' || c == '_' || c == '-';
-    });
-}
-
-/// `f` plus 32 hex: a name this host made up because the label was taken.
 bool generated_mount_id(const std::string& name)
 {
     if (name.size() != 33 || name.front() != 'f')
@@ -224,78 +138,37 @@ std::string fresh_mount_id(const std::set<std::string>& used)
     return "f0";
 }
 
-bool mount_is_retired(const nlohmann::json& doc, const std::string& name)
+bool mount_is_retired(const FolderCatalog& catalog, const std::string& name)
 {
-    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
-        return false;
-    const nlohmann::json& retired = doc["retired_mounts"];
-    return std::any_of(retired.begin(), retired.end(), [&](const nlohmann::json& el) {
-        return el.is_string() && el.get<std::string>() == name;
-    });
+    return std::find(catalog.retired_mounts.begin(), catalog.retired_mounts.end(), name)
+        != catalog.retired_mounts.end();
 }
 
-void retire_mount(nlohmann::json& doc, const std::string& name)
+void retire_mount(FolderCatalog& catalog, const std::string& name)
 {
-    if (!mount_token_ok(name) || mount_is_retired(doc, name))
+    if (!mount_token_ok(name) || mount_is_retired(catalog, name))
         return;
-    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
-        doc["retired_mounts"] = nlohmann::json::array();
-    doc["retired_mounts"].push_back(name);
+    catalog.retired_mounts.push_back(name);
 }
 
-void unretire_mount(nlohmann::json& doc, const std::string& name)
+void unretire_mount(FolderCatalog& catalog, const std::string& name)
 {
-    if (!doc.contains("retired_mounts") || !doc["retired_mounts"].is_array())
-        return;
-    auto& retired = doc["retired_mounts"];
-    for (auto it = retired.begin(); it != retired.end();) {
-        if (it->is_string() && it->get<std::string>() == name)
-            it = retired.erase(it);
-        else
-            ++it;
-    }
+    std::erase(catalog.retired_mounts, name);
 }
 
-/// Every name a new folder must not take: retired ones and ones in use.
-std::set<std::string> taken_mount_ids(const nlohmann::json& doc)
+std::set<std::string> taken_mount_ids(const FolderCatalog& catalog)
 {
-    std::set<std::string> used;
-    if (doc.contains("retired_mounts") && doc["retired_mounts"].is_array()) {
-        for (const auto& el : doc["retired_mounts"]) {
-            if (el.is_string())
-                used.insert(el.get<std::string>());
-        }
-    }
-    if (const nlohmann::json* items = bookmark_items(doc)) {
-        for (const auto& el : *items) {
-            if (el.is_object() && el.contains("mount") && el["mount"].is_string())
-                used.insert(el["mount"].get<std::string>());
-        }
+    std::set<std::string> used(catalog.retired_mounts.begin(), catalog.retired_mounts.end());
+    for (const auto& row : catalog.folders) {
+        if (!row.mount.empty())
+            used.insert(row.mount);
     }
     return used;
 }
 
-/// A grant that still names @p from is moved to @p to by `follow_mount_renames`.
-void record_mount_rename(nlohmann::json& doc, const std::string& from, const std::string& to)
+void record_mount_rename(FolderCatalog& catalog, const std::string& from, const std::string& to)
 {
-    if (!doc.contains("mount_renames") || !doc["mount_renames"].is_object())
-        doc["mount_renames"] = nlohmann::json::object();
-    doc["mount_renames"][from] = to;
-}
-
-std::map<std::string, std::string> mount_renames_from(const nlohmann::json& doc)
-{
-    std::map<std::string, std::string> out;
-    if (!doc.contains("mount_renames") || !doc["mount_renames"].is_object())
-        return out;
-    for (auto it = doc["mount_renames"].begin(); it != doc["mount_renames"].end(); ++it) {
-        if (!it.value().is_string())
-            continue;
-        const std::string to = it.value().get<std::string>();
-        if (mount_token_ok(it.key()) && mount_token_ok(to))
-            out[it.key()] = to;
-    }
-    return out;
+    catalog.mount_renames[from] = to;
 }
 
 std::string path_leaf(const std::string& path)
@@ -304,27 +177,19 @@ std::string path_leaf(const std::string& path)
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
-enum class RetiredNames {
-    /// A retired name stays unavailable. This is every new share.
-    Reserved,
-    /// A generated hash is being renamed back to its folder label, which was
-    /// retired when the hash replaced it.
-    Reusable,
-};
+enum class RetiredNames { Reserved, Reusable };
 
-/// The folder label as a mount name, then `label-2` … `label-999`, then a hash.
-std::string named_mount_id(const nlohmann::json& doc, const std::string& label, const std::string& path,
+std::string named_mount_id(const FolderCatalog& catalog, const std::string& label, const std::string& path,
                            const std::set<std::string>& used, RetiredNames retired_names)
 {
     const bool reuse_retired = retired_names == RetiredNames::Reusable;
     const auto taken = [&](const std::string& name) {
-        const bool retired = mount_is_retired(doc, name);
-        // `used` also lists retired names. Those stay free when reuse is allowed.
+        const bool retired = mount_is_retired(catalog, name);
         if (used.count(name) && !(reuse_retired && retired))
             return true;
         return !reuse_retired && retired;
     };
-    const std::string base = pm::server::vfs_mount_token(label.empty() ? path_leaf(path) : label);
+    const std::string base = mount_token(label.empty() ? path_leaf(path) : label);
     if (!taken(base))
         return base;
     for (int n = 2; n < 1000; ++n) {
@@ -335,57 +200,44 @@ std::string named_mount_id(const nlohmann::json& doc, const std::string& label, 
     return fresh_mount_id(used);
 }
 
-/// Repairs the shared rows of a settings document: writes a stable mount name
-/// where one is missing, replaces a generated hash with the folder label, and
-/// turns off a folder that may not be shared. True when @p doc changed.
-bool freeze_folder_rows(const std::string& profile, nlohmann::json& doc)
+bool freeze_folder_rows(const std::string& profile, FolderCatalog& catalog)
 {
-    nlohmann::json* items = bookmark_items(doc);
-    if (!items)
-        return false;
-    std::set<std::string> taken = taken_mount_ids(doc);
+    std::set<std::string> taken = taken_mount_ids(catalog);
     std::set<std::string> seen;
     bool changed = false;
-    for (auto& el : *items) {
-        if (!el.is_object() || !el.contains("path") || !el["path"].is_string() || !flag_set(el, "share"))
+    for (auto& row : catalog.folders) {
+        if (!row.share || row.path.empty())
             continue;
-        const std::string path = el["path"].get<std::string>();
-        const std::string stored = json_string(el, "mount");
-        const bool named = mount_token_ok(stored);
-        const std::string current = named ? stored : std::string{};
+        const bool named = mount_token_ok(row.mount);
+        const std::string current = named ? row.mount : std::string{};
         const bool generated = generated_mount_id(current);
-        // A readable id stays. A generated hash is renamed to the folder label.
-        const bool keep = named && !generated && !mount_is_retired(doc, current) && seen.insert(current).second;
+        const bool keep = named && !generated && !mount_is_retired(catalog, current) && seen.insert(current).second;
         if (!keep) {
-            // A duplicate still belongs to the first row. Keep that name reserved.
             if (named && seen.find(current) == seen.end())
                 taken.erase(current);
             const std::string picked = named_mount_id(
-                doc, json_string(el, "label"), path, taken,
+                catalog, row.label, row.path, taken,
                 generated ? RetiredNames::Reusable : RetiredNames::Reserved);
             if (generated && picked != current) {
-                retire_mount(doc, current);
-                unretire_mount(doc, picked);
-                record_mount_rename(doc, current, picked);
+                retire_mount(catalog, current);
+                unretire_mount(catalog, picked);
+                record_mount_rename(catalog, current, picked);
             }
-            el["mount"] = picked;
+            row.mount = picked;
             taken.insert(picked);
             seen.insert(picked);
             changed = true;
         }
-        if (shareable(profile, path) == Shareable::AppProfile) {
-            retire_mount(doc, json_string(el, "mount"));
-            el.erase("mount");
-            el["share"] = false;
+        if (shareable(profile, row.path) == Shareable::AppProfile) {
+            retire_mount(catalog, row.mount);
+            row.mount.clear();
+            row.share = false;
             changed = true;
         }
     }
     return changed;
 }
 
-// ---- grants that name mounts
-
-/// The folders one peer may read and may write.
 struct FolderAccess {
     std::vector<std::string> reads;
     std::vector<std::string> writes;
@@ -397,7 +249,6 @@ struct FolderAccess {
     }
 };
 
-/// The folders a restricted grant lists. A folder listed at both levels is writable.
 FolderAccess restricted_folders(const pm::lan::Grant& grant)
 {
     std::map<std::string, std::string> level_of;
@@ -416,7 +267,6 @@ bool restricted(const pm::lan::Grant& grant)
     return pm::lan::grant_resource_policy(grant, pm::lan::k_cap_vfs) == pm::lan::ResourcePolicy::Restricted;
 }
 
-/// What @p grant reaches today. An unrestricted grant reaches every published folder.
 FolderAccess folder_access(const pm::lan::Grant& grant, const std::vector<std::string>& published)
 {
     if (restricted(grant))
@@ -429,7 +279,6 @@ FolderAccess folder_access(const pm::lan::Grant& grant, const std::vector<std::s
     return access;
 }
 
-/// Replaces renamed mounts in @p names. True when any name changed.
 bool follow_renames(std::vector<std::string>& names, const std::map<std::string, std::string>& renamed)
 {
     bool changed = false;
@@ -443,14 +292,44 @@ bool follow_renames(std::vector<std::string>& names, const std::map<std::string,
     return changed;
 }
 
-/// Restricted grants still name the previous hash after a rename. Unrestricted
-/// grants keep seeing every published folder and are left alone.
-/// False when a grant could not be moved; the roots are then not trusted.
+CapabilityEdit folder_access_edit(const FolderAccess& access)
+{
+    CapabilityEdit cap{.capability = "vfs"};
+    if (access.reads.empty() && access.writes.empty()) {
+        cap.level = "off";
+        cap.resources = ResourceScope::Only({});
+        return cap;
+    }
+    if (access.writes.empty()) {
+        std::vector<ResourceRef> refs;
+        for (const auto& m : access.reads)
+            refs.push_back(ResourceRef::parse(m));
+        cap.level = "read";
+        cap.resources = ResourceScope::Only(std::move(refs));
+        return cap;
+    }
+    if (access.reads.empty()) {
+        std::vector<ResourceRef> refs;
+        for (const auto& m : access.writes)
+            refs.push_back(ResourceRef::parse(m));
+        cap.level = "write";
+        cap.resources = ResourceScope::Only(std::move(refs));
+        return cap;
+    }
+    cap.resources = ResourceScope::Only({});
+    for (const auto& m : access.reads)
+        cap.resource_levels.push_back({.resource = ResourceRef::parse(m), .level = "read"});
+    for (const auto& m : access.writes)
+        cap.resource_levels.push_back({.resource = ResourceRef::parse(m), .level = "write"});
+    return cap;
+}
+
 bool follow_mount_renames(const std::string& profile, const std::map<std::string, std::string>& renamed)
 {
     if (renamed.empty())
         return true;
     const pm::lan::PairStore store(pair_file(profile));
+    PeerAccessStore access_store(ProfilePaths::for_profile(profile));
     std::vector<pm::lan::Peer> peers;
     std::string err;
     if (!store.load(peers, err)) {
@@ -465,9 +344,15 @@ bool follow_mount_renames(const std::string& profile, const std::map<std::string
         const bool writes_moved = follow_renames(access.writes, renamed);
         if (!reads_moved && !writes_moved)
             continue;
-        pm::lan::Peer saved;
-        if (!store.set_vfs_folders(peer.id, access.reads, access.writes, saved, err, peer.allow_peer.revision)) {
-            note(true, "[phone-vfs] " + err);
+        GrantEdit edit;
+        edit.expected_revision = peer.allow_peer.revision;
+        edit.capabilities.push_back(folder_access_edit(access));
+        const auto saved = access_store.save_peer_access({
+            .peer_id = peer.id,
+            .edit = std::move(edit),
+        });
+        if (!saved.ok) {
+            note(true, "[phone-vfs] " + saved.error);
             return false;
         }
         note(false, "[phone-vfs] renamed mounts peer=" + peer.id
@@ -476,13 +361,9 @@ bool follow_mount_renames(const std::string& profile, const std::map<std::string
     return true;
 }
 
-// ---- published roots, cached
-
-/// The roots last read from settings.json, valid while its stamp is unchanged.
 struct RootSnap {
     std::mutex mu;
     std::string profile;
-    SettingsStamp stamp;
     bool good = false;
     std::vector<media_cli::VfsRoot> roots;
 };
@@ -498,178 +379,161 @@ void invalidate_roots()
     RootSnap& snap = root_snap();
     std::lock_guard<std::mutex> lock(snap.mu);
     snap.good = false;
-    snap.stamp = SettingsStamp{};
 }
-
-// ---- publishing one folder
 
 enum class Publish { Share, Unshare };
 
 struct FolderEdit {
     std::string path;
-    /// Empty keeps the label the bookmark already has.
     std::string label;
     Publish publish = Publish::Share;
 };
 
-/// Applies @p edit to the bookmark row for its path, inside one settings edit.
-/// False when there is nothing to write: unsharing a folder that has no row.
-bool apply_folder_edit(const std::string& profile, nlohmann::json& doc, const FolderEdit& edit)
+bool apply_folder_edit(const std::string& profile, FolderCatalog& catalog, const FolderEdit& edit)
 {
     const bool share = edit.publish == Publish::Share;
-    if (!doc.contains("bookmarks") || !doc["bookmarks"].is_object())
-        doc["bookmarks"] = {{"version", 1}, {"items", nlohmann::json::array()}};
-    if (!doc["bookmarks"].contains("items") || !doc["bookmarks"]["items"].is_array())
-        doc["bookmarks"]["items"] = nlohmann::json::array();
-    freeze_folder_rows(profile, doc);
-
-    std::set<std::string> used = taken_mount_ids(doc);
-    for (const auto& root : pm::server::vfs_roots_from_bookmarks(bookmark_rows(doc)))
-        used.insert(root.name);
-
-    auto& items = doc["bookmarks"]["items"];
-    const auto row = std::find_if(items.begin(), items.end(), [&](const nlohmann::json& el) {
-        return el.is_object() && el.contains("path") && el["path"].is_string()
-               && el["path"].get<std::string>() == edit.path;
-    });
-    if (row == items.end()) {
+    (void)freeze_folder_rows(profile, catalog);
+    auto row = std::find_if(catalog.folders.begin(), catalog.folders.end(),
+                            [&](const PublishedFolder& item) { return item.path == edit.path; });
+    if (row == catalog.folders.end()) {
         if (!share)
             return false;
-        const std::string shown = edit.label.empty() ? "Folder" : edit.label;
-        items.push_back({
-            {"kind", "node"},
-            {"node_kind", "folder"},
-            {"path", edit.path},
-            {"label", shown},
-            {"mount", named_mount_id(doc, shown, edit.path, used, RetiredNames::Reserved)},
-            {"searchable", false},
-            {"share", true},
-        });
-        return true;
-    }
-
-    nlohmann::json& el = *row;
-    const bool was_shared = flag_set(el, "share");
-    el["kind"] = "node";
-    el["node_kind"] = "folder";
-    if (!edit.label.empty())
-        el["label"] = edit.label;
-    el["share"] = share;
-
-    const bool has_mount = el.contains("mount") && el["mount"].is_string();
-    if (was_shared && !share && has_mount) {
-        retire_mount(doc, el["mount"].get<std::string>());
-        el.erase("mount");
-    }
-    // Sharing again is a new resource. A mount left on an unpublished row is retired.
-    if (share && !was_shared && has_mount) {
-        const std::string previous = el["mount"].get<std::string>();
-        if (mount_token_ok(previous)) {
-            retire_mount(doc, previous);
-            used.insert(previous);
-            el.erase("mount");
+        PublishedFolder added;
+        added.path = edit.path;
+        added.label = edit.label.empty() ? "Folder" : edit.label;
+        added.share = true;
+        catalog.folders.push_back(std::move(added));
+        row = std::prev(catalog.folders.end());
+    } else {
+        const bool was_shared = row->share;
+        if (!edit.label.empty())
+            row->label = edit.label;
+        row->share = share;
+        if (was_shared && !share && !row->mount.empty()) {
+            retire_mount(catalog, row->mount);
+            row->mount.clear();
+        }
+        if (share && !was_shared && !row->mount.empty()) {
+            if (mount_token_ok(row->mount))
+                retire_mount(catalog, row->mount);
+            row->mount.clear();
         }
     }
     if (!share)
         return true;
 
-    const std::string current = json_string(el, "mount");
+    std::set<std::string> used = taken_mount_ids(catalog);
+    const std::string current = row->mount;
     const bool generated = generated_mount_id(current);
-    if (mount_token_ok(current) && !mount_is_retired(doc, current) && !generated)
+    if (mount_token_ok(current) && !mount_is_retired(catalog, current) && !generated)
         return true;
     if (generated) {
-        retire_mount(doc, current);
+        retire_mount(catalog, current);
         used.insert(current);
     }
-    const std::string picked =
-        named_mount_id(doc, json_string(el, "label"), edit.path, used, RetiredNames::Reserved);
+    const std::string picked = named_mount_id(catalog, row->label, edit.path, used, RetiredNames::Reserved);
     if (generated && picked != current)
-        record_mount_rename(doc, current, picked);
-    el["mount"] = picked;
+        record_mount_rename(catalog, current, picked);
+    row->mount = picked;
     return true;
 }
 
-/// Writes the bookmark, then moves grants that named a renamed mount.
 Result<void> publish_folder(const std::string& profile, const FolderEdit& edit)
 {
     if (edit.publish == Publish::Share) {
         if (const auto allowed = require_shareable(profile, edit.path); !allowed)
             return allowed;
     }
-    bool changed = false;
-    std::string err;
-    const bool stored = media::settings::edit_settings_at(
-        profile,
-        [&](nlohmann::json& doc, std::string&) {
-            changed = apply_folder_edit(profile, doc, edit);
-            return changed;
-        },
-        err);
-    if (!stored)
-        return fail(std::move(err));
-    if (changed)
-        invalidate_roots();
-    const auto saved = read_settings(profile);
-    if (!saved)
-        return saved.error();
-    if (!follow_mount_renames(profile, mount_renames_from(*saved)))
+    auto catalog = load_catalog(profile);
+    if (!catalog)
+        return catalog.error();
+    if (!apply_folder_edit(profile, *catalog, edit))
+        return {};
+    if (const auto saved = save_catalog(profile, *catalog); !saved)
+        return saved;
+    invalidate_roots();
+    if (!follow_mount_renames(profile, catalog->mount_renames))
         return fail("could not update folder grants");
     return {};
 }
 
 Result<std::vector<std::string>> published_mount_names(const std::string& profile)
 {
-    const auto doc = read_settings(profile);
-    if (!doc)
-        return doc.error();
+    const auto catalog = load_catalog(profile);
+    if (!catalog)
+        return catalog.error();
     std::vector<std::string> names;
-    for (const auto& root : roots_from_doc(profile, *doc))
+    for (const auto& root : roots_from_catalog(profile, *catalog))
         names.push_back(root.name);
     return names;
 }
 
-/// True when @p path is a folder bookmark that is shared now.
-Result<bool> bookmark_shared(const std::string& profile, const std::string& path)
+Result<bool> folder_shared(const std::string& profile, const std::string& path)
 {
-    const auto doc = read_settings(profile);
-    if (!doc)
-        return doc.error();
-    return std::ranges::any_of(bookmark_rows(*doc), [&](const BookmarkItem& row) {
-        return row.path == path && row.share && row.kind == "node" && row.node_kind == "folder";
+    const auto catalog = load_catalog(profile);
+    if (!catalog)
+        return catalog.error();
+    return std::ranges::any_of(catalog->folders, [&](const PublishedFolder& row) {
+        return row.path == path && row.share;
     });
 }
 
-/// The name @p path is published under. Empty when it is not published; an
-/// unpublished bookmark can still carry the name it had.
 Result<std::string> mount_name_for_path(const std::string& profile, const std::string& path)
 {
-    const auto doc = read_settings(profile);
-    if (!doc)
-        return doc.error();
-    for (const auto& root : roots_from_doc(profile, *doc)) {
+    const auto catalog = load_catalog(profile);
+    if (!catalog)
+        return catalog.error();
+    for (const auto& root : roots_from_catalog(profile, *catalog)) {
         if (root.path == path)
             return root.name;
     }
-    if (const nlohmann::json* items = bookmark_items(*doc)) {
-        for (const auto& el : *items) {
-            if (el.is_object() && json_string(el, "path") == path)
-                return json_string(el, "mount");
-        }
+    for (const auto& row : catalog->folders) {
+        if (row.path == path)
+            return row.mount;
     }
     return std::string{};
 }
 
-/// A new folder must not become visible to peers that still receive every
-/// future folder. Their grants are pinned to what is published now.
-Result<void> pin_unrestricted_grants(const pm::lan::PairStore& store, const std::vector<std::string>& published)
+Result<void> pin_unrestricted_grants(const PhoneProfile& profile, const std::vector<std::string>& published)
 {
+    PeerAccessStore access_store = profile.access();
+    PeerDocument doc;
     std::string err;
-    if (!store.close_unrestricted_folders(published, err))
+    if (!access_store.load_document(doc, err))
         return fail(std::move(err));
+    std::vector<ResourceRef> refs;
+    for (const auto& m : published)
+        refs.push_back(ResourceRef::parse(m));
+    for (const auto& peer : doc.peers) {
+        if (peer.trust != PeerTrust::Paired)
+            continue;
+        const auto vfs_it = peer.allow_peer.capabilities.find("vfs");
+        if (vfs_it == peer.allow_peer.capabilities.end())
+            continue;
+        bool has_unrestricted_active = false;
+        for (const auto& rule : vfs_it->second.rules) {
+            if (rule.level != "off" && !rule.resources.has_value()) {
+                has_unrestricted_active = true;
+                break;
+            }
+        }
+        if (!has_unrestricted_active)
+            continue;
+        GrantEdit edit;
+        edit.expected_revision = peer.allow_peer.revision;
+        edit.capabilities.push_back(CapabilityEdit{
+            .capability = "vfs",
+            .resources = ResourceScope::Only(refs),
+        });
+        const auto saved = access_store.save_peer_access({
+            .peer_id = peer.id,
+            .edit = std::move(edit),
+        });
+        if (!saved.ok)
+            return fail(saved.error.empty() ? "could not pin unrestricted folder grants" : saved.error);
+    }
     return {};
 }
-
-// ---- one peer's access to one folder
 
 enum class FolderLevel { Off, Read, Write };
 
@@ -688,12 +552,9 @@ struct FolderGrant {
     std::string peer_id;
     std::string path;
     std::string label;
-    /// As sent. Validated after the peer is known, as the owner's UI expects.
     std::string access;
 };
 
-/// Caller holds `folder_mu`. Registers the folder when it opens access to one
-/// that is not shared yet, then sets that peer's level for it.
 Result<pm::lan::Peer> grant_folder(const PhoneProfile& profile, const FolderGrant& request)
 {
     const std::optional<FolderLevel> level = parse_folder_level(request.access);
@@ -717,14 +578,14 @@ Result<pm::lan::Peer> grant_folder(const PhoneProfile& profile, const FolderGran
             return refused.error();
     }
 
-    const auto already = bookmark_shared(profile.dir, request.path);
+    const auto already = folder_shared(profile.dir, request.path);
     if (!already)
         return already.error();
     const auto published = published_mount_names(profile.dir);
     if (!published)
         return published.error();
     if (opening && !*already) {
-        if (const auto pinned = pin_unrestricted_grants(store, *published); !pinned)
+        if (const auto pinned = pin_unrestricted_grants(profile, *published); !pinned)
             return pinned.error();
         const auto shared = publish_folder(profile.dir, {.path = request.path, .label = request.label});
         if (!shared)
@@ -738,22 +599,29 @@ Result<pm::lan::Peer> grant_folder(const PhoneProfile& profile, const FolderGran
     if (!fresh)
         return fresh;
     if (mount->empty()) {
-        // Turning off a folder that was never published changes nothing.
         if (!opening)
             return fresh;
         return fail("could not register the folder");
     }
-    FolderAccess access = folder_access(fresh->allow_peer, *published);
+    const auto published_now = published_mount_names(profile.dir);
+    if (!published_now)
+        return published_now.error();
+    FolderAccess access = folder_access(fresh->allow_peer, *published_now);
     access.drop(*mount);
     if (level == FolderLevel::Read)
         access.reads.push_back(*mount);
     else if (level == FolderLevel::Write)
         access.writes.push_back(*mount);
-    pm::lan::Peer saved;
-    if (!store.set_vfs_folders(request.peer_id, access.reads, access.writes, saved, err,
-                               fresh->allow_peer.revision))
-        return fail(std::move(err));
-    return saved;
+    GrantEdit edit;
+    edit.expected_revision = fresh->allow_peer.revision;
+    edit.capabilities.push_back(folder_access_edit(access));
+    const auto saved = profile.access().save_peer_access({
+        .peer_id = request.peer_id,
+        .edit = std::move(edit),
+    });
+    if (!saved.ok)
+        return fail(saved.error.empty() ? "could not update folder grant" : saved.error);
+    return find_paired_peer(profile, request.peer_id);
 }
 
 } // namespace
@@ -770,52 +638,42 @@ std::vector<media_cli::VfsRoot> live_roots(const std::string& profile, std::vect
 
 std::vector<media_cli::VfsRoot> cached_roots(const std::string& profile)
 {
-    const auto file = std::filesystem::path(profile) / "settings.json";
     RootSnap& snap = root_snap();
     std::lock_guard<std::mutex> edit(folder_mu);
     {
         std::lock_guard<std::mutex> lock(snap.mu);
-        if (snap.good && snap.profile == profile && snap.stamp == SettingsStamp::of(file))
+        if (snap.good && snap.profile == profile)
             return snap.roots;
     }
-
-    // One edit repairs the rows. When the write fails after the repair was
-    // computed, the roots are served from what is on disk.
-    nlohmann::json doc;
-    nlohmann::json persisted;
-    bool frozen = false;
-    std::string err;
-    const bool stored = media::settings::edit_settings_at(
-        profile,
-        [&](nlohmann::json& live, std::string&) {
-            persisted = live;
-            doc = live;
-            if (!freeze_folder_rows(profile, doc))
-                return false;
-            live = doc;
-            frozen = true;
-            return true;
-        },
-        err);
-    if (!stored) {
-        note(true, "[phone-vfs] " + err);
-        if (!frozen) {
-            std::lock_guard<std::mutex> lock(snap.mu);
-            snap.good = false;
-            snap.roots.clear();
-            return {};
-        }
-        doc = persisted;
+    const auto catalog = load_catalog(profile);
+    if (!catalog) {
+        note(true, "[phone-vfs] " + catalog.error().message);
+        std::lock_guard<std::mutex> lock(snap.mu);
+        snap.good = false;
+        snap.roots.clear();
+        return {};
     }
-    const bool grants_followed = follow_mount_renames(profile, mount_renames_from(doc));
-    auto roots = roots_from_doc(profile, doc);
-
+    auto roots = roots_from_catalog(profile, *catalog);
     std::lock_guard<std::mutex> lock(snap.mu);
     snap.profile = profile;
     snap.roots = std::move(roots);
-    snap.stamp = SettingsStamp::of(file);
-    snap.good = grants_followed;
+    snap.good = true;
     return snap.roots;
+}
+
+Result<void> refresh_published_folders(const std::string& profile)
+{
+    auto catalog = load_catalog(profile);
+    if (!catalog)
+        return catalog.error();
+    if (!freeze_folder_rows(profile, *catalog))
+        return {};
+    if (const auto saved = save_catalog(profile, *catalog); !saved)
+        return saved;
+    invalidate_roots();
+    if (!follow_mount_renames(profile, catalog->mount_renames))
+        return fail("could not update folder grants");
+    return {};
 }
 
 } // namespace phone_detail
@@ -838,14 +696,14 @@ bool phone_set_shared_folder(const std::string& profile_dir, const std::string& 
 
     if (const auto allowed = require_shareable(profile_dir, path); !allowed)
         return settle(allowed, err);
-    const auto already = bookmark_shared(profile_dir, path);
+    const auto already = folder_shared(profile_dir, path);
     if (!already)
         return settle(already.error(), err);
     if (!*already) {
         const auto published = published_mount_names(profile_dir);
         if (!published)
             return settle(published.error(), err);
-        if (const auto pinned = pin_unrestricted_grants(profile->pairs(), *published); !pinned)
+        if (const auto pinned = pin_unrestricted_grants(*profile, *published); !pinned)
             return settle(pinned, err);
     }
     return settle(publish_folder(profile_dir, edit), err);

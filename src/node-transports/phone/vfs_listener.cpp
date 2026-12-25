@@ -8,15 +8,18 @@
 #include "android/pm_android_secure_store.hpp"
 #include "core/settings_portable.hpp"
 #include "lan/tanit_lan_qr.hpp"
+#include "node/settings_folder_repository.hpp"
 #include "pm/node/guest_policy.hpp"
 #include "pm/node/node.hpp"
 #include "pm/node/phone_host.hpp"
 #include "pm/node/phone_share_presets.hpp"
+#include "pm/node/runtime.hpp"
 
 #include "phone_internal.hpp"
 
 #include <algorithm>
 #include <ctime>
+#include <memory>
 #include <utility>
 
 namespace pm::node {
@@ -40,6 +43,7 @@ struct PhoneListener {
     std::uint64_t ticket_seq = 0;
     std::uint64_t pair_ticket = 0;
     std::uint64_t guest_ticket = 0;
+    std::unique_ptr<Node> node;
 
     [[nodiscard]] bool serves(const std::string& profile_dir) const
     {
@@ -59,6 +63,9 @@ struct PhoneListener {
     void stop()
     {
         socket.stop();
+        if (node && active_node() == node.get())
+            bind_active_node(nullptr);
+        node.reset();
         profile.clear();
         authority.clear();
         pair_ticket = 0;
@@ -155,8 +162,24 @@ PhoneVfsInfo start_listener(const std::string& profile_dir)
         down.error = why.empty() ? "could not name this phone" : why;
         return down;
     }
+    if (const auto refreshed = refresh_published_folders(profile_dir); !refreshed) {
+        down.authority = *authority;
+        down.error = refreshed.error().message.empty() ? "could not refresh published folders"
+                                                       : refreshed.error().message;
+        return down;
+    }
+    auto opened = open_profile_node(profile_dir);
+    if (!opened) {
+        down.authority = *authority;
+        down.error = opened.error().message.empty() ? "could not open this phone's node"
+                                                    : opened.error().message;
+        return down;
+    }
+    listener.node = std::make_unique<Node>(std::move(*opened));
+    bind_active_node(listener.node.get());
     std::string err;
     if (!listener.socket.start(listener_host(profile_dir, *authority), err)) {
+        listener.stop();
         down.authority = *authority;
         down.error = err.empty() ? "could not start the shared-folder listener" : err;
         return down;
@@ -351,8 +374,8 @@ PhoneVfsInfo phone_vfs_status(std::string& uris_json)
     }
     if (!info.listening)
         return info;
-    // Reading the roots can repair settings.json, so it runs unlocked. The
-    // list is only reported when the listener it was read for is still up.
+    // Status reads the held catalog and writes nothing. Repair is
+    // refresh_published_folders at listener start.
     nlohmann::json uris = nlohmann::json::array();
     for (const auto& root : live_roots(profile, cached_roots(profile)))
         uris.push_back("vfs://" + info.authority + "/" + root.name);

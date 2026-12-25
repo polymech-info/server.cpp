@@ -73,27 +73,31 @@ ChangePresetResult ChatSharing::change_preset(const ChangePresetRequest& request
     const bool enabling = !was_on && target_chat == "use";
     const bool is_guest = current.guest || guest_policy_.is_guest_id(current.id);
 
-    GrantPatch patch;
-    patch.expected_revision = request.expected_revision;
-    patch.set_levels["chat.turn"] = target_chat;
-    patch.set_levels["tools.call"] = target_tools;
-
-    if (enabling && is_guest && request.guest_networks.has_value() && !policy_has_networks(current.allow_peer)) {
-        patch.replace_networks = *request.guest_networks;
-        patch.networks_capability = "chat.turn";
-    }
+    CapabilityEdit chat_edit{
+        .capability = "chat.turn",
+        .level = target_chat,
+    };
+    if (enabling && is_guest && request.guest_networks.has_value() && !policy_has_networks(current.allow_peer))
+        chat_edit.networks = *request.guest_networks;
     if (enabling && is_guest && request.now_unix > 0) {
-        patch.lifetime = LifetimeEdit{
-            .capability = "chat.turn",
+        chat_edit.lifetime = Lifetime{
             .until = request.now_unix + guest_policy_.default_lifetime_sec,
             .idle_sec = 0,
         };
     }
 
+    GrantEdit edit;
+    edit.expected_revision = request.expected_revision;
+    edit.capabilities.push_back(std::move(chat_edit));
+    edit.capabilities.push_back(CapabilityEdit{
+        .capability = "tools.call",
+        .level = target_tools,
+    });
+
     // Step 1: commit authoritative devices.json first through the single Save owner.
     const auto saved = peers_.save_peer_access({
         .peer_id = request.peer_id,
-        .patch = std::move(patch),
+        .edit = std::move(edit),
     }, notifier);
     if (!saved.ok) {
         result.error = saved.error;

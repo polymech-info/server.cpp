@@ -469,10 +469,29 @@ void register_chat_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                 return;
             }
         }
-        if (body.value("cancel", false))
-            pm::security::cancel_stream_consent();
-        else
-            pm::security::resolve_stream_consent(req.body);
+        auto from = pm::security::Party::owner();
+        if (node_detail::lan_hop_present(req) && node_detail::g_lan) {
+            for (const auto& secret : node_detail::request_secrets(req)) {
+                lan::DeviceAuth dev;
+                if (node_detail::g_lan->authorize(secret, dev, node_detail::arrived_on(req)) && !dev.id.empty()) {
+                    from = pm::security::Party::requester(dev.id);
+                    break;
+                }
+            }
+        }
+        if (body.value("cancel", false)) {
+            pm::security::cancel_stream_consent_for(from);
+            res.status = 200;
+            res.set_content(nlohmann::json{{"ok", true}}.dump(), "application/json");
+            return;
+        }
+        const auto ans = pm::security::resolve_stream_consent_checked(req.body, from);
+        if (!ans.ok && ans.error == pm::security::QuestionError::Forbidden) {
+            res.status = 403;
+            res.set_content(nlohmann::json{{"ok", false}, {"error", "not authorized to answer this consent request"}}.dump(),
+                            "application/json");
+            return;
+        }
         res.status = 200;
         res.set_content(nlohmann::json{{"ok", true}}.dump(), "application/json");
     });

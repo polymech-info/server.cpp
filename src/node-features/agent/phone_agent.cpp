@@ -4,6 +4,8 @@
 #include "pm/node/phone_agent.hpp"
 
 #include "fs/atomic_write.hpp"
+#include "pm/node/json_file_storage.hpp"
+#include "pm/node/peer_consent.hpp"
 #include "pm/node/profile_paths.hpp"
 
 #include "core/settings_portable.hpp"
@@ -449,10 +451,29 @@ void apply_share_preset(media::llm::agent::Turn& turn, const SharePreset& preset
     turn.disabled_path_tools = preset.disabled_path_tools;
 }
 
+std::vector<pm::security::Party> consent_parties_for_peer(const pm::lan::Peer& peer)
+{
+    std::vector<pm::security::Party> parties{pm::security::Party::owner()};
+    std::string profile;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        profile = g_profile;
+    }
+    if (!profile.empty() && !peer.id.empty()) {
+        pm::node::JsonFilePeerRepository repo(pm::node::ProfilePaths::for_profile(profile));
+        if (auto rec = repo.find(peer.id); rec && rec->has_value()) {
+            if (pm::node::tools_consent_allows_requester((*rec)->allow_peer))
+                parties.push_back(pm::security::Party::requester(peer.id));
+        }
+    }
+    return parties;
+}
+
 media::llm::agent::cliopt::TurnOutcome run_phone_completion(
     const nlohmann::json& body, const media::llm::agent::cliopt::ParsedChatRequest& parsed,
     const std::string& session_id, bool no_tools, const SharePreset& preset,
-    const media::llm::agent::cliopt::StreamEmitFn& stream_emit)
+    const media::llm::agent::cliopt::StreamEmitFn& stream_emit,
+    std::vector<pm::security::Party> consent_parties = {pm::security::Party::owner()})
 {
     using media::llm::agent::cliopt::TurnOutcome;
     TurnOutcome out;
@@ -581,7 +602,7 @@ media::llm::agent::cliopt::TurnOutcome run_phone_completion(
                 return false;
             return write_tanit(type, payload);
         };
-        consent_ticket = pm::security::bind_stream_consent_emit(emit);
+        consent_ticket = pm::security::bind_stream_consent_emit(emit, std::move(consent_parties));
         ask_ticket = pm::llm::inquire::bind_stream_ask_emit(emit);
         consent_scope = std::make_unique<pm::security::StreamConsentScope>();
     }
@@ -595,7 +616,7 @@ media::llm::agent::cliopt::TurnOutcome run_phone_completion(
             if (ask_ticket)
                 pm::llm::inquire::cancel_stream_ask();
             if (consent_ticket)
-                pm::security::cancel_stream_consent();
+                pm::security::cancel_stream_consent_turn(consent_ticket);
             if (consent_ticket)
                 pm::security::restore_stream_consent_emit(consent_ticket);
             if (ask_ticket)
@@ -983,13 +1004,19 @@ void register_phone_agent_routes(httplib::Server& server, PhoneAdmitFn admit,
                 return;
             }
         }
+        const auto from = pm::security::Party::requester(peer.id);
         if (body.value("cancel", false)) {
-            pm::security::cancel_stream_consent();
+            pm::security::cancel_stream_consent_for(from);
             send_json(res, 200, {{"ok", true}});
             return;
         }
-        if (!pm::security::resolve_stream_consent(req.body)) {
-            send_json(res, 409, {{"ok", false}, {"error", "no matching consent request"}});
+        const auto ans = pm::security::resolve_stream_consent_checked(req.body, from);
+        if (!ans.ok) {
+            const int code = ans.error == pm::security::QuestionError::Forbidden ? 403 : 409;
+            send_json(res, code,
+                      {{"ok", false},
+                       {"error", code == 403 ? "not authorized to answer this consent request"
+                                             : "no matching consent request"}});
             return;
         }
         send_json(res, 200, {{"ok", true}});
@@ -1175,7 +1202,8 @@ void register_phone_agent_routes(httplib::Server& server, PhoneAdmitFn admit,
                     if (!live_share_for_peer(live, arrived, live_share, live_no_tools, live_err)) {
                         outcome.error = live_err.empty() ? "Chat is off for this device." : live_err;
                     } else {
-                        outcome = run_phone_completion(body, parsed, session, live_no_tools, live_share, emit);
+                        outcome = run_phone_completion(body, parsed, session, live_no_tools, live_share, emit,
+                                                       consent_parties_for_peer(live));
                     }
                     if (!outcome.ok) {
                         const std::string line =

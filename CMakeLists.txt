@@ -72,6 +72,20 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
 endif()
 
+# Pure domain core: compiles with no JSON, HTTP, filesystem, VFS, or platform headers.
+pm_node_core_sources(_pm_node_core_sources)
+add_library(pm-node-core STATIC ${_pm_node_core_sources})
+target_include_directories(pm-node-core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../commons.cpp/src")
+target_compile_features(pm-node-core PUBLIC cxx_std_20)
+if(MSVC)
+  target_compile_definitions(pm-node-core PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+  target_compile_options(pm-node-core PRIVATE /W3 /utf-8 /EHsc)
+else()
+  target_compile_options(pm-node-core PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+endif()
+
 # Portable on every image that serves /v1/vfs. One copy. Host targets link
 # this library. They do not compile these files again.
 pm_server_portable_sources(_pm_server_portable_sources)
@@ -85,6 +99,7 @@ if(picosha2_SOURCE_DIR)
 endif()
 target_compile_features(pm-server-lib PUBLIC cxx_std_20)
 target_link_libraries(pm-server-lib PUBLIC
+  pm-node-core
   pm-commons-lib
   pm-vfs-lib
   nlohmann_json::nlohmann_json

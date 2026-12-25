@@ -19,7 +19,7 @@ ResourceRef ResourceRef::parse(std::string_view text)
 
 int GrantPolicy::capability_revision(std::string_view capability_id) const noexcept
 {
-    const auto found = capabilities.find(std::string(capability_id));
+    const auto found = capabilities.find(capability_id);
     if (found == capabilities.end())
         return 0;
     return found->second.revision;
@@ -31,6 +31,7 @@ const std::vector<CapabilitySpec>& capability_registry() noexcept
         {"vfs", LevelFamily::ReadWriteAsk, "mount", "files", CapabilityStatus::Active},
         {"audio.capture", LevelFamily::BinaryAsk, "audio_in", "audio", CapabilityStatus::Active},
         {"video.capture", LevelFamily::BinaryAsk, "video_in", "video", CapabilityStatus::Active},
+        {"input.control", LevelFamily::BinaryAsk, "", "video", CapabilityStatus::Active},
         {"chat.turn", LevelFamily::BinaryAsk, "", "chat", CapabilityStatus::Active},
         {"tools.call", LevelFamily::BinaryAsk, "tool", "tools", CapabilityStatus::Active},
         {"search", LevelFamily::SearchAsk, "", "search", CapabilityStatus::Active},

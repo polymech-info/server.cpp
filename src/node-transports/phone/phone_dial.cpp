@@ -449,9 +449,16 @@ bool phone_lan_repair(const std::string& profile_dir, const std::string& id, std
     const auto profile = open_profile(profile_dir);
     if (!profile)
         return settle(profile.error(), err);
-    pm::lan::Peer repaired;
-    if (!profile->pairs().repair(id, repaired, err))
-        return false;
+    auto node = open_profile_node(*profile);
+    if (!node)
+        return settle(node.error(), err);
+    const auto repaired = invoke(
+        *node,
+        k_method_peer_repair,
+        Owner{"jni"},
+        PeerIdInput{.peer_id = id, .expected_revision = std::nullopt});
+    if (!repaired)
+        return settle(repaired.error(), err);
     dial_health().forget(id);
     return true;
 }

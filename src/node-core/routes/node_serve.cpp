@@ -142,6 +142,7 @@ int run_node_serve(const pm::server::ListenOptions& incoming)
     grant("files", options.features.vfs);
     grant("audio", options.features.audio);
     grant("video", options.features.video);
+    grant("input.control", options.features.video_control);
     grant("wake", options.features.wake);
     grant("chat", options.features.llm);
     grant("tools", options.features.tools);

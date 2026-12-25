@@ -6,16 +6,34 @@ function(_pm_server_root out_var)
   set(${out_var} "${_root}" PARENT_SCOPE)
 endfunction()
 
-function(pm_server_portable_sources out_var)
+# Pure domain core: values, planners, admission, leases, and repository interfaces.
+# Zero JSON, HTTP, filesystem, shared_mutex, VFS, or platform headers. Compiles with -fno-exceptions -fno-rtti.
+function(pm_node_core_sources out_var)
   _pm_server_root(_root)
   set(${out_var}
     "${_root}/src/grants/capability_registry.cpp"
     "${_root}/src/grants/evaluate_grant.cpp"
-    "${_root}/src/grants/plan_grant_change.cpp"
+    "${_root}/src/grants/plan_grant_edit.cpp"
+    "${_root}/src/grants/peer_consent.cpp"
+    "${_root}/src/chat/sharing/guest_policy.cpp"
+    "${_root}/src/admission/admit.cpp"
+    "${_root}/src/leases/leases.cpp"
+    "${_root}/src/pairing/pairing.cpp"
+    "${_root}/src/folders/plan_folders.cpp"
+    "${_root}/src/runtime/runtime_node.cpp"
+    "${_root}/src/methods/methods.cpp"
+    PARENT_SCOPE)
+endfunction()
+
+function(pm_server_portable_sources out_var)
+  _pm_server_root(_root)
+  set(${out_var}
+    "${_root}/src/storage/memory_storage.cpp"
+    "${_root}/src/storage/json_file_storage.cpp"
+    "${_root}/src/methods/owner_methods.cpp"
     "${_root}/src/peers/pair_file_lock.cpp"
     "${_root}/src/peers/peer_codec_v4.cpp"
     "${_root}/src/peers/save_peer_access.cpp"
-    "${_root}/src/chat/sharing/guest_policy.cpp"
     "${_root}/src/chat/sharing/preset_store.cpp"
     "${_root}/src/chat/sharing/change_preset.cpp"
     "${_root}/src/identity/identity_store.cpp"
@@ -29,6 +47,7 @@ function(pm_server_portable_sources out_var)
     "${_root}/src/node-core/pair/pair_grant.cpp"
     "${_root}/src/node-core/pair/pair_store_edits.cpp"
     "${_root}/src/node-core/pair/mesh_consent.cpp"
+    "${_root}/src/node-core/pair/pairing_host.cpp"
     "${_root}/src/node-features/search/node_search.cpp"
     PARENT_SCOPE)
 endfunction()
@@ -126,10 +145,12 @@ function(pm_server_phone_agent_sources out_var)
 endfunction()
 
 function(pm_server_phone_sources out_var)
+  pm_node_core_sources(_core)
   pm_server_portable_sources(_portable)
   pm_server_phone_agent_sources(_agent)
   _pm_server_root(_root)
   set(${out_var}
+    ${_core}
     ${_portable}
     ${_agent}
     "${_root}/src/node-core/lifecycle/node.cpp"

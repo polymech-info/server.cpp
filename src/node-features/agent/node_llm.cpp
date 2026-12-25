@@ -526,6 +526,8 @@ TurnOutcome run_one_completion(const AgentServerOptions& opt,
             if (ask_ticket)
                 pm::llm::inquire::cancel_stream_ask();
             if (consent_ticket)
+                pm::security::cancel_stream_consent_turn(consent_ticket);
+            if (consent_ticket)
                 pm::security::restore_stream_consent_emit(consent_ticket);
             if (ask_ticket)
                 pm::llm::inquire::restore_stream_ask_emit(ask_ticket);

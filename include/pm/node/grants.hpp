@@ -1,6 +1,6 @@
 #pragma once
 
-#include <nlohmann/json.hpp>
+#include "pm/node/result.hpp"
 
 #include <cstdint>
 #include <map>
@@ -30,8 +30,10 @@ struct RuleConditions {
     std::int64_t until = 0;
     /// Idle timeout in seconds. 0 means none.
     int idle_sec = 0;
-    /// Unmodeled condition keys preserved verbatim across saves.
-    nlohmann::json unknown_conditions = nlohmann::json::object();
+    /// Tool consent party on `tools.call`: empty / `"owner"` (default) or `"requester"`.
+    std::string consent;
+    /// Unmodeled condition keys preserved verbatim as a serialized JSON object string (empty when none).
+    std::string unknown_conditions_json;
 };
 
 struct CapabilityRule {
@@ -39,22 +41,22 @@ struct CapabilityRule {
     /// Absent means every resource is allowed. Present empty vector allows none.
     std::optional<std::vector<ResourceRef>> resources;
     RuleConditions conditions;
-    /// Unmodeled rule keys preserved verbatim across saves.
-    nlohmann::json unknown_fields = nlohmann::json::object();
+    /// Unmodeled rule keys preserved verbatim as a serialized JSON object string (empty when none).
+    std::string unknown_fields_json;
 };
 
 struct CapabilityPolicy {
     int revision = 1;
     std::vector<CapabilityRule> rules;
-    /// Unmodeled capability keys preserved verbatim across saves.
-    nlohmann::json unknown_fields = nlohmann::json::object();
+    /// Unmodeled capability keys preserved verbatim as a serialized JSON object string (empty when none).
+    std::string unknown_fields_json;
 };
 
 /// Capability-generic grant model. Holds known, reserved, and unknown capabilities
 /// in one map so new permissions never require adding scalar fields to `GrantPolicy`.
 struct GrantPolicy {
     int revision = 1;
-    std::map<std::string, CapabilityPolicy> capabilities;
+    std::map<std::string, CapabilityPolicy, std::less<>> capabilities;
 
     [[nodiscard]] int capability_revision(std::string_view capability_id) const noexcept;
 };
@@ -127,56 +129,101 @@ struct GrantDecision {
                                            std::string_view local_ipv4 = {},
                                            std::int64_t now_unix = 0);
 
-struct ResourceRuleEdit {
-    std::string capability;
+/// Scope of resources a capability rule covers.
+/// `Everything()` drops per-resource restrictions; `Only(list)` restricts to `list` (empty = share nothing).
+struct ResourceScope {
+    bool all = false;
+    std::vector<ResourceRef> items;
+
+    [[nodiscard]] static ResourceScope Everything() { return ResourceScope{.all = true, .items = {}}; }
+    [[nodiscard]] static ResourceScope Only(std::vector<ResourceRef> list)
+    {
+        return ResourceScope{.all = false, .items = std::move(list)};
+    }
+    bool operator==(const ResourceScope&) const = default;
+};
+
+struct Lifetime {
+    std::int64_t until = 0;
+    int idle_sec = 0;
+    bool operator==(const Lifetime&) const = default;
+};
+
+/// One per-resource level edit (e.g. read on folder A, write on folder B).
+struct ResourceRuleLevel {
     ResourceRef resource;
     std::string level; // "off" removes the resource from active rules
     std::optional<std::vector<std::string>> networks;
 };
 
-struct LifetimeEdit {
+/// Named edit to a single capability. Omitted fields preserve saved values.
+struct CapabilityEdit {
     std::string capability;
-    std::int64_t until = 0;
-    int idle_sec = 0;
+    /// Updates level while preserving existing resources, conditions, and unknown fields.
+    std::optional<std::string> level;
+    /// Replaces resource scope: `Everything()` drops restrictions; `Only(list)` restricts to `list`.
+    std::optional<ResourceScope> resources;
+    /// Adds, updates, or removes individual per-resource rules without disturbing siblings.
+    std::vector<ResourceRuleLevel> resource_levels;
+    /// Replaces `conditions.networks` on this capability. Empty vector clears the network limit (D6).
+    std::optional<std::vector<std::string>> networks;
+    /// Updates lifetime conditions on this capability's rules.
+    std::optional<Lifetime> lifetime;
 };
 
-/// Partial grant update. Omitted fields preserve saved values.
-/// `replace_networks` with an empty vector deliberately clears networks.
-struct GrantPatch {
+/// Complete named grant edit for one Save.
+struct GrantEdit {
     /// Expected document revision. When set, mismatch fails planning.
     std::optional<int> expected_revision;
-    /// Updates a capability's level while preserving existing resources, conditions, and unknown fields.
-    /// Multi-rule safe: updates active rules without flattening per-resource restrictions.
-    std::map<std::string, std::string> set_levels;
-    /// Replaces a capability's rule set with one unrestricted rule at the given level.
-    /// Explicitly drops per-resource restrictions; prefer `set_levels` unless widening to all resources.
-    std::map<std::string, std::string> replace_default_levels;
-    /// Replaces a capability's resource list on a single rule (empty vector = share nothing),
-    /// preserving level and conditions unless also modified by `set_levels` / `replace_networks`.
-    std::map<std::string, std::vector<ResourceRef>> replace_resources;
-    /// Adds, updates, or clears individual per-resource rules without disturbing sibling resources.
-    std::vector<ResourceRuleEdit> resource_edits;
-    /// Replaces `conditions.networks` across all targeted capabilities (or all existing capabilities
-    /// when `networks_capability` is empty). Empty vector clears networks.
-    std::optional<std::vector<std::string>> replace_networks;
-    std::string networks_capability;
-    /// Updates lifetime conditions on a capability's rules.
-    std::optional<LifetimeEdit> lifetime;
+    std::vector<CapabilityEdit> capabilities;
+    /// Applied to every active capability in the policy. Empty vector clears network limits; absent keeps.
+    std::optional<std::vector<std::string>> peer_networks;
 };
 
-struct GrantPlanResult {
-    bool ok = false;
-    std::string error;
+struct CapabilityChange {
+    enum class Kind { Unchanged, Widened, Narrowed, Mixed };
+
+    std::string capability;
+    Kind kind = Kind::Unchanged;
+};
+
+struct GrantChange {
     GrantPolicy next;
-    std::vector<std::string> affected_capabilities;
-    /// Capabilities whose effective access narrowed or changed conditions/resources such that
-    /// live sessions must be cancelled. Pure widening (e.g. off -> use, read -> write) does not cancel.
-    std::vector<std::string> cancel_capabilities;
-    bool changed = false;
+    std::vector<CapabilityChange> changes;
+
+    [[nodiscard]] bool changed() const noexcept
+    {
+        for (const auto& c : changes) {
+            if (c.kind != CapabilityChange::Kind::Unchanged)
+                return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::vector<std::string> affected_capabilities() const
+    {
+        std::vector<std::string> out;
+        for (const auto& c : changes) {
+            if (c.kind != CapabilityChange::Kind::Unchanged)
+                out.push_back(c.capability);
+        }
+        return out;
+    }
+
+    [[nodiscard]] std::vector<std::string> cancel_capabilities() const
+    {
+        std::vector<std::string> out;
+        for (const auto& c : changes) {
+            if (c.kind == CapabilityChange::Kind::Narrowed || c.kind == CapabilityChange::Kind::Mixed)
+                out.push_back(c.capability);
+        }
+        return out;
+    }
 };
 
-/// Pure grant change planner. Validates levels, CIDRs, and expected revision,
-/// computes the next `GrantPolicy`, and bumps only affected capability revisions.
-[[nodiscard]] GrantPlanResult plan_grant_change(const GrantPolicy& current, const GrantPatch& patch);
+/// Pure grant edit planner. Validates levels, CIDRs, and expected revision,
+/// computes the next `GrantPolicy`, classifies each touched capability, and
+/// bumps revisions only for changed capabilities.
+[[nodiscard]] Result<GrantChange> plan_grant_edit(const GrantPolicy& current, const GrantEdit& edit);
 
 } // namespace pm::node

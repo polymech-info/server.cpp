@@ -76,16 +76,22 @@ Result<void> refuse_guest_access(const pm::lan::Peer& peer, const PeerAccessOpti
     return refuse_guest_files(peer);
 }
 
-/// Commits one patch and returns the row as stored afterwards.
-Result<pm::lan::Peer> save_patch(const PhoneProfile& profile, const std::string& id, GrantPatch patch,
-                                 const char* fallback)
+/// Commits one edit via `Node` + `invoke` (M7) and returns the row as stored afterwards.
+Result<pm::lan::Peer> save_edit(const PhoneProfile& profile, const std::string& id, GrantEdit edit,
+                                const char* fallback)
 {
-    const auto saved = profile.access().save_peer_access({
-        .peer_id = id,
-        .patch = std::move(patch),
-    });
-    if (!saved.ok)
-        return fail(saved.error.empty() ? fallback : saved.error);
+    auto node = open_profile_node(profile);
+    if (!node)
+        return node.error();
+    const auto saved = invoke(
+        *node,
+        k_method_peer_access_save,
+        Owner{"jni"},
+        PeerAccessSaveInput{.peer_id = id, .edit = std::move(edit)});
+    if (!saved)
+        return fail(saved.error().message.empty() ? fallback : saved.error().message);
+    if (auto* live = active_node(); live && !saved->changes.empty())
+        live->leases().apply(GrantChanged{id, saved->changes});
     return find_peer(profile, id);
 }
 
@@ -99,11 +105,14 @@ Result<pm::lan::Peer> set_grant(const PhoneProfile& profile, const std::string& 
     if (const auto refused = refuse_guest_access(*current, options); !refused)
         return refused.error();
 
-    GrantPatch patch;
-    patch.expected_revision = current->allow_peer.revision;
-    patch.set_levels["vfs"] = pm::lan::vfs_grant_name(options.vfs);
-    patch.replace_networks = options.networks;
-    auto saved = save_patch(profile, id, std::move(patch), "could not update grant");
+    GrantEdit edit;
+    edit.expected_revision = current->allow_peer.revision;
+    edit.capabilities.push_back(CapabilityEdit{
+        .capability = "vfs",
+        .level = pm::lan::vfs_grant_name(options.vfs),
+    });
+    edit.peer_networks = options.networks;
+    auto saved = save_edit(profile, id, std::move(edit), "could not update grant");
     if (!saved)
         return saved;
     const pm::lan::Grant& grant = saved->allow_peer;
@@ -123,14 +132,14 @@ Result<pm::lan::Peer> set_access(const PhoneProfile& profile, const std::string&
     if (const auto refused = refuse_guest_access(*current, options); !refused)
         return refused.error();
 
-    GrantPatch patch;
-    patch.expected_revision = current->allow_peer.revision;
-    patch.set_levels["vfs"] = pm::lan::vfs_grant_name(options.grant.vfs);
-    patch.set_levels["audio.capture"] = level_or_off(options.audio);
-    patch.set_levels["video.capture"] = level_or_off(options.video);
-    patch.set_levels["search"] = level_or_off(options.search);
-    patch.replace_networks = options.grant.networks;
-    auto saved = save_patch(profile, id, std::move(patch), "could not update access");
+    GrantEdit edit;
+    edit.expected_revision = current->allow_peer.revision;
+    edit.capabilities.push_back({.capability = "vfs", .level = pm::lan::vfs_grant_name(options.grant.vfs)});
+    edit.capabilities.push_back({.capability = "audio.capture", .level = level_or_off(options.audio)});
+    edit.capabilities.push_back({.capability = "video.capture", .level = level_or_off(options.video)});
+    edit.capabilities.push_back({.capability = "search", .level = level_or_off(options.search)});
+    edit.peer_networks = options.grant.networks;
+    auto saved = save_edit(profile, id, std::move(edit), "could not update access");
     if (!saved)
         return saved;
     const pm::lan::Grant& grant = saved->allow_peer;
@@ -149,14 +158,23 @@ Result<pm::lan::Peer> set_mounts(const PhoneProfile& profile, const std::string&
     if (const auto refused = refuse_guest_files(*current); !refused)
         return refused.error();
 
-    std::vector<ResourceRef> folders;
-    folders.reserve(mounts.size());
-    for (const auto& mount : mounts)
-        folders.push_back(ResourceRef::parse(mount));
-    GrantPatch patch;
-    patch.expected_revision = current->allow_peer.revision;
-    patch.replace_resources["vfs"] = std::move(folders);
-    auto saved = save_patch(profile, id, std::move(patch), "could not update folders");
+    ResourceScope scope = ResourceScope::Only({});
+    if (mounts.size() == 1 && mounts[0] == "*") {
+        scope = ResourceScope::Everything();
+    } else {
+        std::vector<ResourceRef> folders;
+        folders.reserve(mounts.size());
+        for (const auto& mount : mounts)
+            folders.push_back(ResourceRef::parse(mount));
+        scope = ResourceScope::Only(std::move(folders));
+    }
+    GrantEdit edit;
+    edit.expected_revision = current->allow_peer.revision;
+    edit.capabilities.push_back(CapabilityEdit{
+        .capability = "vfs",
+        .resources = std::move(scope),
+    });
+    auto saved = save_edit(profile, id, std::move(edit), "could not update folders");
     if (!saved)
         return saved;
     note(false, "[phone-vfs] mounts peer=" + saved->id + " folders=" + std::to_string(mounts.size())
@@ -166,16 +184,21 @@ Result<pm::lan::Peer> set_mounts(const PhoneProfile& profile, const std::string&
 
 Result<pm::lan::Peer> rename_peer(const PhoneProfile& profile, const std::string& id, const std::string& name)
 {
-    const pm::lan::PairStore store = profile.pairs();
-    pm::lan::Peer current;
-    std::string err;
-    if (!store.find(id, current, err))
+    const auto current = find_peer(profile, id);
+    if (!current)
         return fail("this device is not paired");
-    pm::lan::Peer renamed;
-    if (!store.rename(id, name, renamed, err, current.allow_peer.revision))
-        return fail(std::move(err));
-    note(false, "[phone-vfs] rename peer=" + renamed.id);
-    return renamed;
+    auto node = open_profile_node(profile);
+    if (!node)
+        return node.error();
+    const auto renamed = invoke(
+        *node,
+        k_method_peer_rename,
+        Owner{"jni"},
+        PeerRenameInput{.peer_id = id, .name = name, .expected_revision = current->allow_peer.revision});
+    if (!renamed)
+        return renamed.error();
+    note(false, "[phone-vfs] rename peer=" + id);
+    return find_peer(profile, id);
 }
 
 Result<PeerGrantOptions> parse_grant_text(const std::string& vfs, const std::string& networks_json)
@@ -419,8 +442,18 @@ bool phone_lan_revoke(const std::string& profile_dir, const std::string& id, std
     const auto profile = open_profile(profile_dir);
     if (!profile)
         return settle(profile.error(), err);
-    if (!profile->pairs().revoke(id, err))
-        return false;
+    auto node = open_profile_node(*profile);
+    if (!node)
+        return settle(node.error(), err);
+    const auto revoked = invoke(
+        *node,
+        k_method_peer_revoke,
+        Owner{"jni"},
+        PeerIdInput{.peer_id = id, .expected_revision = std::nullopt});
+    if (!revoked)
+        return settle(revoked.error(), err);
+    if (auto* live = active_node())
+        live->leases().apply(PeerRevoked{id});
     note(false, "[phone-vfs] revoke peer=" + id);
     return true;
 }
@@ -430,8 +463,18 @@ bool phone_lan_forget(const std::string& profile_dir, const std::string& id, std
     const auto profile = open_profile(profile_dir);
     if (!profile)
         return settle(profile.error(), err);
-    if (!profile->pairs().forget(id, err))
-        return false;
+    auto node = open_profile_node(*profile);
+    if (!node)
+        return settle(node.error(), err);
+    const auto forgotten = invoke(
+        *node,
+        k_method_peer_forget,
+        Owner{"jni"},
+        PeerIdInput{.peer_id = id, .expected_revision = std::nullopt});
+    if (!forgotten)
+        return settle(forgotten.error(), err);
+    if (auto* live = active_node())
+        live->leases().apply(PeerRevoked{id});
     forget_dial_marks(id);
     note(false, "[phone-vfs] forget peer=" + id);
     return true;

@@ -4,8 +4,11 @@
 #include "phone_internal.hpp"
 
 #include "logging/logger.h"
+#include "pm/node/json_file_storage.hpp"
+#include "pm/node/memory_storage.hpp"
 
 #include <android/log.h>
+#include <ctime>
 
 namespace pm::node::phone_detail {
 
@@ -26,6 +29,19 @@ Result<PhoneProfile> open_profile(const std::string& profile_dir)
     if (!profile_ok(profile_dir))
         return fail("no profile");
     return PhoneProfile{profile_dir, ProfilePaths::for_profile(profile_dir)};
+}
+
+Result<Node> open_profile_node(const PhoneProfile& profile)
+{
+    NodeStorage storage;
+    storage.peers = std::make_unique<JsonFilePeerRepository>(profile.paths);
+    storage.folders = std::make_unique<MemoryFolderRepository>();
+    storage.identity = std::make_unique<MemoryIdentityRepository>();
+    storage.dial_cache = std::make_unique<JsonFileDialCache>(profile.paths);
+    storage.share_meta = std::make_unique<MemoryShareMetaStore>();
+    HostPorts ports;
+    ports.now_unix = []() -> std::int64_t { return static_cast<std::int64_t>(std::time(nullptr)); };
+    return Node::open(std::move(storage), std::move(ports));
 }
 
 void note(bool warn, const std::string& line)

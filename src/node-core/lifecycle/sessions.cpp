@@ -1,6 +1,7 @@
 #include "pm/node/sessions.hpp"
 
 #include "lan/mesh_consent.hpp"
+#include "pm/node/runtime.hpp"
 
 #include <mutex>
 #include <unordered_map>
@@ -8,24 +9,33 @@
 namespace pm::node {
 namespace {
 
-struct Row {
-    std::string peer;
-    std::string capability;
-    int revision = 0;
-    std::uint64_t epoch = 0;
-    std::shared_ptr<std::atomic<bool>> cancel;
-};
+std::string canonical_capability(std::string_view name)
+{
+    if (name == "files")
+        return "vfs";
+    if (name == "audio")
+        return "audio.capture";
+    if (name == "video")
+        return "video.capture";
+    if (name == "chat")
+        return "chat.turn";
+    if (name == "tools")
+        return "tools.call";
+    return std::string(name);
+}
 
-std::mutex& mu()
+Leases& live_leases()
+{
+    if (Node* node = active_node())
+        return node->leases();
+    static Leases table;
+    return table;
+}
+
+std::mutex& epoch_mu()
 {
     static std::mutex gate;
     return gate;
-}
-
-std::unordered_map<std::uint64_t, Row>& rows()
-{
-    static std::unordered_map<std::uint64_t, Row> table;
-    return table;
 }
 
 std::unordered_map<std::string, std::uint64_t>& epochs()
@@ -34,28 +44,11 @@ std::unordered_map<std::string, std::uint64_t>& epochs()
     return table;
 }
 
-std::uint64_t& next_id()
-{
-    static std::uint64_t id = 1;
-    return id;
-}
-
-bool same_capability(std::string_view row, std::string_view want)
-{
-    if (want.empty() || row == want)
-        return true;
-    auto pair = [&](std::string_view a, std::string_view b) {
-        return (row == a && want == b) || (row == b && want == a);
-    };
-    return pair("files", "vfs") || pair("audio", "audio.capture") || pair("video", "video.capture")
-           || pair("chat", "chat.turn") || pair("tools", "tools.call") || pair("search", "search");
-}
-
 } // namespace
 
 std::uint64_t sessions_epoch(std::string_view peer_id)
 {
-    std::lock_guard<std::mutex> lock(mu());
+    std::lock_guard<std::mutex> lock(epoch_mu());
     const auto found = epochs().find(std::string(peer_id));
     return found == epochs().end() ? 0 : found->second;
 }
@@ -71,55 +64,78 @@ LiveSession::LiveSession(std::string peer_id, std::string capability, int revisi
     admit(std::move(peer_id), std::move(capability), revision, epoch);
 }
 
-void LiveSession::admit(std::string peer_id, std::string capability, int revision, std::uint64_t epoch)
+void LiveSession::admit(std::string peer_id, std::string capability, int /*revision*/, std::uint64_t epoch)
 {
-    std::lock_guard<std::mutex> lock(mu());
     peer_ = std::move(peer_id);
     epoch_ = epoch;
-    id_ = next_id()++;
-    const auto found = epochs().find(peer_);
-    const std::uint64_t current = found == epochs().end() ? 0 : found->second;
-    if (current != epoch)
+    const std::string cap = canonical_capability(capability);
+
+    if (sessions_epoch(peer_) != epoch_) {
         cancel_->store(true);
-    rows().emplace(id_, Row{peer_, std::move(capability), revision, epoch, cancel_});
+        return;
+    }
+
+    auto flag = cancel_;
+    auto opened = live_leases().open(
+        LeaseTerms{.peer = peer_, .capability = cap},
+        [flag = std::move(flag)](EndReason) { flag->store(true); });
+    if (opened)
+        lease_ = *std::move(opened);
+    else
+        cancel_->store(true);
+
+    // Re-check epoch after opening so a concurrent revoke is never missed.
+    if (sessions_epoch(peer_) != epoch_) {
+        cancel_->store(true);
+        lease_.release();
+    }
 }
 
 LiveSession::~LiveSession()
 {
-    std::lock_guard<std::mutex> lock(mu());
-    rows().erase(id_);
+    lease_.release();
 }
 
 bool LiveSession::cancelled() const noexcept
 {
     if (!cancel_ || cancel_->load())
         return true;
-    try {
-        std::lock_guard<std::mutex> lock(mu());
-        const auto found = epochs().find(peer_);
-        const std::uint64_t current = found == epochs().end() ? 0 : found->second;
-        return current != epoch_;
-    } catch (...) {
-        return true;
+    return sessions_epoch(peer_) != epoch_;
+}
+
+Leases& sessions_leases()
+{
+    return live_leases();
+}
+
+void sessions_apply(const GrantChanged& changed)
+{
+    live_leases().apply(changed);
+    for (const auto& ch : changed.changes) {
+        if (ch.kind == CapabilityChange::Kind::Narrowed || ch.kind == CapabilityChange::Kind::Mixed)
+            pm::lan::clear_mesh_consent_allowances(changed.peer, ch.capability);
     }
 }
 
 void sessions_cancel(std::string_view peer_id, std::string_view capability)
 {
-    {
-        std::lock_guard<std::mutex> lock(mu());
-        if (capability.empty())
-            ++epochs()[std::string(peer_id)];
-        for (auto& [id, row] : rows()) {
-            (void)id;
-            if (row.peer != peer_id)
-                continue;
-            if (!same_capability(row.capability, capability))
-                continue;
-            row.cancel->store(true);
+    const std::string peer(peer_id);
+    if (capability.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(epoch_mu());
+            ++epochs()[peer];
         }
+        live_leases().apply(PeerRevoked{.peer = peer});
+        pm::lan::clear_mesh_consent_allowances(peer_id, {});
+        pm::lan::withdraw_peer_consent_questions(peer_id);
+        return;
     }
-    pm::lan::clear_mesh_consent_tickets(peer_id, capability);
+    const std::string cap = canonical_capability(capability);
+    live_leases().apply(GrantChanged{
+        .peer = peer,
+        .changes = {CapabilityChange{.capability = cap, .kind = CapabilityChange::Kind::Narrowed}},
+    });
+    pm::lan::clear_mesh_consent_allowances(peer_id, cap);
 }
 
 } // namespace pm::node

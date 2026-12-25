@@ -7,6 +7,8 @@
 
 #include "lan/mesh_consent.hpp"
 #include "lan/pair_store.hpp"
+#include "pm/node/pairing_host.hpp"
+#include "pm/node/sessions.hpp"
 #include "pm/server/features.hpp"
 #include "pm/server/secret.hpp"
 #include "pm/server/vfs.hpp"
@@ -31,6 +33,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <string_view>
@@ -692,14 +695,28 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         pm::lan::Peer peer;
         std::string token;
         const std::vector<std::string> urls = mutual ? std::vector<std::string>{listen} : std::vector<std::string>{};
-        if (!shared->store.confirm_pair(device_id, device_name, mutual ? tls_fp : std::string{}, urls, sealed,
-                                        token, peer, err, guest_ticket)) {
+        PairingWindow window;
+        window.open(secret, static_cast<std::int64_t>(std::time(nullptr)) + 300);
+        const auto held = window.hold(secret, static_cast<std::int64_t>(std::time(nullptr)));
+        PairOffer offer;
+        offer.peer_id = device_id;
+        offer.name = device_name;
+        offer.tls_fp = mutual ? tls_fp : std::string{};
+        offer.urls = urls;
+        offer.sealed_dial = sealed;
+        offer.guest = guest_ticket;
+        const auto confirmed = held ? confirm_pairing_at(shared->store.file(), window, offer)
+                                    : Result<PairConfirm>(held.error());
+        if (!confirmed || !shared->store.find(device_id, peer, err)) {
             release_hold();
-            const std::string why = err.empty() ? "Pairing was refused." : err;
+            const std::string why = !confirmed ? confirmed.error().message
+                                               : (err.empty() ? "Pairing was refused." : err);
             shared->note(true, shared->where(req) + " pair refuse " + why);
             send(res, 403, refusal("EPAIR", why));
             return;
         }
+        token = confirmed->token;
+        sessions_cancel(device_id, "");
         std::string pin;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
@@ -794,16 +811,19 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             const std::string arrived = arrived_on(req);
             const pm::lan::Decision first =
                 pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "read", arrived);
+            std::uint64_t consent_id = 0;
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
-                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived)
+                    ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", "", arrived,
+                                              &consent_id)
                     : first;
             if (decided != pm::lan::Decision::Allow) {
                 shared->note(true, shared->where(req) + " deny grant peer=" + peer.id);
                 const nlohmann::json body =
                     first == pm::lan::Decision::Ask
                         ? pm::lan::mesh_ask_refusal(peer, pm::lan::k_cap_vfs,
-                                                    "Folder access needs permission on this device.")
+                                                    "Folder access needs permission on this device.",
+                                                    consent_id)
                         : pm::lan::mesh_grant_refusal(peer, "Folder access is off for this device.");
                 send(res, 403, body);
                 return;
@@ -904,17 +924,19 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
                     ? pm::lan::grant_describe(peer.allow_peer, pm::lan::k_cap_vfs, "read", arrived)
                     : pm::lan::grant_authorize(peer.allow_peer, pm::lan::k_cap_vfs, "read", guarded,
                                                connection);
+            std::uint64_t consent_id = 0;
             const pm::lan::Decision decided =
                 first == pm::lan::Decision::Ask
                     ? pm::lan::authorize_peer(&shared->store, peer, pm::lan::k_cap_vfs, "read", guarded,
-                                              arrived)
+                                              arrived, &consent_id)
                     : first;
             if (decided != pm::lan::Decision::Allow) {
                 shared->note(true, shared->where(req) + " deny grant peer=" + peer.id);
                 const nlohmann::json body =
                     first == pm::lan::Decision::Ask
                         ? pm::lan::mesh_ask_refusal(peer, pm::lan::k_cap_vfs,
-                                                    "Folder access needs permission on this device.")
+                                                    "Folder access needs permission on this device.",
+                                                    consent_id)
                         : pm::lan::mesh_grant_refusal(peer, "Folder access is off for this device.");
                 send(res, 403, body);
                 return false;
@@ -968,7 +990,7 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             if (now.allow_peer.vfs_revision != revision)
                 return false;
             const char* op = request_write ? "write" : "read";
-            if (pm::lan::mesh_consent_ticket_allows(id, pm::lan::k_cap_vfs, op, guarded, revision))
+            if (pm::lan::mesh_consent_allowance_allows(id, pm::lan::k_cap_vfs, op, guarded, revision))
                 return true;
             return pm::lan::grant_authorize(now.allow_peer, pm::lan::k_cap_vfs, op, guarded, arrived)
                    == pm::lan::Decision::Allow;

@@ -1,11 +1,11 @@
 #pragma once
 
-// Optional Win32 UI on top of lan/mesh_consent.hpp.
+// Win32 QuestionSurface for peer consent (v4.md §4.12, D8, D9).
 //
-// `ensure_win32_mesh_consent_prompt()` installs a process-wide prompt that
-// shows ConsentDlg when a peer hits level=ask. Headless sessions (no input
-// desktop) keep Deny. Language and dark/light follow appearance settings
-// (en, de, es, fr, it, ar, zh — same tags as ConsentDlg).
+// `ensure_win32_mesh_consent_prompt()` registers `Win32PeerConsentSurface` on
+// `peer_consent_questions()`. `present()` returns immediately and runs
+// `ConsentDlg` on a dedicated UI thread with the scope edit hidden and only
+// the buttons from `offered_scopes` enabled. `withdraw()` posts `WM_CLOSE`.
 //
 // Not the LLM `/v1/chat/consent` pipe.
 
@@ -27,11 +27,17 @@
 
 #include "settings/win/settings_store.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace pm::lan {
 namespace mesh_consent_ui_detail {
@@ -106,7 +112,7 @@ inline std::string operation_label(const pm::security::ui::i18n::MeshStrings& s,
 }
 
 inline std::string format_why(const pm::security::ui::i18n::MeshStrings& s,
-                              const MeshConsentRequest& ask)
+                              const pm::node::PeerConsentRequest& ask)
 {
     const char* cap = capability_label(s, ask.capability);
     char buf[512];
@@ -119,7 +125,32 @@ inline std::string format_why(const pm::security::ui::i18n::MeshStrings& s,
     return std::string(buf);
 }
 
-inline pm::security::ui::ConsentUiOptions load_ui_options()
+inline std::vector<pm::security::GrantLifetime> lifetimes_for_offered(
+    const std::vector<pm::node::ConsentScope>& offered)
+{
+    using pm::node::ConsentScope;
+    using pm::security::GrantLifetime;
+    std::vector<GrantLifetime> out;
+    for (const ConsentScope s : offered) {
+        switch (s) {
+        case ConsentScope::ThisRequest:
+            out.push_back(GrantLifetime::Once);
+            break;
+        case ConsentScope::WhileConnected:
+            out.push_back(GrantLifetime::Session);
+            break;
+        case ConsentScope::Always:
+            out.push_back(GrantLifetime::Permanent);
+            break;
+        case ConsentScope::Deny:
+            break;
+        }
+    }
+    return out;
+}
+
+inline pm::security::ui::ConsentUiOptions load_ui_options(
+    const std::vector<pm::node::ConsentScope>& offered)
 {
     pm::security::ui::ConsentUiOptions opts;
     media::settings::AppearanceSettings app;
@@ -132,6 +163,8 @@ inline pm::security::ui::ConsentUiOptions load_ui_options()
         opts.dark = true;
     }
     opts.aiAutoAvailable = false;
+    opts.hideScopeEdit = true;
+    opts.allowedLifetimes = lifetimes_for_offered(offered);
     opts.makeGrant = [](const pm::security::ToolRequest& r, pm::security::GrantLifetime lt,
                         std::vector<std::string> scopes) {
         pm::security::CapabilityGrant g;
@@ -152,8 +185,8 @@ inline pm::security::ui::ConsentUiOptions load_ui_options()
 
 } // namespace mesh_consent_ui_detail
 
-inline pm::security::ConsentRequest to_security_consent_request(const MeshConsentRequest& ask,
-                                                                std::string_view language)
+inline pm::security::ConsentRequest to_security_consent_request(
+    const pm::node::PeerConsentRequest& ask, std::string_view language)
 {
     using pm::security::Action;
     using pm::security::Actor;
@@ -184,7 +217,7 @@ inline pm::security::ConsentRequest to_security_consent_request(const MeshConsen
                       ? Action::Write
                       : Action::Read;
     tool.userVisibleIntent = out.whyNeeded;
-    tool.sessionId = ask.peer_id;
+    tool.sessionId = ask.peer;
     if (!ask.resource.empty()) {
         pm::security::ResourceTarget target;
         target.uri = ask.resource;
@@ -194,53 +227,95 @@ inline pm::security::ConsentRequest to_security_consent_request(const MeshConsen
     return out;
 }
 
-inline MeshConsentResult from_security_consent_result(const MeshConsentRequest& ask,
-                                                      const pm::security::ConsentResult& picked)
+/// Maps `ConsentDlg` result directly to `ConsentScope` (fixes D9: Session → WhileConnected,
+/// never a permanent grant).
+inline pm::node::ConsentScope from_security_consent_result(
+    const pm::security::ConsentResult& picked) noexcept
 {
-    MeshConsentResult out;
-    if (picked.kind != pm::security::DecisionKind::Allow) {
-        out.answer = MeshConsentAnswer::Deny;
-        return out;
+    using pm::node::ConsentScope;
+    using pm::security::DecisionKind;
+    using pm::security::GrantLifetime;
+
+    if (picked.kind != DecisionKind::Allow)
+        return ConsentScope::Deny;
+    const GrantLifetime life = picked.grant ? picked.grant->lifetime : GrantLifetime::Once;
+    switch (life) {
+    case GrantLifetime::Once:
+        return ConsentScope::ThisRequest;
+    case GrantLifetime::Session:
+        return ConsentScope::WhileConnected;
+    case GrantLifetime::Permanent:
+        return ConsentScope::Always;
+    case GrantLifetime::Task:
+        return ConsentScope::ThisRequest;
     }
-    const pm::security::GrantLifetime life =
-        picked.grant ? picked.grant->lifetime : pm::security::GrantLifetime::Once;
-    if (life == pm::security::GrantLifetime::Once || life == pm::security::GrantLifetime::Task) {
-        out.answer = MeshConsentAnswer::AllowOnce;
-        return out;
-    }
-    if (ask.capability == k_cap_vfs) {
-        out.answer = (ask.operation == "write" || ask.operation == "mkdir" || ask.operation == "move"
-                      || ask.operation == "delete")
-                         ? MeshConsentAnswer::PersistWrite
-                         : MeshConsentAnswer::PersistRead;
-        return out;
-    }
-    out.answer = MeshConsentAnswer::PersistOn;
-    return out;
+    return ConsentScope::Deny;
 }
 
-inline MeshConsentResult win32_mesh_consent_prompt(const MeshConsentRequest& ask)
-{
-    if (!mesh_consent_ui_detail::desktop_interactive()) {
-        MeshConsentResult denied;
-        denied.answer = MeshConsentAnswer::Deny;
-        return denied;
+class Win32PeerConsentSurface final : public PeerConsentSurface {
+public:
+    [[nodiscard]] bool serves(const pm::security::Party& party) const override
+    {
+        return party.kind == pm::security::Party::Kind::Owner
+            && mesh_consent_ui_detail::desktop_interactive();
     }
-    const auto opts = mesh_consent_ui_detail::load_ui_options();
-    return from_security_consent_result(
-        ask, pm::security::ui::show_consent_dialog(to_security_consent_request(ask, opts.language),
-                                                   opts));
-}
 
-/// Installs the Win32 dialog as the process-wide mesh consent prompt once.
+    void present(const pm::security::Pending<pm::node::PeerConsentRequest>& pending) override
+    {
+        const pm::security::QuestionId qid = pending.id;
+        const pm::node::PeerConsentRequest ask = pending.ask;
+        std::thread([this, qid, ask]() {
+            auto opts = mesh_consent_ui_detail::load_ui_options(ask.offered);
+            opts.onWindowHandle = [this, qid](void* raw_hwnd) {
+                std::lock_guard lock(mu_);
+                if (raw_hwnd) {
+                    if (withdrawn_.erase(qid) > 0) {
+                        ::PostMessageW(reinterpret_cast<HWND>(raw_hwnd), WM_CLOSE, 0, 0);
+                        return;
+                    }
+                    windows_[qid] = reinterpret_cast<HWND>(raw_hwnd);
+                } else {
+                    windows_.erase(qid);
+                    withdrawn_.erase(qid);
+                }
+            };
+            const auto req = to_security_consent_request(ask, opts.language);
+            const auto picked = pm::security::ui::show_consent_dialog(req, opts);
+            const auto scope = from_security_consent_result(picked);
+            peer_consent_questions().answer(qid, pm::security::Party::owner(), scope);
+        }).detach();
+    }
+
+    void withdraw(pm::security::QuestionId qid) override
+    {
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard lock(mu_);
+            const auto it = windows_.find(qid);
+            if (it != windows_.end()) {
+                hwnd = it->second;
+            } else {
+                withdrawn_.insert(qid);
+            }
+        }
+        if (hwnd)
+            ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<pm::security::QuestionId, HWND> windows_;
+    std::unordered_set<pm::security::QuestionId> withdrawn_;
+};
+
+/// Registers the Win32 peer-consent surface once.
 inline void ensure_win32_mesh_consent_prompt()
 {
     static std::atomic_flag installed = ATOMIC_FLAG_INIT;
     if (installed.test_and_set(std::memory_order_relaxed))
         return;
-    set_mesh_consent_prompt([](const MeshConsentRequest& ask) {
-        return win32_mesh_consent_prompt(ask);
-    });
+    static Win32PeerConsentSurface surface;
+    register_peer_consent_surface(&surface);
 }
 
 } // namespace pm::lan

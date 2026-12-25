@@ -1,4 +1,4 @@
-#include "pm/node/peer_record.hpp"
+#include "pm/node/peer_codec_v4.hpp"
 
 #include <algorithm>
 
@@ -12,9 +12,26 @@ std::string text_or(const nlohmann::json& obj, const char* key)
     return obj[key].get<std::string>();
 }
 
+nlohmann::json parse_overflow_object(const std::string& raw)
+{
+    if (raw.empty())
+        return nlohmann::json::object();
+    const nlohmann::json parsed = nlohmann::json::parse(raw, nullptr, false);
+    if (parsed.is_object())
+        return parsed;
+    return nlohmann::json::object();
+}
+
+std::string dump_overflow_object(const nlohmann::json& obj)
+{
+    if (!obj.is_object() || obj.empty())
+        return {};
+    return obj.dump();
+}
+
 nlohmann::json encode_rule_v4(const CapabilityRule& rule)
 {
-    nlohmann::json out = rule.unknown_fields.is_object() ? rule.unknown_fields : nlohmann::json::object();
+    nlohmann::json out = parse_overflow_object(rule.unknown_fields_json);
     out["level"] = rule.level;
     if (rule.resources.has_value()) {
         nlohmann::json res = nlohmann::json::array();
@@ -22,15 +39,15 @@ nlohmann::json encode_rule_v4(const CapabilityRule& rule)
             res.push_back(item.format());
         out["resources"] = std::move(res);
     }
-    nlohmann::json cond = rule.conditions.unknown_conditions.is_object()
-        ? rule.conditions.unknown_conditions
-        : nlohmann::json::object();
+    nlohmann::json cond = parse_overflow_object(rule.conditions.unknown_conditions_json);
     if (rule.conditions.networks.has_value())
         cond["networks"] = *rule.conditions.networks;
     if (rule.conditions.until > 0)
         cond["until"] = rule.conditions.until;
     if (rule.conditions.idle_sec > 0)
         cond["idle_sec"] = rule.conditions.idle_sec;
+    if (!rule.conditions.consent.empty())
+        cond["consent"] = rule.conditions.consent;
     if (!cond.empty())
         out["conditions"] = std::move(cond);
     return out;
@@ -84,57 +101,40 @@ bool decode_rule_v4(const nlohmann::json& row, CapabilityRule& out, std::string&
             out.conditions.until = cond["until"].get<std::int64_t>();
         if (cond.contains("idle_sec") && cond["idle_sec"].is_number_integer())
             out.conditions.idle_sec = cond["idle_sec"].get<int>();
+        if (cond.contains("consent") && cond["consent"].is_string())
+            out.conditions.consent = cond["consent"].get<std::string>();
+        nlohmann::json extra_cond = nlohmann::json::object();
         for (auto it = cond.begin(); it != cond.end(); ++it) {
-            if (it.key() != "networks" && it.key() != "until" && it.key() != "idle_sec")
-                out.conditions.unknown_conditions[it.key()] = it.value();
+            if (it.key() != "networks" && it.key() != "until" && it.key() != "idle_sec"
+                && it.key() != "consent")
+                extra_cond[it.key()] = it.value();
         }
+        out.conditions.unknown_conditions_json = dump_overflow_object(extra_cond);
     }
+    nlohmann::json extra_fields = nlohmann::json::object();
     for (auto it = row.begin(); it != row.end(); ++it) {
         if (it.key() != "level" && it.key() != "resources" && it.key() != "conditions")
-            out.unknown_fields[it.key()] = it.value();
+            extra_fields[it.key()] = it.value();
     }
+    out.unknown_fields_json = dump_overflow_object(extra_fields);
     return true;
 }
 
 } // namespace
 
-const char* peer_trust_name(PeerTrust trust) noexcept
-{
-    switch (trust) {
-    case PeerTrust::Verifying:
-        return "verifying";
-    case PeerTrust::Paired:
-        return "paired";
-    case PeerTrust::Revoked:
-        return "revoked";
-    }
-    return "verifying";
-}
-
-bool parse_peer_trust(std::string_view text, PeerTrust& out) noexcept
-{
-    if (text == "verifying") {
-        out = PeerTrust::Verifying;
-        return true;
-    }
-    if (text == "paired") {
-        out = PeerTrust::Paired;
-        return true;
-    }
-    if (text == "revoked") {
-        out = PeerTrust::Revoked;
-        return true;
-    }
-    return false;
-}
-
 nlohmann::json encode_grant_policy_v4(const GrantPolicy& policy)
 {
     nlohmann::json doc = nlohmann::json::object();
     for (const auto& [cap_id, cap] : policy.capabilities) {
-        nlohmann::json cap_doc = cap.unknown_fields.is_object() ? cap.unknown_fields : nlohmann::json::object();
-        // Preserve raw non-object unknown capabilities if they were stored under a sentinel,
-        // otherwise emit standard v4 { revision, rules }.
+        if (!cap.unknown_fields_json.empty()) {
+            const nlohmann::json parsed = nlohmann::json::parse(cap.unknown_fields_json, nullptr, false);
+            if (!parsed.is_discarded() && !parsed.is_object()) {
+                // Non-object unknown capability preserved verbatim.
+                doc[cap_id] = parsed;
+                continue;
+            }
+        }
+        nlohmann::json cap_doc = parse_overflow_object(cap.unknown_fields_json);
         cap_doc["revision"] = (std::max)(1, cap.revision);
         nlohmann::json rules = nlohmann::json::array();
         for (const auto& rule : cap.rules)
@@ -164,13 +164,12 @@ bool decode_grant_policy_v4(const nlohmann::json& node, int revision, GrantPolic
         const auto& val = it.value();
         CapabilityPolicy cap;
         if (!val.is_object()) {
-            // Preserve unknown capability shape untouched only if unknown; reject malformed known caps.
             const CapabilitySpec* spec = find_capability(cap_id);
             if (spec && spec->status == CapabilityStatus::Active) {
                 err = "invalid capability object: " + cap_id;
                 return false;
             }
-            cap.unknown_fields = val;
+            cap.unknown_fields_json = val.dump();
             out.capabilities[cap_id] = std::move(cap);
             continue;
         }
@@ -201,10 +200,12 @@ bool decode_grant_policy_v4(const nlohmann::json& node, int revision, GrantPolic
             err = "missing capability rules: " + cap_id;
             return false;
         }
+        nlohmann::json extra_cap = nlohmann::json::object();
         for (auto k = val.begin(); k != val.end(); ++k) {
             if (k.key() != "revision" && k.key() != "rules")
-                cap.unknown_fields[k.key()] = k.value();
+                extra_cap[k.key()] = k.value();
         }
+        cap.unknown_fields_json = dump_overflow_object(extra_cap);
         out.capabilities[cap_id] = std::move(cap);
     }
     return true;

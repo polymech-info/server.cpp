@@ -16,11 +16,13 @@ namespace pm::node {
 /// it never holds a token, a pair link, or file bytes.
 struct Error {
     std::string message;
+    std::string code{};
+    std::string consent_id{};
 };
 
-[[nodiscard]] inline Error fail(std::string message)
+[[nodiscard]] inline Error fail(std::string message, std::string code = {}, std::string consent_id = {})
 {
-    return Error{std::move(message)};
+    return Error{std::move(message), std::move(code), std::move(consent_id)};
 }
 
 template <class T>

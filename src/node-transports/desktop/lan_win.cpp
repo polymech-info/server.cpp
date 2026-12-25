@@ -49,7 +49,11 @@
 #include "pm/node/peer_book.hpp"
 #include "pm/node/peer_book_defaults.hpp"
 #include "pm/node/peer_dial.hpp"
+#include "pm/node/pairing_host.hpp"
+#include "pm/node/owner_methods.hpp"
+#include "pm/node/runtime.hpp"
 #include "pm/node/sessions.hpp"
+#include "node/settings_folder_repository.hpp"
 #include "lan/tanit_lan.hpp"
 #include "lan/tanit_lan_qr.hpp"
 #include "lan/tanit_mdns.hpp"
@@ -76,6 +80,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -526,9 +531,14 @@ std::string profile_dir()
     return media::path::path_to_utf8(media::settings::get_config_dir());
 }
 
+pm::node::ProfilePaths profile_paths_for_lan_dir(const fs::path& lan_dir)
+{
+    return pm::node::ProfilePaths::for_profile(lan_dir.filename() == "lan" ? lan_dir.parent_path() : lan_dir);
+}
+
 std::string profile_from_devices_path(const fs::path& path)
 {
-    const fs::path lan = path.filename() == "devices.json" ? path.parent_path() : path;
+    const fs::path lan = path.has_extension() ? path.parent_path() : path;
     if (lan.filename() == "lan")
         return media::path::path_to_utf8(lan.parent_path());
     return profile_dir();
@@ -1070,6 +1080,7 @@ struct LanServiceImpl {
     fs::path devices_path;
     fs::path identity_path;
     std::string qr_image;
+    std::unique_ptr<pm::node::Node> node;
 
     SOCKET listen_sock = INVALID_SOCKET;
     std::thread accept_thread;
@@ -1655,8 +1666,9 @@ bool Service::prepare(const std::string& display_name, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    impl_->devices_path = dir / "devices.json";
-    impl_->identity_path = dir / "identity.json";
+    const auto lan_paths = profile_paths_for_lan_dir(dir);
+    impl_->devices_path = lan_paths.devices_file;
+    impl_->identity_path = lan_paths.identity_file;
 
     const std::wstring computer = computer_name_w();
     impl_->mdns_host = wide_to_utf8(dns_label(computer)) + ".local";
@@ -1719,9 +1731,22 @@ bool Service::prepare(const std::string& display_name, std::string& err)
         return false;
     }
 
+    const fs::path profile = impl_->devices_path.parent_path().parent_path();
+    auto opened = pm::node::open_profile_node(profile);
+    if (!opened) {
+        err = opened.error().message.empty() ? "could not open this node's runtime" : opened.error().message;
+        free_cert(*impl_);
+        return false;
+    }
+    impl_->node = std::make_unique<pm::node::Node>(std::move(*opened));
+    pm::node::bind_active_node(impl_->node.get());
+
     std::uint8_t hop_raw[32];
     if (!random_bytes(hop_raw, sizeof(hop_raw))) {
         err = "could not generate the LAN hop secret";
+        if (impl_->node && pm::node::active_node() == impl_->node.get())
+            pm::node::bind_active_node(nullptr);
+        impl_->node.reset();
         free_cert(*impl_);
         return false;
     }
@@ -1889,6 +1914,9 @@ void Service::stop()
         impl_->guest_ticket.secret.clear();
     }
     free_cert(*impl_);
+    if (impl_->node && pm::node::active_node() == impl_->node.get())
+        pm::node::bind_active_node(nullptr);
+    impl_->node.reset();
     impl_->listening = false;
     impl_->prepared = false;
 }
@@ -2128,11 +2156,21 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
             std::string token;
             std::string save_err;
             const std::string name = clean_text(device_name, 80);
-            if (!store.confirm_pair(device_id, name.empty() ? "Browser" : name, "", {}, "", token, device,
-                                    save_err, true)) {
-                err = save_err.empty() ? "could not save the paired device" : save_err;
+            pm::node::PairingWindow window;
+            window.open(secret, static_cast<std::int64_t>(std::time(nullptr)) + 300);
+            (void)window.hold(secret, static_cast<std::int64_t>(std::time(nullptr)));
+            pm::node::PairOffer offer;
+            offer.peer_id = device_id;
+            offer.name = name.empty() ? "Browser" : name;
+            offer.guest = true;
+            const auto confirmed = pm::node::confirm_pairing_at(impl_->devices_path, window, offer);
+            if (!confirmed || !store.find(device_id, device, save_err)) {
+                err = !confirmed ? confirmed.error().message
+                                 : (save_err.empty() ? "could not save the paired device" : save_err);
                 return PairError::Rejected;
             }
+            token = confirmed->token;
+            pm::node::sessions_cancel(device_id, "");
             if (!apply_guest_defaults(store, device_id, profile_from_devices_path(impl_->devices_path),
                                       save_err)) {
                 err = save_err.empty() ? "could not start guest chat" : save_err;
@@ -2224,11 +2262,23 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
             const std::vector<std::string> urls =
                 mutual ? std::vector<std::string>{listen_url} : std::vector<std::string>{};
             const std::string name = clean_text(device_name, 80);
-            if (!store.confirm_pair(id, name.empty() ? "peer" : name, pin_ok(peer_tls_fp) ? peer_tls_fp : "",
-                                    urls, sealed_return, token, device, save_err)) {
-                err = save_err.empty() ? "could not save the paired device" : save_err;
+            pm::node::PairingWindow window;
+            window.open(secret, static_cast<std::int64_t>(std::time(nullptr)) + 300);
+            (void)window.hold(secret, static_cast<std::int64_t>(std::time(nullptr)));
+            pm::node::PairOffer offer;
+            offer.peer_id = id;
+            offer.name = name.empty() ? "peer" : name;
+            offer.tls_fp = pin_ok(peer_tls_fp) ? peer_tls_fp : "";
+            offer.urls = urls;
+            offer.sealed_dial = sealed_return;
+            const auto confirmed = pm::node::confirm_pairing_at(impl_->devices_path, window, offer);
+            if (!confirmed || !store.find(id, device, save_err)) {
+                err = !confirmed ? confirmed.error().message
+                                 : (save_err.empty() ? "could not save the paired device" : save_err);
                 return PairError::Rejected;
             }
+            token = confirmed->token;
+            pm::node::sessions_cancel(id, "");
             std::string load_err;
             (void)reload_devices_unlocked(*impl_, load_err);
             impl_->ticket.open = false;
@@ -2261,7 +2311,7 @@ void fill_device_auth(const pm::lan::Peer& d, DeviceAuth& out, std::string_view 
     out.scopes = pm::lan::grant_scopes(d.allow_peer);
     out.write = pm::lan::grant_describe(d.allow_peer, pm::lan::k_cap_vfs, "write", local_ipv4)
                     == pm::lan::Decision::Allow
-                || pm::lan::mesh_consent_ticket_allows(d.id, pm::lan::k_cap_vfs, "write", "",
+                || pm::lan::mesh_consent_allowance_allows(d.id, pm::lan::k_cap_vfs, "write", "",
                                                       d.allow_peer.vfs_revision);
     if (pm::lan::grant_has_rules(d.allow_peer, pm::lan::k_cap_vfs)) {
         out.operation_allowed = [grant = d.allow_peer, arrived = std::string(local_ipv4)](
@@ -2331,7 +2381,7 @@ void hold_scope(DeviceAuth& dest, const pm::lan::Peer& peer, const std::string& 
     const bool allowed =
         pm::lan::grant_authorize(peer.allow_peer, capability, operation, resource, local_ipv4)
             == pm::lan::Decision::Allow
-        || pm::lan::mesh_consent_ticket_allows(peer.id, capability, operation, resource, revision);
+        || pm::lan::mesh_consent_allowance_allows(peer.id, capability, operation, resource, revision);
     auto it = std::find(dest.scopes.begin(), dest.scopes.end(), scope);
     if (allowed && it == dest.scopes.end())
         dest.scopes.push_back(scope);
@@ -2381,7 +2431,7 @@ bool Service::authorize(const std::string& token, DeviceAuth& out, std::string_v
             capability && !already
             && pm::lan::grant_authorize(found->allow_peer, capability, operation, resource, local_ipv4)
                    == pm::lan::Decision::Ask
-            && !pm::lan::mesh_consent_ticket_allows(found->id, capability, operation, resource, revision);
+            && !pm::lan::mesh_consent_allowance_allows(found->id, capability, operation, resource, revision);
         if (!asking) {
             fill_device_auth(*found, out, local_ipv4);
             hold_scope(out, *found, scope, capability, operation, resource, local_ipv4);
@@ -2547,7 +2597,7 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     std::string identity;
     std::vector<pm::lan::Peer> peers;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
@@ -2935,137 +2985,41 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         reply["revision"] = peer.allow_peer.revision;
         return true;
     }
+    if (action == "consent.answer") {
+        auto* node = pm::node::active_node();
+        if (!node) {
+            err = "no active node";
+            return false;
+        }
+        const auto parsed = pm::node::parse_consent_scope(edit.value("scope", std::string{"deny"}));
+        if (!parsed) {
+            err = "invalid consent scope";
+            return false;
+        }
+        const auto answered = pm::node::invoke(
+            *node,
+            pm::node::k_method_consent_answer,
+            pm::node::Owner{"ipc"},
+            pm::node::ConsentAnswerInput{
+                .question_id = edit.value("id", std::uint64_t{0}),
+                .scope = *parsed,
+            });
+        if (!answered) {
+            err = answered.error().message;
+            return false;
+        }
+        reply["ok"] = true;
+        return true;
+    }
     if (action != "grant.set") {
         err = "unknown pair edit";
         return false;
-    }
-    std::vector<std::string> mounts;
-    const std::vector<std::string>* mounts_ptr = nullptr;
-    if (edit.contains("mounts")) {
-        if (!edit["mounts"].is_array()) {
-            err = "folders must be a list";
-            return false;
-        }
-        for (const auto& row : edit["mounts"]) {
-            if (!row.is_string()) {
-                err = "folder name is not valid";
-                return false;
-            }
-            mounts.push_back(row.get<std::string>());
-        }
-        mounts_ptr = &mounts;
     }
     const std::string kind = edit.value("kind", std::string{});
     bool ok = false;
     if (!store.find(id, peer, err))
         return false;
-    auto apply_mounts = [&](pm::node::GrantPatch& patch) {
-        if (!mounts_ptr)
-            return;
-        std::vector<pm::node::ResourceRef> refs;
-        refs.reserve(mounts_ptr->size());
-        for (const auto& mount : *mounts_ptr)
-            refs.push_back(pm::node::ResourceRef::parse(mount));
-        patch.replace_resources["vfs"] = std::move(refs);
-    };
-    if (kind == "grant") {
-        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
-        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
-            err = "folder access is off, read, or write";
-            return false;
-        }
-        std::vector<std::string> networks;
-        if (edit.contains("networks") && edit["networks"].is_array()) {
-            for (const auto& row : edit["networks"]) {
-                if (row.is_string())
-                    networks.push_back(row.get<std::string>());
-            }
-        }
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
-        apply_mounts(patch);
-        patch.replace_networks = std::move(networks);
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update grant" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else if (kind == "caps") {
-        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
-        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
-            err = "folder access is off, read, or write";
-            return false;
-        }
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
-        patch.set_levels["audio.capture"] = "off";
-        patch.set_levels["video.capture"] = "off";
-        patch.set_levels["chat.turn"] = "off";
-        patch.set_levels["tools.call"] = "off";
-        apply_mounts(patch);
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update capabilities" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else if (kind == "levels") {
-        pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
-        if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
-            err = "folder access is off, read, or write";
-            return false;
-        }
-        auto level_of = [&](const char* key, std::string& out_level) {
-            if (!edit.contains(key)) {
-                out_level = "off";
-                return true;
-            }
-            if (!edit[key].is_string()) {
-                err = std::string(key) + " is not valid";
-                return false;
-            }
-            out_level = edit[key].get<std::string>();
-            return true;
-        };
-        std::string audio;
-        std::string video;
-        std::string chat;
-        std::string tools;
-        if (!level_of("audio", audio) || !level_of("video", video) || !level_of("chat", chat)
-            || !level_of("tools", tools))
-            return false;
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
-        patch.set_levels["audio.capture"] = audio;
-        patch.set_levels["video.capture"] = video;
-        patch.set_levels["chat.turn"] = chat;
-        patch.set_levels["tools.call"] = tools;
-        apply_mounts(patch);
-        if (edit.contains("networks") && edit["networks"].is_array()) {
-            std::vector<std::string> networks;
-            for (const auto& row : edit["networks"]) {
-                if (row.is_string())
-                    networks.push_back(row.get<std::string>());
-            }
-            patch.replace_networks = std::move(networks);
-        }
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update levels" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else if (kind == "share") {
+    if (kind == "share") {
         if (edit.contains("preset") && !edit["preset"].is_string()) {
             err = "share preset is not valid";
             return false;
@@ -3087,103 +3041,23 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
             return false;
         }
         ok = store.find(id, peer, err);
-    } else if (kind == "save") {
+    } else {
+        auto decoded = pm::node::decode_pair_edit_grant_set(edit);
+        if (!decoded) {
+            err = decoded.error().message;
+            return false;
+        }
         const auto paths = pm::node::ProfilePaths::for_profile(profile);
         pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        if (edit.contains("capabilities") && edit["capabilities"].is_object()) {
-            for (auto it = edit["capabilities"].begin(); it != edit["capabilities"].end(); ++it) {
-                if (!it.value().is_string()) {
-                    err = it.key() + " is not valid";
-                    return false;
-                }
-                patch.set_levels[it.key()] = it.value().get<std::string>();
-            }
-        }
-        if (mounts_ptr) {
-            std::vector<pm::node::ResourceRef> refs;
-            refs.reserve(mounts_ptr->size());
-            for (const auto& mount : *mounts_ptr)
-                refs.push_back(pm::node::ResourceRef::parse(mount));
-            patch.replace_resources["vfs"] = std::move(refs);
-        }
-        if (edit.contains("networks") && edit["networks"].is_array()) {
-            std::vector<std::string> networks;
-            for (const auto& row : edit["networks"]) {
-                if (row.is_string())
-                    networks.push_back(row.get<std::string>());
-            }
-            patch.replace_networks = std::move(networks);
-        }
-        if (edit.contains("until")) {
-            if (!edit["until"].is_number_integer() && !edit["until"].is_number_unsigned()) {
-                err = "chat lifetime is not valid";
-                return false;
-            }
-            patch.lifetime = pm::node::LifetimeEdit{
-                .capability = "chat.turn",
-                .until = edit["until"].get<std::int64_t>(),
-                .idle_sec = edit.value("idle_sec", 0),
-            };
-        }
         const auto saved = access_store.save_peer_access({
-            .peer_id = id,
-            .patch = std::move(patch),
+            .peer_id = decoded->peer_id,
+            .edit = std::move(decoded->edit),
         });
         if (!saved.ok) {
             err = saved.error.empty() ? "could not update that device" : saved.error;
             return false;
         }
         ok = store.find(id, peer, err);
-    } else if (kind == "lifetime") {
-        if (edit.contains("until") && !edit["until"].is_number_integer() && !edit["until"].is_number_unsigned()) {
-            err = "chat lifetime is not valid";
-            return false;
-        }
-        const auto until = edit.value("until", std::int64_t{0});
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.lifetime = pm::node::LifetimeEdit{
-            .capability = "chat.turn",
-            .until = until,
-            .idle_sec = edit.value("idle_sec", 0),
-        };
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update chat lifetime" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else if (kind == "search") {
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.set_levels["search"] = edit.value("search", std::string{});
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update library search" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else if (kind == "wake") {
-        const auto paths = pm::node::ProfilePaths::for_profile(profile);
-        pm::node::PeerAccessStore access_store(paths);
-        pm::node::GrantPatch patch;
-        patch.expected_revision = expected;
-        patch.set_levels["host.wake"] = edit.value("wake", std::string{});
-        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
-        if (!saved.ok) {
-            err = saved.error.empty() ? "could not update wake" : saved.error;
-            return false;
-        }
-        ok = store.find(id, peer, err);
-    } else {
-        err = "unknown pair edit";
-        return false;
     }
     if (!ok)
         return false;
@@ -3286,7 +3160,7 @@ bool owner_pair_edit(const std::string& edit_json, std::string& reply_json, std:
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     std::string identity_err;
     const std::string identity = installation_id_of(dir, identity_err);
     if (!identity_err.empty()) {
@@ -3313,7 +3187,7 @@ bool accept_pairing_link(const std::string& link, std::string& err)
     const nlohmann::json edit{{"action", "pair.apply"}, {"link", link}};
     std::string reply;
     // The dial's connect budget is 30s. An 8s IPC wait reports a dead node while the dial is still open.
-    return submit_pair_edit(media::path::path_to_utf8(dir / "devices.json"), edit.dump(), reply, err, 45000);
+    return submit_pair_edit(media::path::path_to_utf8(profile_paths_for_lan_dir(dir).devices_file), edit.dump(), reply, err, 45000);
 }
 
 bool list_paired_devices(std::string& text, std::string& err)
@@ -3322,7 +3196,7 @@ bool list_paired_devices(std::string& text, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     std::string identity;
     std::vector<pm::lan::Peer> peers;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
@@ -3364,7 +3238,7 @@ bool revoke_paired_device(const std::string& id, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     std::string identity;
     std::vector<pm::lan::Peer> peers;
@@ -3405,7 +3279,7 @@ bool forget_paired_device(const std::string& id, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     const nlohmann::json edit{{"action", "pair.forget"}, {"id", id}};
     std::string reply;
     if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
@@ -3428,7 +3302,7 @@ bool repair_paired_device(const std::string& id, std::string& err)
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     const nlohmann::json edit{{"action", "pair.repair"}, {"id", id}};
     std::string reply;
     if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
@@ -3450,7 +3324,7 @@ bool rename_paired_device(const std::string& id, const std::string& name, std::s
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer peer;
     if (!store.find(id, peer, err)) {
@@ -3471,108 +3345,6 @@ bool rename_paired_device(const std::string& id, const std::string& name, std::s
     return true;
 }
 
-bool set_paired_device_grant(const std::string& id, const std::string& vfs, const std::string& audio,
-                             const std::string& video, const std::string& chat,
-                             const std::string& tools, std::string& err,
-                             const std::vector<std::string>* mounts)
-{
-    if (!device_id_ok(id)) {
-        err = "device id is empty or not usable";
-        return false;
-    }
-    const fs::path dir = config_lan_dir(err);
-    if (dir.empty())
-        return false;
-    const fs::path path = dir / "devices.json";
-    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
-    pm::lan::Peer peer;
-    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
-        err = "no paired device with that id";
-        return false;
-    }
-    nlohmann::json edit{{"action", "grant.set"},
-                        {"kind", "levels"},
-                        {"id", id},
-                        {"expected", peer.allow_peer.revision},
-                        {"vfs", vfs},
-                        {"audio", audio},
-                        {"video", video},
-                        {"chat", chat},
-                        {"tools", tools}};
-    if (mounts)
-        edit["mounts"] = *mounts;
-    std::string reply;
-    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
-        if (err.empty())
-            err = "no paired device with that id";
-        return false;
-    }
-    logger::info(std::string("lan pair: grant ") + id + " vfs=" + vfs + " audio=" + audio);
-    return true;
-}
-
-bool set_paired_device_search(const std::string& id, const std::string& level, std::string& err)
-{
-    if (!device_id_ok(id)) {
-        err = "device id is empty or not usable";
-        return false;
-    }
-    const fs::path dir = config_lan_dir(err);
-    if (dir.empty())
-        return false;
-    const fs::path path = dir / "devices.json";
-    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
-    pm::lan::Peer peer;
-    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
-        err = "no paired device with that id";
-        return false;
-    }
-    const nlohmann::json edit{{"action", "grant.set"},
-                              {"kind", "search"},
-                              {"id", id},
-                              {"expected", peer.allow_peer.revision},
-                              {"search", level}};
-    std::string reply;
-    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
-        if (err.empty())
-            err = "no paired device with that id";
-        return false;
-    }
-    logger::info(std::string("lan pair: search ") + id + "=" + level);
-    return true;
-}
-
-bool set_paired_device_wake(const std::string& id, const std::string& level, std::string& err)
-{
-    if (!device_id_ok(id)) {
-        err = "device id is empty or not usable";
-        return false;
-    }
-    const fs::path dir = config_lan_dir(err);
-    if (dir.empty())
-        return false;
-    const fs::path path = dir / "devices.json";
-    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
-    pm::lan::Peer peer;
-    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
-        err = "no paired device with that id";
-        return false;
-    }
-    const nlohmann::json edit{{"action", "grant.set"},
-                              {"kind", "wake"},
-                              {"id", id},
-                              {"expected", peer.allow_peer.revision},
-                              {"wake", level}};
-    std::string reply;
-    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
-        if (err.empty())
-            err = "no paired device with that id";
-        return false;
-    }
-    logger::info(std::string("lan pair: wake ") + id + "=" + level);
-    return true;
-}
-
 bool save_paired_device_access(const std::string& id, const std::string& edit_json, std::string& err)
 {
     if (!device_id_ok(id)) {
@@ -3587,7 +3359,7 @@ bool save_paired_device_access(const std::string& id, const std::string& edit_js
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     int expected = -1;
     if (body.contains("expected_revision") && body["expected_revision"].is_number_integer()) {
         expected = body["expected_revision"].get<int>();
@@ -3625,7 +3397,7 @@ bool set_paired_device_networks(const std::string& id, const std::vector<std::st
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer peer;
     if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
@@ -3656,7 +3428,7 @@ bool set_paired_device_share_preset(const std::string& id, const std::string& pr
     const fs::path dir = config_lan_dir(err);
     if (dir.empty())
         return false;
-    const fs::path path = dir / "devices.json";
+    const fs::path path = profile_paths_for_lan_dir(dir).devices_file;
     pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
     pm::lan::Peer peer;
     if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {

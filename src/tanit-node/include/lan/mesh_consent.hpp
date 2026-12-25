@@ -1,101 +1,76 @@
 #pragma once
 
-// Mesh peer consent for `allow_peer` level=ask.
+// Mesh peer consent for `allow_peer` level=ask (v4.md §4.12).
 //
-// This is not the LLM tool-call consent pipe (`/v1/chat/consent`,
-// ConsentSurface). The principal is a RemotePair hitting this device's
-// listener. The owner decides locally. A remote peer never edits policy.
+// Built on `pm::security::Questions<pm::node::PeerConsentRequest, pm::node::ConsentScope>`,
+// pure `pm::node::plan_consent` / `pm::node::offered_scopes`, `pm::node::Leases`,
+// and `pm::node::commit_grant_edit`.
 //
 // Flow:
 //   grant_authorize(...) → Ask
-//   authorize_peer(...)  → calls the installed prompt (default: Deny)
-//     Deny        → Decision::Deny (HTTP 403 EASK)
-//     AllowOnce   → in-memory ticket for this peer+capability(+resource);
-//                   PairStore unchanged
-//     PersistRead / PersistWrite / PersistOn → PairStore edit, then Allow
-//
-// UI sits on top: install a prompt that maps MeshConsentRequest to
-// ConsentDlg (or Compose) and returns MeshConsentResult. Tests install a
-// fake. The default prompt refuses, matching today's ask=refusal behaviour.
+//   authorize_peer(...)  → checks active WhileConnected allowances, then asks
+//                          `peer_consent_questions()` up to a fixed deadline.
+//     Deny / timeout / no surface → Decision::Deny (HTTP 403 EASK with optional consent_id)
+//     ThisRequest    → Decision::Allow (stores nothing; C2)
+//     WhileConnected → lease-bound Allowance in `sessions_leases()`; Decision::Allow
+//     Always         → GrantEdit via `commit_grant_edit` (expected_revision checked; C4)
 
 #include "lan/pair_store.hpp"
+#include "pm/node/peer_consent.hpp"
+#include "security/questions.hpp"
 
-#include <functional>
-#include <mutex>
-#include <string>
+#include <chrono>
+#include <cstdint>
 #include <string_view>
-#include <vector>
 
 namespace pm::lan {
 
-enum class MeshConsentAnswer {
-    Deny,
-    /// This request only. Does not change the pair file.
-    AllowOnce,
-    /// VFS: set level to read (keeps networks).
-    PersistRead,
-    /// VFS: set level to write (keeps networks).
-    PersistWrite,
-    /// Switch capabilities: set level to use/on.
-    PersistOn,
-};
+using PeerConsentQuestions =
+    pm::security::Questions<pm::node::PeerConsentRequest, pm::node::ConsentScope>;
+using PeerConsentSurface = pm::security::QuestionSurface<pm::node::PeerConsentRequest>;
 
-struct MeshConsentRequest {
-    std::string peer_id;
-    std::string peer_name;
-    std::string capability;
-    std::string operation;
-    std::string resource;
-    int capability_revision = 0;
-    /// `allow_peer` generation when the prompt was opened. Persist rejects a mismatch.
-    int document_revision = 0;
-};
+/// Process-scoped peer-consent question queue (folded into `Node` in M5).
+[[nodiscard]] PeerConsentQuestions& peer_consent_questions();
 
-struct MeshConsentResult {
-    MeshConsentAnswer answer = MeshConsentAnswer::Deny;
-};
+/// Registers a host-level peer-consent surface so it stays attached across
+/// `bind_active_node` / `Node` restarts.
+void register_peer_consent_surface(PeerConsentSurface* surface);
+void unregister_peer_consent_surface(PeerConsentSurface* surface);
 
-using MeshConsentPrompt = std::function<MeshConsentResult(const MeshConsentRequest&)>;
+/// Configurable hold deadline for `authorize_peer` (default: 30s).
+void set_peer_consent_deadline(std::chrono::milliseconds timeout);
+[[nodiscard]] std::chrono::milliseconds peer_consent_deadline() noexcept;
 
-/// Process-wide prompt. Empty / unset means Deny. Thread-safe.
-void set_mesh_consent_prompt(MeshConsentPrompt prompt);
-[[nodiscard]] MeshConsentPrompt mesh_consent_prompt();
+/// Clears in-memory `WhileConnected` allowances (tests, identity reset).
+void clear_mesh_consent_allowances();
+/// Drops `WhileConnected` allowances for one peer (empty capability drops all for that peer).
+void clear_mesh_consent_allowances(std::string_view peer_id, std::string_view capability);
 
-/// Clears in-memory AllowOnce tickets (tests, identity reset).
-void clear_mesh_consent_tickets();
-/// Drops AllowOnce tickets for one peer. An empty capability drops every ticket
-/// for that peer. A legacy scope name (`files`, `audio`) matches its canonical id.
-void clear_mesh_consent_tickets(std::string_view peer_id, std::string_view capability);
+/// Withdraws any open peer-consent questions belonging to @p peer_id (e.g. on revoke).
+void withdraw_peer_consent_questions(std::string_view peer_id);
 
-[[nodiscard]] MeshConsentRequest make_mesh_consent_request(const Peer& peer,
-                                                           std::string_view capability,
-                                                           std::string_view operation,
-                                                           std::string_view resource);
-
-/// True when an AllowOnce ticket is for this exact peer, capability, operation,
-/// resource, and capability revision. An empty resource matches only an empty one.
-[[nodiscard]] bool mesh_consent_ticket_allows(std::string_view peer_id,
-                                              std::string_view capability,
-                                              std::string_view operation,
-                                              std::string_view resource,
-                                              int capability_revision);
-
-/// Applies a Persist* answer to @p store. AllowOnce / Deny are no-ops here.
-/// On success @p peer is refreshed from the store. PairStore edits are `const`
-/// methods (file replace under the hood).
-bool apply_mesh_consent_persist(const PairStore& store, Peer& peer, const MeshConsentRequest& ask,
-                                MeshConsentAnswer answer, std::string& err);
+/// True when an active `WhileConnected` allowance lease covers this exact peer,
+/// capability, operation, resource, and capability revision.
+[[nodiscard]] bool mesh_consent_allowance_allows(std::string_view peer_id,
+                                                 std::string_view capability,
+                                                 std::string_view operation,
+                                                 std::string_view resource,
+                                                 int capability_revision);
 
 /// Policy + optional consent for one inbound call.
-/// Allow / Deny / Unsupported pass through. Ask consults tickets, then the
-/// prompt. @p store may be null: Persist* then becomes Deny.
+/// Allow / Deny / Unsupported pass through. Ask consults active allowances,
+/// then asks `peer_consent_questions()` up to `peer_consent_deadline()`.
+/// @p consent_id_out receives the QuestionId if a question was opened.
 [[nodiscard]] Decision authorize_peer(const PairStore* store, Peer& peer, std::string_view capability,
                                       std::string_view operation, std::string_view resource,
-                                      std::string_view local_ipv4 = {});
+                                      std::string_view local_ipv4 = {},
+                                      std::uint64_t* consent_id_out = nullptr);
 
 /// HTTP body helpers. EASK = capability is ask and consent did not allow.
 [[nodiscard]] nlohmann::json mesh_ask_refusal(const Peer& peer, std::string_view capability,
-                                              std::string_view message);
+                                              std::string_view message,
+                                              std::uint64_t consent_id = 0,
+                                              int retry_after_ms = 0);
 [[nodiscard]] nlohmann::json mesh_grant_refusal(const Peer& peer, std::string_view message);
 
 } // namespace pm::lan
