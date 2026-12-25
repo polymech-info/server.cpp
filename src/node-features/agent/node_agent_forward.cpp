@@ -8,6 +8,7 @@
 #include "pm/node/lan_gate.hpp"
 
 #include "core/settings_store.hpp"
+#include "fs/atomic_write.hpp"
 #include "json/json_utils.hpp"
 #include "logging/logger.h"
 
@@ -147,23 +148,8 @@ bool write_bound(const nlohmann::json& doc)
     const fs::path path = bound_path();
     if (path.empty())
         return false;
-    const fs::path tmp = path.parent_path() / (path.filename().string() + ".tmp");
-    const std::string text = doc.dump(2);
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            return false;
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!out)
-            return false;
-    }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(tmp, path, ec);
-    }
-    return !ec;
+    std::string err;
+    return media::fs::atomic_write_json(path, doc, err);
 }
 
 int read_agent_http()

@@ -28,22 +28,26 @@ void phone_tls_use_port(PhoneTls*, int) {}
 
 void phone_tls_close(PhoneTls*) {}
 
-bool phone_tls_get(const std::string&, const std::string&, const std::string&, const std::string&, long& http,
-                   std::string& body, std::string& err)
+PhoneTlsResult phone_tls_disabled()
 {
-    http = 0;
-    body.clear();
-    err = "phone listener has no TLS";
-    return false;
+    PhoneTlsResult result;
+    result.err = "phone listener has no TLS";
+    return result;
 }
 
-bool phone_tls_post(const std::string&, const std::string&, const std::string&, const std::string&,
-                    const std::string&, long& http, std::string& body, std::string& err)
+PhoneTlsResult phone_tls_http(const PhoneTlsRequest&)
 {
-    http = 0;
-    body.clear();
-    err = "phone listener has no TLS";
-    return false;
+    return phone_tls_disabled();
+}
+
+PhoneTlsResult phone_tls_get(const PhoneTlsRequest&)
+{
+    return phone_tls_disabled();
+}
+
+PhoneTlsResult phone_tls_post(const PhoneTlsRequest&)
+{
+    return phone_tls_disabled();
 }
 
 } // namespace pm::node
@@ -68,6 +72,8 @@ bool phone_tls_post(const std::string&, const std::string&, const std::string&, 
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
+#include "fs/atomic_write.hpp"
+
 #include <mbedtls/asn1.h>
 #include <mbedtls/oid.h>
 #include <mbedtls/sha256.h>
@@ -144,11 +150,8 @@ std::string spki_pin(mbedtls_pk_context& key)
 
 bool write_text(const std::filesystem::path& path, const char* text)
 {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    out << text;
-    return static_cast<bool>(out);
+    std::string err;
+    return media::fs::atomic_write(path, text ? std::string_view(text) : std::string_view{}, err);
 }
 
 bool parse_ipv4(const std::string& text, std::array<unsigned char, 4>& out)
@@ -938,34 +941,36 @@ std::string lower_hex(std::string text)
     return text;
 }
 
-bool phone_tls_http(const std::string& base, const std::string& path, const std::string& pin,
-                    const std::string& bearer, const std::string& method, const std::string& payload,
-                    long& http, std::string& body, std::string& err)
+PhoneTlsResult phone_tls_http(const PhoneTlsRequest& request)
 {
-    http = 0;
-    body.clear();
-    err.clear();
+    PhoneTlsResult result;
+    const std::string& base = request.base;
+    const std::string& path = request.path;
+    const std::string& pin = request.pin;
+    const std::string& bearer = request.bearer;
+    const std::string& method = request.method;
+    const std::string& payload = request.payload;
     if (payload.size() > 16u * 1024u) {
-        err = "the peer request is too large";
-        return false;
+        result.err = "the peer request is too large";
+        return result;
     }
     if (path.empty() || path.front() != '/' || path.find(' ') != std::string::npos
         || path.find('\r') != std::string::npos || path.find('\n') != std::string::npos) {
-        err = "the peer path is not usable";
-        return false;
+        result.err = "the peer path is not usable";
+        return result;
     }
     if (bearer.find('\r') != std::string::npos || bearer.find('\n') != std::string::npos) {
-        err = "the peer token is not valid";
-        return false;
+        result.err = "the peer token is not valid";
+        return result;
     }
     if (lower_hex(pin).size() != 64) {
-        err = "the peer certificate pin is not valid";
-        return false;
+        result.err = "the peer certificate pin is not valid";
+        return result;
     }
     std::string host;
     std::string port;
-    if (!parse_https_ipv4(base, host, port, err))
-        return false;
+    if (!parse_https_ipv4(base, host, port, result.err))
+        return result;
 
 #if defined(_WIN32)
     WSADATA wsa{};
@@ -973,8 +978,8 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
 #endif
     Rng rng;
     if (!rng.ok) {
-        err = "could not seed the phone dialer";
-        return false;
+        result.err = "could not seed the phone dialer";
+        return result;
     }
     mbedtls_net_context net;
     mbedtls_ssl_context ssl;
@@ -988,23 +993,23 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
         mbedtls_net_free(&net);
     };
     if (mbedtls_net_connect(&net, host.c_str(), port.c_str(), MBEDTLS_NET_PROTO_TCP) != 0) {
-        err = "the peer is not reachable";
+        result.err = "the peer is not reachable";
         finish();
-        return false;
+        return result;
     }
     if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-        err = "could not prepare the phone dialer";
+        result.err = "could not prepare the phone dialer";
         finish();
-        return false;
+        return result;
     }
     mbedtls_ssl_conf_rng(&conf, Rng::cb, &rng);
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
     mbedtls_ssl_conf_verify(&conf, [](void*, mbedtls_x509_crt*, int, uint32_t*) { return 0; }, nullptr);
     if (mbedtls_ssl_setup(&ssl, &conf) != 0) {
-        err = "could not prepare the phone dialer";
+        result.err = "could not prepare the phone dialer";
         finish();
-        return false;
+        return result;
     }
     mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, nullptr);
     mbedtls_ssl_set_hostname(&ssl, host.c_str());
@@ -1016,29 +1021,29 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
     const mbedtls_x509_crt* crt = hs == 0 ? mbedtls_ssl_get_peer_cert(&ssl) : nullptr;
     const std::string got = crt ? spki_pin(const_cast<mbedtls_pk_context&>(crt->pk)) : std::string{};
     if (hs != 0 || lower_hex(got) != lower_hex(pin)) {
-        err = hs != 0 ? "could not complete TLS" : "certificate pin mismatch";
+        result.err = hs != 0 ? "could not complete TLS" : "certificate pin mismatch";
         mbedtls_ssl_close_notify(&ssl);
         finish();
-        return false;
+        return result;
     }
-    std::string request = method + " " + path + " HTTP/1.0\r\nHost: " + host + "\r\nAuthorization: Bearer "
-                          + bearer + "\r\nConnection: close\r\n";
+    std::string wire = method + " " + path + " HTTP/1.0\r\nHost: " + host + "\r\nAuthorization: Bearer "
+                       + bearer + "\r\nConnection: close\r\n";
     if (!payload.empty()) {
-        request += "Content-Type: application/json\r\nContent-Length: " + std::to_string(payload.size())
-                   + "\r\n\r\n" + payload;
+        wire += "Content-Type: application/json\r\nContent-Length: " + std::to_string(payload.size())
+                + "\r\n\r\n" + payload;
     } else {
-        request += "\r\n";
+        wire += "\r\n";
     }
     size_t sent = 0;
-    while (sent < request.size()) {
-        const int n = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>(request.data() + sent),
-                                        request.size() - sent);
+    while (sent < wire.size()) {
+        const int n = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>(wire.data() + sent),
+                                        wire.size() - sent);
         if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
         if (n <= 0) {
-            err = "the peer did not accept the request";
+            result.err = "the peer did not accept the request";
             finish();
-            return false;
+            return result;
         }
         sent += static_cast<size_t>(n);
     }
@@ -1051,14 +1056,14 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
         if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || n == 0)
             break;
         if (n < 0) {
-            err = "the peer closed the connection";
+            result.err = "the peer closed the connection";
             finish();
-            return false;
+            return result;
         }
         if (raw.size() + static_cast<size_t>(n) > 1024u * 1024u) {
-            err = "the peer response is too large";
+            result.err = "the peer response is too large";
             finish();
-            return false;
+            return result;
         }
         raw.append(reinterpret_cast<char*>(buf), static_cast<size_t>(n));
     }
@@ -1066,41 +1071,44 @@ bool phone_tls_http(const std::string& base, const std::string& path, const std:
     finish();
     const auto split = raw.find("\r\n\r\n");
     if (split == std::string::npos || raw.rfind("HTTP/1.", 0) != 0) {
-        err = "the peer sent no HTTP response";
-        return false;
+        result.err = "the peer sent no HTTP response";
+        return result;
     }
     const auto line = raw.find("\r\n");
     const std::string status = raw.substr(0, line == std::string::npos ? split : line);
     const auto space = status.find(' ');
     if (space == std::string::npos) {
-        err = "the peer sent no HTTP response";
-        return false;
+        result.err = "the peer sent no HTTP response";
+        return result;
     }
     int code = 0;
     for (size_t i = space + 1; i < status.size() && status[i] >= '0' && status[i] <= '9'; ++i)
         code = code * 10 + (status[i] - '0');
-    http = code;
-    body = raw.substr(split + 4);
+    result.http = code;
+    result.body = raw.substr(split + 4);
     const std::string head = raw.substr(0, split);
     const std::size_t need = content_length(head);
-    if (need > 0 && body.size() < need) {
-        err = "the peer response was truncated";
-        return false;
+    if (need > 0 && result.body.size() < need) {
+        result.err = "the peer response was truncated";
+        return result;
     }
-    return code >= 200 && code < 300;
+    result.ok = code >= 200 && code < 300;
+    return result;
 }
 
-bool phone_tls_get(const std::string& base, const std::string& path, const std::string& pin,
-                   const std::string& bearer, long& http, std::string& body, std::string& err)
+PhoneTlsResult phone_tls_get(const PhoneTlsRequest& request)
 {
-    return phone_tls_http(base, path, pin, bearer, "GET", {}, http, body, err);
+    PhoneTlsRequest get = request;
+    get.method = "GET";
+    get.payload.clear();
+    return phone_tls_http(get);
 }
 
-bool phone_tls_post(const std::string& base, const std::string& path, const std::string& pin,
-                    const std::string& bearer, const std::string& payload, long& http, std::string& body,
-                    std::string& err)
+PhoneTlsResult phone_tls_post(const PhoneTlsRequest& request)
 {
-    return phone_tls_http(base, path, pin, bearer, "POST", payload, http, body, err);
+    PhoneTlsRequest post = request;
+    post.method = "POST";
+    return phone_tls_http(post);
 }
 
 } // namespace pm::node

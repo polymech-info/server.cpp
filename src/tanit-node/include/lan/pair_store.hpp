@@ -377,7 +377,7 @@ public:
     /// `until` is unix seconds, 0 = forever. `idle_sec` 0 = no token gap.
     /// Chat and tools levels stay. The next request refuses an expired grant.
     bool set_chat_lifetime(std::string_view id, std::int64_t until, int idle_sec, Peer& out,
-                           std::string& err) const;
+                           std::string& err, int expected = -1) const;
 
     /// `off`, `metadata`, `content`, or `ask`. Other words fail. Networks and the
     /// other capabilities stay. The search revision moves only when the level changes.

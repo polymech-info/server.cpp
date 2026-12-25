@@ -85,6 +85,9 @@ struct PeerListenerHost {
     std::function<ListenerTurnStats()> agent_stats;
     /// Guest `/v1` allowlist. Unset denies every guest `/v1` path.
     std::function<bool(const httplib::Request&)> guest_allows;
+    /// Called after a browser guest is stored. The phone uses this to apply
+    /// the default Basic share. Unset leaves the new row with every grant off.
+    std::function<void(const std::string& peer_id)> guest_paired;
 };
 
 class PeerListener {
@@ -110,8 +113,10 @@ public:
                           std::string& err);
     void close_pair_window();
     /// Opens a browser-guest ticket. Independent of the native `tanit://pair`
-    /// window. @p secret is the one-time guest secret. Do not log it.
+    /// window. @p secret is the guest secret for this Share screen. Do not log it.
     bool open_guest_window(std::string& secret, std::string& err);
+    /// Keeps the current guest ticket alive while Share Tanit Chat is open.
+    bool touch_guest_window();
     void close_guest_window();
 
 private:

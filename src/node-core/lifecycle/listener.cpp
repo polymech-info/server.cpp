@@ -428,6 +428,15 @@ bool PeerListener::open_guest_window(std::string& secret, std::string& err)
     return true;
 }
 
+bool PeerListener::touch_guest_window()
+{
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (!impl_->guest_open || impl_->guest_secret.empty())
+        return false;
+    impl_->guest_expires = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    return true;
+}
+
 void PeerListener::close_guest_window()
 {
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -695,13 +704,8 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
             if (guest_ticket) {
-                if (impl_->guest_held_generation == generation) {
-                    if (same_secret(secret, impl_->guest_secret)) {
-                        impl_->guest_open = false;
-                        impl_->guest_secret.clear();
-                    }
+                if (impl_->guest_held_generation == generation)
                     impl_->guest_held = false;
-                }
             } else if (impl_->pair_held_generation == generation) {
                 if (same_secret(secret, impl_->pair_secret)) {
                     impl_->pair_open = false;
@@ -712,6 +716,8 @@ bool PeerListener::start(PeerListenerHost host, std::string& err)
             pin = impl_->pin;
         }
         shared->note(false, std::string("[phone-vfs] paired ") + device_id);
+        if (guest_ticket && shared->host.guest_paired)
+            shared->host.guest_paired(device_id);
         send(res, 200, {
             {"ok", true},
             {"role", "phone"},

@@ -3,6 +3,9 @@
 
 #include "pm/node/phone_guest.hpp"
 
+#include "pm/node/guest_policy.hpp"
+#include "pm/node/profile_paths.hpp"
+
 #include <httplib.h>
 
 #include <cctype>
@@ -16,14 +19,12 @@ namespace pm::node {
 namespace {
 
 std::mutex g_mu;
-std::string g_profile;
+std::filesystem::path g_assets_dir;
 
 std::filesystem::path guest_dir()
 {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (g_profile.empty())
-        return {};
-    return std::filesystem::path(g_profile) / "lan" / "guest-chat";
+    return g_assets_dir;
 }
 
 bool safe_rel(std::string_view rel)
@@ -83,7 +84,7 @@ void send_file(httplib::Response& res, const std::filesystem::path& path)
     std::string body;
     if (!read_file(path, body)) {
         res.status = 404;
-        res.set_content("The chat page is not on this phone.", "text/plain; charset=utf-8");
+        res.set_content("The chat page is not on this device.", "text/plain; charset=utf-8");
         return;
     }
     res.status = 200;
@@ -108,7 +109,7 @@ void serve(const httplib::Request& req, httplib::Response& res)
     const auto root = guest_dir();
     if (root.empty()) {
         res.status = 404;
-        res.set_content("The chat page is not on this phone.", "text/plain; charset=utf-8");
+        res.set_content("The chat page is not on this device.", "text/plain; charset=utf-8");
         return;
     }
     const std::string rel = request_rel(req);
@@ -136,7 +137,15 @@ void serve(const httplib::Request& req, httplib::Response& res)
 void phone_guest_bind(const std::string& profile_dir)
 {
     std::lock_guard<std::mutex> lock(g_mu);
-    g_profile = profile_dir;
+    g_assets_dir = profile_dir.empty()
+        ? std::filesystem::path{}
+        : ProfilePaths::for_profile(profile_dir).guest_assets_dir;
+}
+
+void phone_guest_bind_dir(const std::filesystem::path& assets_dir)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_assets_dir = assets_dir;
 }
 
 void register_phone_guest_routes(httplib::Server& server)
@@ -151,18 +160,7 @@ void register_phone_guest_routes(httplib::Server& server)
 
 bool phone_guest_chat_route(const httplib::Request& req)
 {
-    const std::string& path = req.path;
-    if (req.method == "GET"
-        && (path == "/v1/models" || path == "/v1/credit" || path == "/v1/chat/credit"
-            || path == "/v1/chat/sessions" || path == "/v1/chat/session" || path == "/v1/chat/events"))
-        return true;
-    if (req.method == "POST"
-        && (path == "/v1/chat/completions" || path == "/v1/chat/ask" || path == "/v1/chat/consent"
-            || path == "/v1/chat/sessions" || path == "/v1/llm/path-tools/call"))
-        return true;
-    if (req.method == "DELETE" && path == "/v1/chat/session")
-        return true;
-    return false;
+    return chat::default_guest_policy().is_allowed_v1_route(req.method, req.path);
 }
 
 } // namespace pm::node

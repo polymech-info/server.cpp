@@ -3,6 +3,9 @@
 
 #include "pm/node/phone_agent.hpp"
 
+#include "fs/atomic_write.hpp"
+#include "pm/node/profile_paths.hpp"
+
 #include "core/settings_portable.hpp"
 #include "llm/path_tool_catalog.hpp"
 #include "llm/path_tool_executor.hpp"
@@ -53,7 +56,7 @@ std::string g_profile;
 
 std::filesystem::path share_file(const std::string& profile)
 {
-    return std::filesystem::path(profile) / "lan" / "chat-share.json";
+    return ProfilePaths::for_profile(profile).chat_share_file;
 }
 
 bool read_paused(const std::string& profile)
@@ -69,30 +72,9 @@ bool read_paused(const std::string& profile)
 
 bool write_paused(const std::string& profile, bool paused, std::string& err)
 {
-    std::error_code ec;
-    const auto path = share_file(profile);
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const auto tmp = path.string() + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        if (!out) {
+    if (!media::fs::atomic_write_json(share_file(profile), nlohmann::json{{"paused", paused}}, err)) {
+        if (err.empty())
             err = "could not save chat share";
-            return false;
-        }
-        out << nlohmann::json{{"paused", paused}}.dump();
-        out.flush();
-        if (!out) {
-            err = "could not save chat share";
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path, ec);
-    }
-    if (ec) {
-        err = "could not save chat share";
         return false;
     }
     return true;

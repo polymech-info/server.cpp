@@ -300,7 +300,11 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
         media_cli::lan::PairingTicket ticket;
         std::string err;
         const auto preferred_host = req.value("pairHost", std::string{});
-        if (!lan_service->open_pairing(offered, 300, ticket, err, preferred_host)) {
+        const auto pair_kind = req.value("pairKind", std::string{});
+        const bool guest = pair_kind == "guest" || pair_kind == "chat" || pair_kind == "web";
+        const bool opened = guest ? lan_service->open_guest_pairing(300, ticket, err, preferred_host)
+                                  : lan_service->open_pairing(offered, 300, ticket, err, preferred_host);
+        if (!opened) {
             return nlohmann::json{{"type", "error"},
                                   {"error", err.empty() ? "could not open a ticket" : err}};
         }
@@ -321,7 +325,8 @@ int run_desktop(const pm::server::ListenOptions& options, DesktopHooks hooks)
                               {"host", ticket.host},
                               {"port", ticket.port},
                               {"fingerprint", fingerprint},
-                              {"name", pub.name}};
+                              {"name", pub.name},
+                              {"pairKind", guest ? "guest" : "native"}};
     });
     if (hooks.attach_ipc)
         hooks.attach_ipc(ipc_server);

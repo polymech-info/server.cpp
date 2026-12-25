@@ -1,7 +1,9 @@
 #include "pm/node/desktop_gate.hpp"
 
 #include "pm/node/lan_gate.hpp"
+#include "pm/node/phone_guest.hpp"
 #include "pm/server/features.hpp"
+#include "lan/pair_store.hpp"
 
 #include "logging/logger.h"
 
@@ -174,6 +176,12 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
                 note_denied(req, grant, peer_id);
                 deny(res, 403, "this peer is not allowed to call that route",
                      "invalid_request_error", "insufficient_scope");
+                return false;
+            }
+            if (pm::lan::guest_peer_id(peer_id) && !pm::node::phone_guest_chat_route(req)) {
+                note_denied(req, grant, peer_id);
+                deny(res, 403, "this guest can only use chat", "invalid_request_error",
+                     "insufficient_scope");
                 return false;
             }
             return true;

@@ -9,6 +9,16 @@ endfunction()
 function(pm_server_portable_sources out_var)
   _pm_server_root(_root)
   set(${out_var}
+    "${_root}/src/grants/capability_registry.cpp"
+    "${_root}/src/grants/evaluate_grant.cpp"
+    "${_root}/src/grants/plan_grant_change.cpp"
+    "${_root}/src/peers/peer_codec_v4.cpp"
+    "${_root}/src/peers/save_peer_access.cpp"
+    "${_root}/src/chat/sharing/guest_policy.cpp"
+    "${_root}/src/chat/sharing/preset_store.cpp"
+    "${_root}/src/chat/sharing/change_preset.cpp"
+    "${_root}/src/identity/identity_store.cpp"
+    "${_root}/src/runtime/profile_paths.cpp"
     "${_root}/src/node-client/peer_book.cpp"
     "${_root}/src/node-features/vfs/vfs.cpp"
     "${_root}/src/node-core/lifecycle/listener.cpp"
@@ -86,6 +96,8 @@ function(pm_server_desktop_core_sources out_var)
     "${_root}/src/node-core/lifecycle/desktop.cpp"
     "${_root}/src/node-features/agent/node_lan.cpp"
     "${_root}/src/node-features/agent/node_agent_forward.cpp"
+    "${_root}/src/node-features/agent/phone_guest.cpp"
+    "${_root}/src/node-features/agent/phone_share_presets.cpp"
     PARENT_SCOPE)
 endfunction()
 

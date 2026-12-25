@@ -12,8 +12,13 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include "fs/atomic_write.hpp"
 #include "json/json_utils.hpp"
 #include "fs/path_sanitizer.hpp"
+#include "pm/node/guest_policy.hpp"
+#include "pm/node/identity_store.hpp"
+#include "pm/node/preset_sharing.hpp"
+#include "pm/node/profile_paths.hpp"
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wincrypt.h>
@@ -48,6 +53,7 @@
 #include "lan/tanit_lan.hpp"
 #include "lan/tanit_lan_qr.hpp"
 #include "lan/tanit_mdns.hpp"
+#include "pm/node/phone_share_presets.hpp"
 
 #include "core/settings_store.hpp"
 #include "logging/logger.h"
@@ -63,6 +69,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -254,6 +261,30 @@ std::string clean_text(std::string_view in, size_t maxn)
         if (o.size() >= maxn)
             break;
     }
+    while (!o.empty()) {
+        size_t i = o.size();
+        while (i > 0 && (static_cast<unsigned char>(o[i - 1]) & 0xC0) == 0x80)
+            --i;
+        if (i == 0) {
+            o.clear();
+            break;
+        }
+        const unsigned char lead = static_cast<unsigned char>(o[i - 1]);
+        size_t need = 1;
+        if ((lead & 0xE0) == 0xC0)
+            need = 2;
+        else if ((lead & 0xF0) == 0xE0)
+            need = 3;
+        else if ((lead & 0xF8) == 0xF0)
+            need = 4;
+        else if ((lead & 0x80) != 0) {
+            o.resize(i - 1);
+            continue;
+        }
+        if (o.size() - (i - 1) >= need)
+            break;
+        o.resize(i - 1);
+    }
     return media::strutil::trim(std::move(o));
 }
 
@@ -325,34 +356,11 @@ fs::path config_lan_dir(std::string& err)
 
 bool write_text_file(const fs::path& path, const std::string& text, std::string& err)
 {
-    const fs::path tmp = path.wstring() + L".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            err = "could not write " + wide_to_utf8(path.wstring());
-            return false;
-        }
-        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!ofs) {
-            err = "could not write " + wide_to_utf8(path.wstring());
-            return false;
-        }
-    }
-    std::error_code ec;
-#if defined(_WIN32)
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        fs::remove(tmp, ec);
-        err = "could not replace " + wide_to_utf8(path.wstring());
+    if (!media::fs::atomic_write(path, text, err)) {
+        if (err.empty())
+            err = "could not replace " + wide_to_utf8(path.wstring());
         return false;
     }
-#else
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(tmp, ec);
-        err = "could not replace " + wide_to_utf8(path.wstring());
-        return false;
-    }
-#endif
     return true;
 }
 
@@ -430,6 +438,7 @@ struct AdapterIp {
     std::string adapter;
     unsigned char bytes[4]{};
     int rank = 5;
+    int prefix = 24;
 };
 
 int ip_rank(const unsigned char b[4])
@@ -488,6 +497,9 @@ std::vector<AdapterIp> lan_ipv4()
             ip.text = text;
             ip.adapter = wide_to_utf8(friendly);
             ip.rank = ip_rank(ip.bytes);
+            ip.prefix = static_cast<int>(u->OnLinkPrefixLength);
+            if (ip.prefix <= 0 || ip.prefix > 32)
+                ip.prefix = 24;
             found.push_back(ip);
         }
     }
@@ -507,6 +519,80 @@ std::vector<AdapterIp> lan_ipv4()
     if (found.size() > 8)
         found.resize(8);
     return found;
+}
+
+std::string profile_dir()
+{
+    return media::path::path_to_utf8(media::settings::get_config_dir());
+}
+
+std::string profile_from_devices_path(const fs::path& path)
+{
+    const fs::path lan = path.filename() == "devices.json" ? path.parent_path() : path;
+    if (lan.filename() == "lan")
+        return media::path::path_to_utf8(lan.parent_path());
+    return profile_dir();
+}
+
+std::int64_t chat_until_of(const pm::lan::Grant& grant)
+{
+    const auto found = grant.capability_extra.find(std::string(pm::lan::k_cap_chat_turn));
+    if (found == grant.capability_extra.end() || !found->second.is_object()
+        || !found->second.contains("rules") || !found->second["rules"].is_array()
+        || found->second["rules"].empty() || !found->second["rules"][0].is_object())
+        return 0;
+    const auto& rule = found->second["rules"][0];
+    if (!rule.contains("conditions") || !rule["conditions"].is_object())
+        return 0;
+    const auto& conditions = rule["conditions"];
+    if (!conditions.contains("until"))
+        return 0;
+    const auto& until = conditions["until"];
+    if (until.is_number_integer() || until.is_number_unsigned())
+        return until.get<std::int64_t>();
+    return 0;
+}
+
+std::vector<std::string> share_cidrs()
+{
+    std::vector<std::string> out;
+    auto add = [&](std::string cidr) {
+        if (cidr.empty())
+            return;
+        if (std::find(out.begin(), out.end(), cidr) == out.end())
+            out.push_back(std::move(cidr));
+    };
+    add("127.0.0.0/8");
+    for (const auto& ip : lan_ipv4())
+        add(pm::lan::cidr_of(ip.text, ip.prefix));
+    return out;
+}
+
+bool apply_guest_defaults(pm::lan::PairStore& store, const std::string& id, const std::string& profile,
+                          std::string& err)
+{
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err))
+        return false;
+    const auto paths = pm::node::ProfilePaths::for_profile(profile);
+    pm::node::PeerAccessStore access_store(paths);
+    pm::node::chat::PresetStore preset_store(paths);
+    const std::string assigned = preset_store.load_assignment(id);
+    const std::string target_preset =
+        assigned.empty() ? pm::node::chat::default_guest_policy().default_preset_id : assigned;
+    pm::node::chat::ChatSharing sharing(access_store, preset_store);
+    const auto changed = sharing.change_preset({
+        .peer_id = id,
+        .expected_revision = peer.allow_peer.revision,
+        .preset_id = target_preset,
+        .guest_networks = share_cidrs(),
+        .now_unix = static_cast<std::int64_t>(std::time(nullptr)),
+    });
+    if (!changed.ok) {
+        err = changed.error.empty() ? "could not apply guest defaults" : changed.error;
+        return false;
+    }
+    return true;
 }
 
 bool recv_timeout(SOCKET sock, DWORD ms)
@@ -975,6 +1061,7 @@ struct LanServiceImpl {
         int failures = 0;
         std::chrono::steady_clock::time_point locked_until{};
     } ticket;
+    Ticket guest_ticket;
 
     std::vector<pm::lan::Peer> devices;
     fs::file_time_type devices_mtime{};
@@ -1468,12 +1555,13 @@ void handle_client(LanServiceImpl* impl, SOCKET client, std::string peer)
 
 void accept_loop(LanServiceImpl* impl)
 {
+    const SOCKET listen_sock = impl->listen_sock;
     while (!impl->stopping.load()) {
         fd_set fds;
         FD_ZERO(&fds);
-        if (impl->listen_sock == INVALID_SOCKET)
+        if (listen_sock == INVALID_SOCKET)
             break;
-        FD_SET(impl->listen_sock, &fds);
+        FD_SET(listen_sock, &fds);
         timeval tv{};
         tv.tv_sec = 0;
         tv.tv_usec = 200000;
@@ -1484,7 +1572,7 @@ void accept_loop(LanServiceImpl* impl)
             continue;
         sockaddr_in peer{};
         int peer_len = sizeof(peer);
-        const SOCKET client = accept(impl->listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+        const SOCKET client = accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
         if (client == INVALID_SOCKET)
             continue;
         char ip[64] = "0.0.0.0";
@@ -1769,12 +1857,14 @@ void Service::stop()
     if (!impl_)
         return;
     impl_->stopping = true;
+    if (impl_->accept_thread.joinable())
+        impl_->accept_thread.join();
     if (impl_->listen_sock != INVALID_SOCKET) {
         closesocket(impl_->listen_sock);
         impl_->listen_sock = INVALID_SOCKET;
     }
-    if (impl_->accept_thread.joinable())
-        impl_->accept_thread.join();
+    impl_->tls_port = 0;
+    impl_->http_port = 0;
     std::vector<std::unique_ptr<ClientSlot>> slots;
     {
         std::lock_guard lock(impl_->slots_mu);
@@ -1795,6 +1885,8 @@ void Service::stop()
         delete_qr_image(*impl_);
         impl_->ticket.open = false;
         impl_->ticket.secret.clear();
+        impl_->guest_ticket.open = false;
+        impl_->guest_ticket.secret.clear();
     }
     free_cert(*impl_);
     impl_->listening = false;
@@ -1907,6 +1999,63 @@ bool Service::open_pairing(const std::vector<std::string>& scopes, int ttl_sec, 
     return true;
 }
 
+bool Service::open_guest_pairing(int ttl_sec, PairingTicket& out, std::string& err,
+                                 const std::string& preferred_host)
+{
+    err.clear();
+    out = {};
+    if (!impl_ || !impl_->prepared || impl_->tls_port <= 0) {
+        err = "LAN listener is not up";
+        return false;
+    }
+    for (const auto& ip : lan_ipv4()) {
+        if (out.addresses.empty() || out.addresses.back().host != ip.text)
+            out.addresses.push_back({ip.text, ip.adapter});
+    }
+    if (!preferred_host.empty() && std::none_of(out.addresses.begin(), out.addresses.end(),
+            [&](const auto& address) { return address.host == preferred_host; })) {
+        err = "That network address is no longer available. Open pairing again.";
+        return false;
+    }
+    ttl_sec = std::clamp(ttl_sec, 30, 900);
+    std::uint8_t raw[16];
+    if (!random_bytes(raw, sizeof(raw))) {
+        err = "could not generate a pairing secret";
+        return false;
+    }
+    std::lock_guard lock(impl_->mu);
+    delete_qr_image(*impl_);
+    impl_->guest_ticket = {};
+    impl_->guest_ticket.open = true;
+    impl_->guest_ticket.secret = "tg1_" + b64url(raw, sizeof(raw));
+    impl_->guest_ticket.scopes = {"chat"};
+    impl_->guest_ticket.expires = std::chrono::steady_clock::now() + std::chrono::seconds(ttl_sec);
+
+    out.secret = impl_->guest_ticket.secret;
+    out.scopes = impl_->guest_ticket.scopes;
+    out.port = impl_->tls_port;
+    out.fingerprint = impl_->fingerprint;
+    out.fingerprint_colon = impl_->fingerprint_colon;
+    out.expires_at = iso_after(ttl_sec);
+    impl_->addresses.clear();
+    for (const auto& address : out.addresses)
+        impl_->addresses.push_back(address.host);
+    out.host = preferred_host.empty()
+        ? (out.addresses.empty() ? impl_->mdns_host : out.addresses.front().host)
+        : preferred_host;
+    out.uri = "https://" + out.host + ":" + std::to_string(out.port) + "/pair?fp=" + impl_->fingerprint
+              + "#secret=" + url_encode(out.secret);
+    std::vector<std::uint8_t> modules;
+    int qr_size = 0;
+    std::string qr_err;
+    if (!encode_qr(out.uri, modules, qr_size, qr_err)) {
+        out.qr_error = qr_err;
+    } else {
+        out.qr_ascii = qr_ascii(modules.data(), qr_size);
+    }
+    return true;
+}
+
 std::string Service::reveal_qr(const PairingTicket& ticket, bool open_window)
 {
     if (!impl_ || ticket.uri.empty() || !ticket.qr_error.empty())
@@ -1956,10 +2105,65 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
     bool mismatch = false;
     {
         std::lock_guard lock(impl_->mu);
-        if (!impl_->ticket.open) {
-            err = "no pairing window is open";
-            return PairError::NoSession;
+        const auto now_guest = std::chrono::steady_clock::now();
+        if (impl_->guest_ticket.open && now_guest >= impl_->guest_ticket.expires) {
+            impl_->guest_ticket.open = false;
+            impl_->guest_ticket.secret.clear();
         }
+        if (impl_->guest_ticket.open && constant_time_equal(secret, impl_->guest_ticket.secret)) {
+            if (impl_->guest_ticket.failures >= 8 && now_guest < impl_->guest_ticket.locked_until) {
+                err = "too many pairing attempts";
+                return PairError::Locked;
+            }
+            if (!pm::lan::guest_peer_id(device_id)) {
+                err = "the guest id is not valid";
+                return PairError::Rejected;
+            }
+            if (!peer_tls_fp.empty() || !listen_url.empty() || !return_token.empty()) {
+                err = "a guest pairing has no return address";
+                return PairError::Rejected;
+            }
+            pm::lan::PairStore store(impl_->devices_path, static_cast<std::size_t>(k_max_devices));
+            pm::lan::Peer device;
+            std::string token;
+            std::string save_err;
+            const std::string name = clean_text(device_name, 80);
+            if (!store.confirm_pair(device_id, name.empty() ? "Browser" : name, "", {}, "", token, device,
+                                    save_err, true)) {
+                err = save_err.empty() ? "could not save the paired device" : save_err;
+                return PairError::Rejected;
+            }
+            if (!apply_guest_defaults(store, device_id, profile_from_devices_path(impl_->devices_path),
+                                      save_err)) {
+                err = save_err.empty() ? "could not start guest chat" : save_err;
+                return PairError::Rejected;
+            }
+            std::string load_err;
+            (void)reload_devices_unlocked(*impl_, load_err);
+            impl_->guest_ticket.expires = now_guest + std::chrono::seconds(300);
+            out.token = token;
+            out.device_id = device_id;
+            out.host_id = impl_->device_id;
+            out.scopes = {"chat"};
+            out.fingerprint = impl_->fingerprint;
+            logger::info("lan pair: guest granted " + device_id);
+            return PairError::Ok;
+        }
+        if (!impl_->ticket.open) {
+            if (impl_->guest_ticket.open) {
+                if (impl_->guest_ticket.failures >= 8 && now_guest < impl_->guest_ticket.locked_until) {
+                    err = "too many pairing attempts";
+                    return PairError::Locked;
+                }
+                ++impl_->guest_ticket.failures;
+                if (impl_->guest_ticket.failures >= 8)
+                    impl_->guest_ticket.locked_until = now_guest + std::chrono::seconds(30);
+                mismatch = true;
+            } else {
+                err = "no pairing window is open";
+                return PairError::NoSession;
+            }
+        } else {
         const auto now = std::chrono::steady_clock::now();
         if (now >= impl_->ticket.expires) {
             impl_->ticket.open = false;
@@ -2037,6 +2241,7 @@ PairError Service::complete_pairing(const std::string& secret, const std::string
             out.fingerprint = impl_->fingerprint;
             logger::info("lan pair: granted " + id + " (" + device.name + ")");
             return PairError::Ok;
+        }
         }
     }
     if (mismatch) {
@@ -2319,6 +2524,10 @@ std::vector<DeviceInfo> Service::devices()
         info.last_seen = d.last_seen;
         copy_dial_hosts(d.urls, info.addresses);
         info.revoked = d.trust != pm::lan::Trust::Paired;
+        info.guest = pm::lan::peer_is_guest(d);
+        info.networks = d.allow_peer.networks;
+        info.share_preset = pm::node::share_preset_assigned(profile_from_devices_path(impl_->devices_path), d.id);
+        info.chat_until = chat_until_of(d.allow_peer);
         out.push_back(std::move(info));
     }
     return out;
@@ -2373,7 +2582,32 @@ bool list_paired_device_infos(std::vector<DeviceInfo>& out, std::string& err)
         info.last_seen = d.last_seen;
         copy_dial_hosts(d.urls, info.addresses);
         info.revoked = d.trust != pm::lan::Trust::Paired;
+        info.guest = pm::lan::peer_is_guest(d);
+        info.networks = d.allow_peer.networks;
+        info.share_preset = pm::node::share_preset_assigned(
+            media::path::path_to_utf8(dir.parent_path()), d.id);
+        info.chat_until = chat_until_of(d.allow_peer);
         out.push_back(std::move(info));
+    }
+    return true;
+}
+
+bool list_lan_networks(std::vector<LanNetwork>& out, std::string& err)
+{
+    out.clear();
+    err.clear();
+    LanNetwork loop;
+    loop.cidr = "127.0.0.0/8";
+    loop.kind = "loopback";
+    loop.address = "127.0.0.1";
+    out.push_back(std::move(loop));
+    for (const auto& ip : lan_ipv4()) {
+        LanNetwork row;
+        row.cidr = pm::lan::cidr_of(ip.text, ip.prefix);
+        row.kind = ip.adapter.empty() ? "local" : ip.adapter;
+        row.address = ip.text;
+        if (!row.cidr.empty())
+            out.push_back(std::move(row));
     }
     return true;
 }
@@ -2682,6 +2916,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         return false;
     }
     const int expected = static_cast<int>(raw);
+    const std::string profile = profile_from_devices_path(path);
     pm::lan::Peer peer;
     if (action == "pair.revoke") {
         if (!store.revoke(id, err, expected) || !store.find(id, peer, err))
@@ -2722,6 +2957,8 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
     }
     const std::string kind = edit.value("kind", std::string{});
     bool ok = false;
+    if (!store.find(id, peer, err))
+        return false;
     if (kind == "grant") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
@@ -2736,6 +2973,8 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
             }
         }
         ok = store.set_grant(id, vfs, networks, peer, err, expected, {}, mounts_ptr);
+        if (ok)
+            ok = store.stamp_chat_networks(id, peer, err);
     } else if (kind == "caps") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
@@ -2750,13 +2989,162 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
             err = "folder access is off, read, or write";
             return false;
         }
-        ok = store.set_caps(id, vfs, edit.value("audio", std::string{"off"}),
-                            edit.value("video", std::string{"off"}), edit.value("chat", std::string{"off"}),
-                            edit.value("tools", std::string{"off"}), peer, err, expected, {}, {}, mounts_ptr);
+        auto level_of = [&](const char* key, std::string& out_level) {
+            if (!edit.contains(key)) {
+                out_level = "off";
+                return true;
+            }
+            if (!edit[key].is_string()) {
+                err = std::string(key) + " is not valid";
+                return false;
+            }
+            out_level = edit[key].get<std::string>();
+            return true;
+        };
+        std::string audio;
+        std::string video;
+        std::string chat;
+        std::string tools;
+        if (!level_of("audio", audio) || !level_of("video", video) || !level_of("chat", chat)
+            || !level_of("tools", tools))
+            return false;
+        ok = store.set_caps(id, vfs, audio, video, chat, tools, peer, err, expected, {}, {}, mounts_ptr);
+        if (ok && edit.contains("networks") && edit["networks"].is_array()) {
+            std::vector<std::string> networks;
+            for (const auto& row : edit["networks"]) {
+                if (row.is_string())
+                    networks.push_back(row.get<std::string>());
+            }
+            ok = store.set_grant(id, vfs, networks, peer, err, peer.allow_peer.revision, {}, mounts_ptr);
+            if (ok)
+                ok = store.stamp_chat_networks(id, peer, err);
+        }
+    } else if (kind == "share") {
+        if (edit.contains("preset") && !edit["preset"].is_string()) {
+            err = "share preset is not valid";
+            return false;
+        }
+        const std::string preset_id = edit.value("preset", std::string{});
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::chat::PresetStore preset_store(paths);
+        pm::node::chat::ChatSharing sharing(access_store, preset_store);
+        const auto changed = sharing.change_preset({
+            .peer_id = id,
+            .expected_revision = expected,
+            .preset_id = preset_id,
+            .guest_networks = share_cidrs(),
+            .now_unix = static_cast<std::int64_t>(std::time(nullptr)),
+        });
+        if (!changed.ok) {
+            err = changed.error.empty() ? "could not update share preset" : changed.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
+    } else if (kind == "save") {
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        if (edit.contains("capabilities") && edit["capabilities"].is_object()) {
+            for (auto it = edit["capabilities"].begin(); it != edit["capabilities"].end(); ++it) {
+                if (!it.value().is_string()) {
+                    err = it.key() + " is not valid";
+                    return false;
+                }
+                patch.replace_default_levels[it.key()] = it.value().get<std::string>();
+            }
+        }
+        if (mounts_ptr) {
+            std::string vfs_level = "off";
+            if (auto it = patch.replace_default_levels.find("vfs"); it != patch.replace_default_levels.end())
+                vfs_level = it->second;
+            else
+                vfs_level = pm::lan::vfs_grant_name(peer.allow_peer.vfs);
+            patch.replace_default_levels["vfs"] = "off";
+            if (vfs_level != "off") {
+                for (const auto& mount : *mounts_ptr) {
+                    patch.resource_edits.push_back(pm::node::ResourceRuleEdit{
+                        .capability = "vfs",
+                        .resource = pm::node::ResourceRef{"mount", mount},
+                        .level = vfs_level,
+                    });
+                }
+            }
+        }
+        if (edit.contains("networks") && edit["networks"].is_array()) {
+            std::vector<std::string> networks;
+            for (const auto& row : edit["networks"]) {
+                if (row.is_string())
+                    networks.push_back(row.get<std::string>());
+            }
+            patch.replace_networks = std::move(networks);
+        }
+        if (edit.contains("until")) {
+            if (!edit["until"].is_number_integer() && !edit["until"].is_number_unsigned()) {
+                err = "chat lifetime is not valid";
+                return false;
+            }
+            patch.lifetime = pm::node::LifetimeEdit{
+                .capability = "chat.turn",
+                .until = edit["until"].get<std::int64_t>(),
+                .idle_sec = edit.value("idle_sec", 0),
+            };
+        }
+        const auto saved = access_store.save_peer_access({
+            .peer_id = id,
+            .patch = std::move(patch),
+        });
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update that device" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
+    } else if (kind == "lifetime") {
+        if (edit.contains("until") && !edit["until"].is_number_integer() && !edit["until"].is_number_unsigned()) {
+            err = "chat lifetime is not valid";
+            return false;
+        }
+        const auto until = edit.value("until", std::int64_t{0});
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.lifetime = pm::node::LifetimeEdit{
+            .capability = "chat.turn",
+            .until = until,
+            .idle_sec = edit.value("idle_sec", 0),
+        };
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update chat lifetime" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else if (kind == "search") {
-        ok = store.set_search(id, edit.value("search", std::string{}), peer, err, expected);
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.replace_default_levels["search"] = edit.value("search", std::string{});
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update library search" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else if (kind == "wake") {
-        ok = store.set_wake(id, edit.value("wake", std::string{}), peer, err, expected);
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.replace_default_levels["host.wake"] = edit.value("wake", std::string{});
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update wake" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else {
         err = "unknown pair edit";
         return false;
@@ -2772,30 +3160,12 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
 bool read_installation_identity(const fs::path& file, std::string& id, std::string& fingerprint,
                                 std::string& created, std::string& err)
 {
-    id.clear();
-    fingerprint.clear();
-    created.clear();
-    err.clear();
-    std::error_code ec;
-    if (!fs::exists(file, ec))
-        return true;
-    std::string text;
-    if (!read_text_file(file, text)) {
-        err = "could not read identity.json";
+    pm::node::InstallationIdentity ident;
+    if (!pm::node::read_identity_file(file, ident, err))
         return false;
-    }
-    const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
-    int version = 0;
-    if (parsed.is_object() && parsed.contains("v") && parsed["v"].is_number_integer())
-        version = parsed["v"].get<int>();
-    if (!parsed.is_object() || version != 1) {
-        err = "identity.json is version " + std::to_string(version)
-              + "; only version 1 is supported. Delete it and pair the devices again";
-        return false;
-    }
-    id = parsed.value("id", std::string{});
-    fingerprint = parsed.value("fingerprint", std::string{});
-    created = parsed.value("created", std::string{});
+    id = std::move(ident.id);
+    fingerprint = std::move(ident.fingerprint);
+    created = std::move(ident.created);
     return true;
 }
 
@@ -3065,17 +3435,6 @@ bool rename_paired_device(const std::string& id, const std::string& name, std::s
     return true;
 }
 
-bool set_paired_device_grant(const std::string& id, const std::string& vfs, bool audio, bool video,
-                             bool chat, bool tools, std::string& err)
-{
-    // Must be std::string: a const char* prefers the bool overload (pointer→bool
-    // outranks user-defined conversion to std::string) and recurses forever.
-    return set_paired_device_grant(id, vfs, std::string(audio ? "on" : "off"),
-                                   std::string(video ? "on" : "off"),
-                                   std::string(chat ? "on" : "off"),
-                                   std::string(tools ? "on" : "off"), err);
-}
-
 bool set_paired_device_grant(const std::string& id, const std::string& vfs, const std::string& audio,
                              const std::string& video, const std::string& chat,
                              const std::string& tools, std::string& err,
@@ -3176,6 +3535,119 @@ bool set_paired_device_wake(const std::string& id, const std::string& level, std
     }
     logger::info(std::string("lan pair: wake ") + id + "=" + level);
     return true;
+}
+
+bool save_paired_device_access(const std::string& id, const std::string& edit_json, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const nlohmann::json body = nlohmann::json::parse(edit_json, nullptr, false);
+    if (!body.is_object()) {
+        err = "pair edit is not valid JSON";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    int expected = -1;
+    if (body.contains("expected_revision") && body["expected_revision"].is_number_integer()) {
+        expected = body["expected_revision"].get<int>();
+    } else {
+        pm::node::PeerAccessStore access_store(pm::node::ProfilePaths::for_profile(dir.parent_path()));
+        pm::node::PeerRecord peer;
+        if (!access_store.find_peer(id, peer, err) || peer.trust != pm::node::PeerTrust::Paired) {
+            err = "no paired device with that id";
+            return false;
+        }
+        expected = peer.allow_peer.revision;
+    }
+    nlohmann::json edit = body;
+    edit["action"] = "grant.set";
+    edit["kind"] = "save";
+    edit["id"] = id;
+    edit["expected"] = expected;
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "could not update that device";
+        return false;
+    }
+    logger::info(std::string("lan pair: save ") + id);
+    return true;
+}
+
+bool set_paired_device_networks(const std::string& id, const std::vector<std::string>& networks,
+                                std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "grant.set"},
+                              {"kind", "grant"},
+                              {"id", id},
+                              {"expected", peer.allow_peer.revision},
+                              {"vfs", pm::lan::peer_is_guest(peer) ? "off" : pm::lan::vfs_grant_name(peer.allow_peer.vfs)},
+                              {"networks", networks}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    return true;
+}
+
+bool set_paired_device_share_preset(const std::string& id, const std::string& preset_id, std::string& err)
+{
+    if (!device_id_ok(id)) {
+        err = "device id is empty or not usable";
+        return false;
+    }
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return false;
+    const fs::path path = dir / "devices.json";
+    pm::lan::PairStore store(path, static_cast<std::size_t>(k_max_devices));
+    pm::lan::Peer peer;
+    if (!store.find(id, peer, err) || peer.trust != pm::lan::Trust::Paired) {
+        err = "no paired device with that id";
+        return false;
+    }
+    const nlohmann::json edit{{"action", "grant.set"},
+                              {"kind", "share"},
+                              {"id", id},
+                              {"expected", peer.allow_peer.revision},
+                              {"preset", preset_id}};
+    std::string reply;
+    if (!submit_pair_edit(media::path::path_to_utf8(path), edit.dump(), reply, err)) {
+        if (err.empty())
+            err = "no paired device with that id";
+        return false;
+    }
+    return true;
+}
+
+std::string lan_share_presets_json()
+{
+    std::string err;
+    const fs::path dir = config_lan_dir(err);
+    if (dir.empty())
+        return pm::node::share_presets_json(profile_dir());
+    return pm::node::share_presets_json(media::path::path_to_utf8(dir.parent_path()));
 }
 
 } // namespace media_cli::lan

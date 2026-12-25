@@ -6,21 +6,70 @@
 #include "json/json_utils.hpp"
 #include "logging/logger.h"
 #include "string/string_utils.hpp"
+#include "core/app_exe_directory.hpp"
 #include "core/settings_runtime.hpp"
+#include "fs/path_sanitizer.hpp"
 #include "lan/pair_store.hpp"
 #include "pm/node/peer_book.hpp"
 #include "pm/node/peer_book_defaults.hpp"
+#include "pm/node/phone_guest.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 namespace media_cli {
 namespace node_detail {
+
+bool guest_shell_ready(const std::filesystem::path& dir, std::error_code& ec)
+{
+    return std::filesystem::is_regular_file(dir / "index.html", ec)
+           && std::filesystem::is_regular_file(dir / "pair.html", ec);
+}
+
+void add_guest_roots(std::vector<std::filesystem::path>& sources, std::filesystem::path root)
+{
+    for (int i = 0; i < 6 && !root.empty(); ++i) {
+        sources.push_back(root / "dist-guest");
+        sources.push_back(root / "guest-chat");
+        sources.push_back(root / "apps" / "chat-next" / "dist-guest");
+        const auto parent = root.parent_path();
+        if (parent == root)
+            break;
+        root = parent;
+    }
+}
+
+void ensure_guest_chat()
+{
+    const auto profile = media::settings::get_config_dir();
+    std::error_code ec;
+    std::vector<std::filesystem::path> sources;
+    if (const char* env = std::getenv("TANIT_GUEST_CHAT_DIR"); env && env[0])
+        sources.emplace_back(env);
+    add_guest_roots(sources, media::app::exe_parent_directory());
+    add_guest_roots(sources, std::filesystem::current_path(ec));
+    for (const auto& src : sources) {
+        if (!guest_shell_ready(src, ec))
+            continue;
+        pm::node::phone_guest_bind_dir(src);
+        logger::info("lan guest chat: ready");
+        return;
+    }
+    const auto fallback = profile / "lan" / "guest-chat";
+    pm::node::phone_guest_bind_dir(fallback);
+    if (guest_shell_ready(fallback, ec))
+        return;
+    logger::warn("lan guest chat: dist-guest is missing");
+}
 
 void register_lan_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                          const pm::server::ServerFeatures& features)
 {
     pm::node::install_desktop_peer_book_defaults();
+    ensure_guest_chat();
+    pm::node::register_phone_guest_routes(svr);
     auto lan_off = [](httplib::Response& res) {
         res.status = 404;
         res.set_content(route_error("LAN discovery is off; restart with --lan").dump(),

@@ -9,6 +9,9 @@
 #include "pm/node/phone_agent.hpp"
 #include "pm/node/phone_guest.hpp"
 #include "pm/node/phone_share_presets.hpp"
+#include "pm/node/guest_policy.hpp"
+#include "pm/node/preset_sharing.hpp"
+#include "pm/node/profile_paths.hpp"
 #include "pm/node/node.hpp"
 
 #include "lan/pair_store.hpp"
@@ -23,6 +26,10 @@
 #include <vector>
 
 namespace pm::node {
+
+bool phone_lan_set_share_preset(const std::string& profile_dir, const std::string& id,
+                                const std::string& preset_id, std::string& json, std::string& err);
+
 namespace {
 
 std::vector<LocalNetwork> guest_networks()
@@ -92,12 +99,12 @@ bool peer_on_address(const pm::lan::Peer& peer, const std::string& address)
     return pm::lan::network_granted(peer.allow_peer, address);
 }
 
-nlohmann::json guest_client_row(const pm::lan::Peer& peer)
+nlohmann::json guest_client_row(const pm::lan::Peer& peer, const std::string& profile_dir)
 {
     const std::string chat = peer.allow_peer.chat.empty() ? "off" : peer.allow_peer.chat;
     const bool chat_on = chat == "on" || chat == "use";
     const bool tools_on = peer.allow_peer.tools == "on" || peer.allow_peer.tools == "use";
-    const auto preset = share_preset_for_peer(phone_host_live_profile(), peer.id, pm::lan::peer_is_guest(peer),
+    const auto preset = share_preset_for_peer(profile_dir, peer.id, pm::lan::peer_is_guest(peer),
                                               chat_on, tools_on);
     return {
         {"id", peer.id},
@@ -119,20 +126,21 @@ void load_paired_peers(const std::string& profile_dir, std::vector<pm::lan::Peer
     });
 }
 
-nlohmann::json guest_clients_for(const std::vector<pm::lan::Peer>& peers, const std::string& address)
+nlohmann::json guest_clients_for(const std::vector<pm::lan::Peer>& peers, const std::string& address,
+                                 const std::string& profile_dir)
 {
     nlohmann::json rows = nlohmann::json::array();
     for (const auto& peer : peers) {
         if (!pm::lan::peer_is_guest(peer))
             continue;
         if (peer_on_address(peer, address))
-            rows.push_back(guest_client_row(peer));
+            rows.push_back(guest_client_row(peer, profile_dir));
     }
     return rows;
 }
 
 nlohmann::json guest_clients_waiting(const std::vector<pm::lan::Peer>& peers,
-                                     const std::vector<LocalNetwork>& nets)
+                                     const std::vector<LocalNetwork>& nets, const std::string& profile_dir)
 {
     nlohmann::json rows = nlohmann::json::array();
     for (const auto& peer : peers) {
@@ -146,13 +154,14 @@ nlohmann::json guest_clients_waiting(const std::vector<pm::lan::Peer>& peers,
             }
         }
         if (!placed)
-            rows.push_back(guest_client_row(peer));
+            rows.push_back(guest_client_row(peer, profile_dir));
     }
     return rows;
 }
 
 nlohmann::json guest_url_rows(const std::vector<LocalNetwork>& nets, int port, const std::string& pin,
-                              const std::string& secret, const std::vector<pm::lan::Peer>& peers)
+                              const std::string& secret, const std::vector<pm::lan::Peer>& peers,
+                              const std::string& profile_dir)
 {
     nlohmann::json rows = nlohmann::json::array();
     if (secret.empty() || pin.size() != 64 || port <= 0)
@@ -164,7 +173,7 @@ nlohmann::json guest_url_rows(const std::vector<LocalNetwork>& nets, int port, c
             {"address", net.address},
             {"kind", net.kind},
             {"url", guest_pair_url(net.address, port, pin, secret)},
-            {"clients", guest_clients_for(peers, net.address)},
+            {"clients", guest_clients_for(peers, net.address, profile_dir)},
         });
     }
     return rows;
@@ -187,6 +196,19 @@ void phone_chat_bind_listener(PeerListenerHost& host, const std::string& profile
         return out;
     };
     host.guest_allows = [](const httplib::Request& req) { return phone_guest_chat_route(req); };
+    host.guest_paired = [profile_dir](const std::string& peer_id) {
+        pm::lan::Peer peer;
+        std::string err;
+        pm::lan::PairStore store(phone_host_pair_file(profile_dir));
+        if (!store.find(peer_id, peer, err) || !pm::lan::peer_is_guest(peer))
+            return;
+        if (peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use")
+            return;
+        std::string json;
+        if (!phone_lan_set_share_preset(profile_dir, peer_id,
+                                        chat::default_guest_policy().default_preset_id, json, err))
+            phone_host_note(true, "[phone-chat] guest default " + err);
+    };
     host.mount = [](httplib::Server& server,
                     const std::function<bool(const httplib::Request&, httplib::Response&, pm::lan::Peer&)>& admit) {
         register_phone_agent_routes(server, admit, phone_host_note);
@@ -202,65 +224,88 @@ bool phone_lan_set_chat(const std::string& profile_dir, const std::string& id, c
         err = "no profile";
         return false;
     }
-    std::lock_guard<std::mutex> hold(phone_host_folder_mu());
     pm::lan::Peer peer;
-    pm::lan::PairStore store(phone_host_pair_file(profile_dir));
-    if (!store.find(id, peer, err))
-        return false;
-    const bool was_on = peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use";
-    // A preset edit may reapply an existing grant. Only an off-to-on transition
-    // starts a new session or supplies a guest's initial networks.
-    const bool enabling = !was_on && (chat == "on" || chat == "use");
-    const bool guest = pm::lan::peer_is_guest(peer);
-    // A guest Chat switch is the owner's allow. Pairing still grants nothing.
-    // Turning Chat on with no network yet also grants the addresses this phone
-    // is sharing, so the browser is not left on ENETWORK after Chat is on.
-    if (enabling && guest && peer.allow_peer.networks.empty()) {
-        std::vector<std::string> cidrs;
-        for (const auto& net : phone_host_local_networks()) {
-            if (net.kind == "mobile" || net.cidr.empty())
-                continue;
-            if (std::find(cidrs.begin(), cidrs.end(), net.cidr) == cidrs.end())
-                cidrs.push_back(net.cidr);
+    {
+        std::lock_guard<std::mutex> hold(phone_host_folder_mu());
+        pm::lan::PairStore store(phone_host_pair_file(profile_dir));
+        if (!store.find(id, peer, err))
+            return false;
+        const bool was_on = peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use";
+        // A preset edit may reapply an existing grant. Only an off-to-on transition
+        // starts a new session or supplies a guest's initial networks.
+        const bool enabling = !was_on && (chat == "on" || chat == "use");
+        const bool guest = pm::lan::peer_is_guest(peer);
+        const auto& guest_policy = chat::default_guest_policy();
+
+        GrantPatch patch;
+        patch.expected_revision = peer.allow_peer.revision;
+        patch.replace_default_levels["chat.turn"] = chat.empty() ? "off" : chat;
+        patch.replace_default_levels["tools.call"] = tools.empty() ? "off" : tools;
+
+        // A new guest pair turns Chat on with Basic. Turning Chat on with no
+        // network yet also grants the addresses this phone is sharing, so the
+        // browser is not left on ENETWORK after Chat is on.
+        if (enabling && guest && peer.allow_peer.networks.empty()) {
+            std::vector<std::string> cidrs;
+            for (const auto& net : phone_host_local_networks()) {
+                if (net.kind == "mobile" || net.cidr.empty())
+                    continue;
+                if (std::find(cidrs.begin(), cidrs.end(), net.cidr) == cidrs.end())
+                    cidrs.push_back(net.cidr);
+            }
+            if (cidrs.empty()) {
+                err = "this phone is not on a network";
+                return false;
+            }
+            patch.replace_networks = std::move(cidrs);
+        } else if (!peer.allow_peer.networks.empty()) {
+            patch.replace_networks = peer.allow_peer.networks;
         }
-        if (cidrs.empty()) {
-            err = "this phone is not on a network";
+
+        if (until >= 0) {
+            patch.lifetime = LifetimeEdit{
+                .capability = "chat.turn",
+                .until = until,
+                .idle_sec = idle_sec,
+            };
+        } else if (enabling && guest) {
+            const auto now = static_cast<std::int64_t>(std::time(nullptr));
+            patch.lifetime = LifetimeEdit{
+                .capability = "chat.turn",
+                .until = now + guest_policy.default_lifetime_sec,
+                .idle_sec = idle_sec > 0 ? idle_sec : 0,
+            };
+        }
+
+        PeerAccessStore access_store(ProfilePaths::for_profile(profile_dir));
+        const auto saved = access_store.save_peer_access({
+            .peer_id = id,
+            .patch = std::move(patch),
+        });
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update chat grant" : saved.error;
             return false;
         }
-        if (!store.set_access(id, peer.allow_peer.vfs, cidrs, peer.allow_peer.audio, peer.allow_peer.video,
-                              peer.allow_peer.search, peer, err))
+        if (!store.find(id, peer, err))
             return false;
+        // Resume only when the owner turns Chat on. Re-applying a live grant
+        // leaves a paused share paused.
+        if ((chat == "on" || chat == "use") && !was_on && phone_agent_paused(profile_dir)) {
+            if (!phone_agent_set_paused(profile_dir, false, err))
+                return false;
+        }
+        if (chat == "off" || chat.empty()) {
+            if (!share_preset_assign(profile_dir, id, "", err))
+                return false;
+        } else if (pm::lan::peer_is_guest(peer) && share_preset_assigned(profile_dir, id).empty()) {
+            const std::string chosen_preset = guest_policy.default_preset_for(tools == "on" || tools == "use");
+            if (!share_preset_assign(profile_dir, id, chosen_preset, err))
+                return false;
+        }
+        phone_host_note(false, "[phone-chat] grant peer=" + peer.id + " chat=" + peer.allow_peer.chat
+                                   + " tools=" + peer.allow_peer.tools);
     }
-    if (!store.set_caps(id, peer.allow_peer.vfs, peer.allow_peer.audio, peer.allow_peer.video, chat, tools, peer,
-                        err))
-        return false;
-    if (!store.stamp_chat_networks(id, peer, err))
-        return false;
-    if (until >= 0 && !store.set_chat_lifetime(id, until, idle_sec, peer, err))
-        return false;
-    // Resume only when the owner turns Chat on. Re-applying a live grant
-    // leaves a paused share paused.
-    if ((chat == "on" || chat == "use") && !was_on && phone_agent_paused(profile_dir)) {
-        if (!phone_agent_set_paused(profile_dir, false, err))
-            return false;
-    }
-    // A browser guest defaults to one hour the first time Chat is turned on.
-    // until < 0 means the caller left lifetime alone. Forever is until == 0.
-    if (enabling && guest && until < 0) {
-        const auto now = static_cast<std::int64_t>(std::time(nullptr));
-        if (!store.set_chat_lifetime(id, now + 3600, idle_sec > 0 ? idle_sec : 0, peer, err))
-            return false;
-    }
-    if (chat == "off" || chat.empty()) {
-        if (!share_preset_assign(profile_dir, id, "", err))
-            return false;
-    } else if (pm::lan::peer_is_guest(peer) && share_preset_assigned(profile_dir, id).empty()) {
-        if (!share_preset_assign(profile_dir, id, (tools == "on" || tools == "use") ? "full" : "basic", err))
-            return false;
-    }
-    phone_host_note(false, "[phone-chat] grant peer=" + peer.id + " chat=" + peer.allow_peer.chat
-                               + " tools=" + peer.allow_peer.tools);
-    json = phone_host_peer_json(peer).dump();
+    json = phone_host_peer_json(peer, profile_dir).dump();
     return true;
 }
 
@@ -356,30 +401,47 @@ bool phone_lan_set_share_preset(const std::string& profile_dir, const std::strin
         err = "no profile";
         return false;
     }
-    if (preset_id.empty() || preset_id == "off") {
-        if (!phone_lan_set_chat(profile_dir, id, "off", "off", -1, 0, json, err))
+    pm::lan::Peer peer;
+    {
+        std::lock_guard<std::mutex> hold(phone_host_folder_mu());
+        pm::lan::PairStore store(phone_host_pair_file(profile_dir));
+        if (!store.find(id, peer, err))
             return false;
-        return share_preset_assign(profile_dir, id, "", err);
-    }
-    std::vector<SharePreset> presets;
-    if (!share_presets_load(profile_dir, presets, err))
-        return false;
-    const SharePreset* chosen = nullptr;
-    for (const auto& preset : presets) {
-        if (preset.id == preset_id) {
-            chosen = &preset;
-            break;
+        const bool was_on = peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use";
+        std::vector<std::string> cidrs;
+        for (const auto& net : phone_host_local_networks()) {
+            if (net.kind == "mobile" || net.cidr.empty())
+                continue;
+            if (std::find(cidrs.begin(), cidrs.end(), net.cidr) == cidrs.end())
+                cidrs.push_back(net.cidr);
         }
+        const auto paths = ProfilePaths::for_profile(profile_dir);
+        PeerAccessStore access_store(paths);
+        chat::PresetStore preset_store(paths);
+        chat::ChatSharing sharing(access_store, preset_store);
+        const auto changed = sharing.change_preset({
+            .peer_id = id,
+            .expected_revision = peer.allow_peer.revision,
+            .preset_id = preset_id,
+            .guest_networks = std::move(cidrs),
+            .now_unix = static_cast<std::int64_t>(std::time(nullptr)),
+        });
+        if (!changed.ok) {
+            err = changed.error.empty() ? "could not update share preset" : changed.error;
+            return false;
+        }
+        if (!store.find(id, peer, err))
+            return false;
+        const bool now_on = peer.allow_peer.chat == "on" || peer.allow_peer.chat == "use";
+        if (now_on && !was_on && phone_agent_paused(profile_dir)) {
+            if (!phone_agent_set_paused(profile_dir, false, err))
+                return false;
+        }
+        phone_host_note(false, "[phone-chat] preset peer=" + peer.id + " preset=" + changed.assigned_preset
+                                   + " chat=" + peer.allow_peer.chat + " tools=" + peer.allow_peer.tools);
     }
-    if (!chosen) {
-        err = "that share preset is not on this phone";
-        return false;
-    }
-    const char* chat = chosen->chat ? "on" : "off";
-    const char* tools = (chosen->path_tools || chosen->mcp) ? "on" : "off";
-    if (!share_preset_assign(profile_dir, id, chosen->id, err))
-        return false;
-    return phone_lan_set_chat(profile_dir, id, chat, tools, -1, 0, json, err);
+    json = phone_host_peer_json(peer, profile_dir).dump();
+    return true;
 }
 
 std::string phone_chat_share_json(const std::string& profile_dir)
@@ -429,7 +491,7 @@ std::string phone_lan_open_guest_share(const std::string& profile_dir, const std
     const std::vector<LocalNetwork> nets = guest_networks();
     std::vector<pm::lan::Peer> peers;
     load_paired_peers(profile_dir, peers);
-    const nlohmann::json guests = guest_url_rows(nets, port, pin, window.secret, peers);
+    const nlohmann::json guests = guest_url_rows(nets, port, pin, window.secret, peers, profile_dir);
     if (guests.empty()) {
         phone_host_close_guest_window(window.ticket);
         return nlohmann::json{{"ok", false}, {"error", "could not list chat addresses"}}.dump();
@@ -439,7 +501,7 @@ std::string phone_lan_open_guest_share(const std::string& profile_dir, const std
         {"ticket", window.ticket},
         {"port", port},
         {"guests", guests},
-        {"waiting", guest_clients_waiting(peers, nets)},
+        {"waiting", guest_clients_waiting(peers, nets, profile_dir)},
     }.dump();
 }
 
@@ -448,6 +510,7 @@ std::string phone_lan_guest_clients(const std::string& profile_dir)
     if (!phone_host_profile_ok(profile_dir))
         return nlohmann::json{{"ok", false}, {"error", "no profile"}}.dump();
     phone_host_bind_profile_if_empty(profile_dir);
+    const bool window = phone_host_touch_guest_window(profile_dir);
     const std::vector<LocalNetwork> nets = guest_networks();
     std::vector<pm::lan::Peer> peers;
     load_paired_peers(profile_dir, peers);
@@ -457,13 +520,14 @@ std::string phone_lan_guest_clients(const std::string& profile_dir)
             continue;
         guests.push_back({
             {"address", net.address},
-            {"clients", guest_clients_for(peers, net.address)},
+            {"clients", guest_clients_for(peers, net.address, profile_dir)},
         });
     }
     return nlohmann::json{
         {"ok", true},
+        {"window", window},
         {"guests", guests},
-        {"waiting", guest_clients_waiting(peers, nets)},
+        {"waiting", guest_clients_waiting(peers, nets, profile_dir)},
     }.dump();
 }
 

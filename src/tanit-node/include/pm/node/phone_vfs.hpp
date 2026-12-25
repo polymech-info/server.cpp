@@ -9,10 +9,42 @@
 // process is an offline peer. This is not a second daemon. Chat grants and
 // the guest browser ticket are pm/node/phone_chat.hpp.
 
+#include "lan/pair_store.hpp"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace pm::node {
+
+/// Profile and peer for one owner edit. Paths stay on this Android host type.
+struct PhonePeerTarget {
+    std::string profile_dir;
+    std::string peer_id;
+};
+
+/// Folder grant plus the networks that may use it.
+struct PeerGrantOptions {
+    pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
+    std::vector<std::string> networks;
+};
+
+/// Folder grant plus microphone, camera, and library search.
+struct PeerAccessOptions {
+    PeerGrantOptions grant;
+    std::string audio = "off";
+    std::string video = "off";
+    std::string search = "off";
+};
+
+/// Outcome of one grant or access write. `json` is the peer row on success.
+struct PeerUpdateResult {
+    bool ok = false;
+    std::string json;
+    std::string err;
+
+    explicit operator bool() const noexcept { return ok; }
+};
 
 struct PhoneVfsInfo {
     bool listening = false;
@@ -46,17 +78,25 @@ bool phone_lan_ensure_peer(const std::string& profile_dir, const std::string& ke
                            const std::string& name, const std::string& tls_fp, std::string& json,
                            std::string& err);
 
-/// The owner's edit. @p vfs is `off`, `read`, or `write`. @p networks_json is
-/// a JSON array of `a.b.c.d/n`. @p json is the row after the edit.
-bool phone_lan_set_grant(const std::string& profile_dir, const std::string& id, const std::string& vfs,
-                         const std::string& networks_json, std::string& json, std::string& err);
+/// The owner's edit. Grant-only writes keep audio, video, search, chat, and tools.
+[[nodiscard]] PeerUpdateResult phone_lan_set_grant(const PhonePeerTarget& target,
+                                                   const PeerGrantOptions& options);
 
 /// Folder access plus microphone, video, and library search.
 /// `audio` and `video` are `off`, `ask`, or `on`. `search` is `off`, `metadata`, `content`, or `ask`.
-bool phone_lan_set_access(const std::string& profile_dir, const std::string& id, const std::string& vfs,
-                          const std::string& networks_json, const std::string& audio,
-                          const std::string& video, const std::string& search, std::string& json,
-                          std::string& err);
+[[nodiscard]] PeerUpdateResult phone_lan_set_access(const PhonePeerTarget& target,
+                                                    const PeerAccessOptions& options);
+
+/// JNI text boundary. @p vfs is `off`, `read`, or `write`. @p networks_json is
+/// a JSON array of `a.b.c.d/n`. Validation order matches the previous string API.
+[[nodiscard]] PeerUpdateResult phone_lan_set_grant(const std::string& profile_dir, const std::string& id,
+                                                   const std::string& vfs, const std::string& networks_json);
+
+/// JNI text boundary for the full access write.
+[[nodiscard]] PeerUpdateResult phone_lan_set_access(const std::string& profile_dir, const std::string& id,
+                                                    const std::string& vfs, const std::string& networks_json,
+                                                    const std::string& audio, const std::string& video,
+                                                    const std::string& search);
 
 /// True when @p path is a real directory that may be published. The Tanit
 /// profile and folders inside it may. A parent of the profile may not.

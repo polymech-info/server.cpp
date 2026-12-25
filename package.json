@@ -6,7 +6,7 @@
   "description": "Tanit node library. Desktop and phone hosts compile the platform files.",
   "scripts": {
     "configure": "node ../../scripts/cmake.mjs --preset dev",
-    "build:cpp": "npm run configure && node ../../scripts/cmake.mjs --build --preset dev --target pm-server",
+    "build:cpp": "npm run configure && node ../../scripts/cmake.mjs --build --preset dev --target pm-server pm-server-policy-test",
     "test": "node tests/run.mjs"
   }
 }

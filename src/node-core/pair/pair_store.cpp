@@ -1,8 +1,10 @@
 #include "lan/pair_store.hpp"
+#include "pm/node/guest_policy.hpp"
 
 #include "pm/node/sessions.hpp"
 
 #include "commands/batch_queue.hpp"
+#include "fs/atomic_write.hpp"
 #include "string/string_utils.hpp"
 
 #include <nlohmann/json.hpp>
@@ -619,79 +621,30 @@ bool write_doc(const std::filesystem::path& file, std::string_view identity,
         });
     }
     std::error_code ec;
-    if (!file.parent_path().empty())
-        std::filesystem::create_directories(file.parent_path(), ec);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";
     std::filesystem::path bak = file;
     bak += ".bak";
     const std::string body =
         nlohmann::json{{"version", 4}, {"identity", std::string(identity)}, {"devices", std::move(devices)}}
             .dump(2);
-#if defined(_WIN32)
-    FILE* fp = _wfopen(tmp.c_str(), L"wb");
-#else
-    FILE* fp = std::fopen(tmp.string().c_str(), "wb");
-#endif
-    if (!fp) {
-        err = "could not write the pair file";
-        return false;
-    }
-    bool wrote = std::fwrite(body.data(), 1, body.size(), fp) == body.size();
-    if (wrote && std::fflush(fp) != 0)
-        wrote = false;
-#if defined(_WIN32)
-    if (wrote && _commit(_fileno(fp)) != 0)
-        wrote = false;
-#else
-    if (wrote && fsync(fileno(fp)) != 0)
-        wrote = false;
-#endif
-    std::fclose(fp);
-    if (!wrote) {
-        std::filesystem::remove(tmp, ec);
-        err = "could not write the pair file";
-        return false;
-    }
     if (backup && std::filesystem::exists(file, ec)) {
 #if defined(_WIN32)
         if (!CopyFileW(file.c_str(), bak.c_str(), FALSE)) {
-            std::filesystem::remove(tmp, ec);
             err = "could not back up the pair file";
             return false;
         }
 #else
         std::filesystem::copy_file(file, bak, std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
-            std::filesystem::remove(tmp, ec);
             err = "could not back up the pair file";
             return false;
         }
 #endif
     }
-#if defined(_WIN32)
-    // Replace a file a listener may still have open.
-    bool replaced = false;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            replaced = true;
-            break;
-        }
-        ::Sleep(10);
-    }
-    if (!replaced) {
-        std::filesystem::remove(tmp, ec);
-        err = "could not replace the pair file";
+    if (!media::fs::atomic_write(file, body, err)) {
+        if (err.empty())
+            err = "could not write the pair file";
         return false;
     }
-#else
-    std::filesystem::rename(tmp, file, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "could not replace the pair file";
-        return false;
-    }
-#endif
     publish_cache(file, identity, rows, sha256_hex(body));
     return true;
 }
@@ -1008,7 +961,7 @@ bool peer_id_valid(std::string_view id) noexcept
 
 bool guest_peer_id(std::string_view id) noexcept
 {
-    if (id.size() < 5 || id.size() > 64 || id.rfind("web-", 0) != 0)
+    if (!pm::node::chat::default_guest_policy().is_guest_id(id))
         return false;
     return peer_id_valid(id);
 }
@@ -2016,7 +1969,10 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
             return false;
         const std::string now = media::utc_now_iso8601();
         if (Peer* row = row_of(rows, id)) {
-            grant_clear(row->allow_peer);
+            // A guest re-pair keeps Chat, preset networks, and lifetime.
+            // Native pairing still starts from every grant off.
+            if (!guest || !peer_is_guest(*row))
+                grant_clear(row->allow_peer);
             row->trust = Trust::Paired;
             row->token_sha256 = hash;
             const std::string label = media::strutil::clip_text(name, 80);
@@ -2024,7 +1980,8 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
                 row->name = label;
             row->last_seen = now;
             row->guest = guest;
-            row->token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + 3600 : 0;
+            const auto guest_ttl = pm::node::chat::default_guest_policy().default_lifetime_sec;
+            row->token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + guest_ttl : 0;
             // A new pairing replaces the previous dial row. Missing fields do not
             // keep the credentials from the pairing this one replaces.
             if (pin_hex(tls_fp))
@@ -2062,7 +2019,8 @@ bool PairStore::confirm_pair(std::string_view id, std::string_view name, std::st
             peer.created = now;
             peer.last_seen = now;
             peer.guest = guest;
-            peer.token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + 3600 : 0;
+            const auto guest_ttl = pm::node::chat::default_guest_policy().default_lifetime_sec;
+            peer.token_until = guest ? static_cast<std::int64_t>(std::time(nullptr)) + guest_ttl : 0;
             if (pin_hex(tls_fp))
                 peer.tls_fp = std::string(tls_fp);
             if (dial) {
@@ -2938,7 +2896,7 @@ bool PairStore::stamp_chat_networks(std::string_view id, Peer& out, std::string&
 }
 
 bool PairStore::set_chat_lifetime(std::string_view id, std::int64_t until, int idle_sec, Peer& out,
-                                  std::string& err) const
+                                  std::string& err, int expected) const
 {
     if (until < 0 || idle_sec < 0) {
         err = "chat lifetime is not valid";
@@ -2956,6 +2914,8 @@ bool PairStore::set_chat_lifetime(std::string_view id, std::int64_t until, int i
         err = "this device is not paired";
         return false;
     }
+    if (!expected_holds(row->allow_peer.revision, expected, err))
+        return false;
     Grant& grant = row->allow_peer;
     auto found = grant.capability_extra.find(k_cap_chat_turn);
     if (found == grant.capability_extra.end() || !found->second.is_object()

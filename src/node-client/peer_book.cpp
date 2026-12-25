@@ -1,5 +1,6 @@
 #include "pm/node/peer_book.hpp"
 
+#include "fs/atomic_write.hpp"
 #include "lan/pair_store.hpp"
 
 #include <nlohmann/json.hpp>
@@ -215,26 +216,9 @@ bool read_dial_doc(const std::filesystem::path& file, nlohmann::json& doc, std::
 
 bool write_doc(const std::filesystem::path& file, const nlohmann::json& doc, std::string& err)
 {
-    std::error_code ec;
-    std::filesystem::create_directories(file.parent_path(), ec);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
+    if (!media::fs::atomic_write_json(file, doc, err)) {
+        if (err.empty())
             err = "could not store the phone";
-            return false;
-        }
-        out << doc.dump(2);
-        if (!out) {
-            err = "could not store the phone";
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, file, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "could not store the phone";
         return false;
     }
     return true;
@@ -621,20 +605,8 @@ void PeerBook::forget_revoked_device(std::string_view id)
     }
     if (!changed)
         return;
-    std::error_code ec;
-    std::filesystem::path tmp = cache;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            return;
-        out << doc.dump();
-        if (!out)
-            return;
-    }
-    std::filesystem::rename(tmp, cache, ec);
-    if (ec)
-        std::filesystem::remove(tmp, ec);
+    std::string write_err;
+    (void)media::fs::atomic_write(cache, doc.dump(), write_err);
 }
 
 bool PeerBook::forget_peer(std::string_view authority, std::string& err)

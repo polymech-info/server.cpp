@@ -37,6 +37,11 @@ bool Service::open_pairing(const std::vector<std::string>&, int, PairingTicket&,
     err = k_unsupported;
     return false;
 }
+bool Service::open_guest_pairing(int, PairingTicket&, std::string& err, const std::string&)
+{
+    err = k_unsupported;
+    return false;
+}
 std::string Service::reveal_qr(const PairingTicket&, bool) { return {}; }
 
 PairError Service::complete_pairing(const std::string&, const std::string&, const std::string&,
@@ -83,6 +88,25 @@ bool list_paired_device_infos(std::vector<DeviceInfo>&, std::string& err)
     err = k_unsupported;
     return false;
 }
+bool list_lan_networks(std::vector<LanNetwork>&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool set_paired_device_networks(const std::string&, const std::vector<std::string>&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool set_paired_device_share_preset(const std::string&, const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+std::string lan_share_presets_json()
+{
+    return "{\"ok\":false,\"presets\":[]}";
+}
 bool revoke_paired_device(const std::string&, std::string& err)
 {
     err = k_unsupported;
@@ -99,12 +123,6 @@ bool repair_paired_device(const std::string&, std::string& err)
     return false;
 }
 bool rename_paired_device(const std::string&, const std::string&, std::string& err)
-{
-    err = k_unsupported;
-    return false;
-}
-bool set_paired_device_grant(const std::string&, const std::string&, bool, bool, bool, bool,
-                             std::string& err)
 {
     err = k_unsupported;
     return false;
@@ -127,6 +145,11 @@ bool set_paired_device_search(const std::string&, const std::string&, std::strin
     return false;
 }
 bool set_paired_device_wake(const std::string&, const std::string&, std::string& err)
+{
+    err = k_unsupported;
+    return false;
+}
+bool save_paired_device_access(const std::string&, const std::string&, std::string& err)
 {
     err = k_unsupported;
     return false;

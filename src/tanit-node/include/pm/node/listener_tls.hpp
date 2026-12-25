@@ -31,15 +31,36 @@ void phone_tls_use_port(PhoneTls* tls, int port);
 
 void phone_tls_close(PhoneTls* tls);
 
-/// GET @p path on `https://ipv4:port`. The certificate pin is checked before
-/// the bearer is written. A mismatch leaves @p http at 0 and sends nothing.
-[[nodiscard]] bool phone_tls_get(const std::string& base, const std::string& path, const std::string& pin,
-                                 const std::string& bearer, long& http, std::string& body, std::string& err);
+/// One pinned HTTPS call to a phone listener.
+struct PhoneTlsRequest {
+    std::string base;
+    std::string path;
+    std::string pin;
+    std::string bearer;
+    std::string method = "GET";
+    std::string payload;
+};
 
-/// POST @p payload as `application/json`. The pin is checked before the body
-/// or the bearer is written.
-[[nodiscard]] bool phone_tls_post(const std::string& base, const std::string& path, const std::string& pin,
-                                  const std::string& bearer, const std::string& payload, long& http,
-                                  std::string& body, std::string& err);
+/// Transport and HTTP outcome together. `ok` is true only for a complete 2xx.
+/// A finished HTTP error still fills `http` and `body`. A transport failure
+/// leaves `http` at 0. A truncated 2xx fails.
+struct PhoneTlsResult {
+    bool ok = false;
+    long http = 0;
+    std::string body;
+    std::string err;
+
+    explicit operator bool() const noexcept { return ok; }
+};
+
+/// GET, POST, or another method named on @p request. The pin is checked
+/// before the bearer or the body is written.
+[[nodiscard]] PhoneTlsResult phone_tls_http(const PhoneTlsRequest& request);
+
+/// GET @p request.path on `https://ipv4:port`. Method and payload are ignored.
+[[nodiscard]] PhoneTlsResult phone_tls_get(const PhoneTlsRequest& request);
+
+/// POST @p request.payload as `application/json`.
+[[nodiscard]] PhoneTlsResult phone_tls_post(const PhoneTlsRequest& request);
 
 } // namespace pm::node

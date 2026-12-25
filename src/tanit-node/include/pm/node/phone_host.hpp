@@ -20,7 +20,7 @@ namespace pm::node {
 [[nodiscard]] std::filesystem::path phone_host_pair_file(const std::string& profile_dir);
 [[nodiscard]] std::string phone_host_live_profile();
 void phone_host_bind_profile_if_empty(const std::string& profile_dir);
-[[nodiscard]] nlohmann::json phone_host_peer_json(const pm::lan::Peer& peer);
+[[nodiscard]] nlohmann::json phone_host_peer_json(const pm::lan::Peer& peer, const std::string& profile_dir);
 [[nodiscard]] std::vector<LocalNetwork> phone_host_local_networks();
 [[nodiscard]] std::vector<LocalNetwork> phone_host_ticket_networks();
 void phone_host_note(bool warn, const std::string& line);
@@ -32,7 +32,7 @@ struct PhoneHostGuestWindow {
     std::uint64_t ticket = 0;
     int port = 0;
     std::string pin;
-    /// One-time guest secret. Do not log it.
+    /// Guest secret for the open Share screen. Do not log it.
     std::string secret;
 };
 
@@ -45,6 +45,9 @@ bool phone_host_guest_window_live(const std::string& profile_dir, std::uint64_t 
                                   std::string& pin);
 
 void phone_host_close_guest_window(std::uint64_t ticket);
+
+/// Extends the open guest ticket. False when Share is no longer holding one.
+bool phone_host_touch_guest_window(const std::string& profile_dir);
 
 /// Binds the profile and mounts chat, guest pages, and live llm/tools features
 /// on the next listener start. The folder host calls this; JNI does not.
