@@ -12,6 +12,7 @@ function(pm_server_portable_sources out_var)
     "${_root}/src/grants/capability_registry.cpp"
     "${_root}/src/grants/evaluate_grant.cpp"
     "${_root}/src/grants/plan_grant_change.cpp"
+    "${_root}/src/peers/pair_file_lock.cpp"
     "${_root}/src/peers/peer_codec_v4.cpp"
     "${_root}/src/peers/save_peer_access.cpp"
     "${_root}/src/chat/sharing/guest_policy.cpp"
@@ -25,6 +26,8 @@ function(pm_server_portable_sources out_var)
     "${_root}/src/node-core/lifecycle/listener_tls.cpp"
     "${_root}/src/node-core/lifecycle/sessions.cpp"
     "${_root}/src/node-core/pair/pair_store.cpp"
+    "${_root}/src/node-core/pair/pair_grant.cpp"
+    "${_root}/src/node-core/pair/pair_store_edits.cpp"
     "${_root}/src/node-core/pair/mesh_consent.cpp"
     "${_root}/src/node-features/search/node_search.cpp"
     PARENT_SCOPE)
@@ -131,6 +134,11 @@ function(pm_server_phone_sources out_var)
     ${_agent}
     "${_root}/src/node-core/lifecycle/node.cpp"
     "${_root}/src/node-transports/phone/vfs_listener.cpp"
+    "${_root}/src/node-transports/phone/phone_profile.cpp"
+    "${_root}/src/node-transports/phone/phone_identity.cpp"
+    "${_root}/src/node-transports/phone/phone_folders.cpp"
+    "${_root}/src/node-transports/phone/phone_peers.cpp"
+    "${_root}/src/node-transports/phone/phone_dial.cpp"
     "${_root}/src/node-transports/phone/phone_chat_host.cpp"
     "${_root}/src/node-transports/desktop/lan_qr.cpp"
     PARENT_SCOPE)

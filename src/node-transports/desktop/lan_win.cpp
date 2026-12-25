@@ -2959,6 +2959,15 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
     bool ok = false;
     if (!store.find(id, peer, err))
         return false;
+    auto apply_mounts = [&](pm::node::GrantPatch& patch) {
+        if (!mounts_ptr)
+            return;
+        std::vector<pm::node::ResourceRef> refs;
+        refs.reserve(mounts_ptr->size());
+        for (const auto& mount : *mounts_ptr)
+            refs.push_back(pm::node::ResourceRef::parse(mount));
+        patch.replace_resources["vfs"] = std::move(refs);
+    };
     if (kind == "grant") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
@@ -2972,17 +2981,41 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
                     networks.push_back(row.get<std::string>());
             }
         }
-        ok = store.set_grant(id, vfs, networks, peer, err, expected, {}, mounts_ptr);
-        if (ok)
-            ok = store.stamp_chat_networks(id, peer, err);
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
+        apply_mounts(patch);
+        patch.replace_networks = std::move(networks);
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update grant" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else if (kind == "caps") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
             err = "folder access is off, read, or write";
             return false;
         }
-        const std::string_view off{"off"};
-        ok = store.set_caps(id, vfs, off, off, off, off, peer, err, expected, {}, {}, mounts_ptr);
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
+        patch.set_levels["audio.capture"] = "off";
+        patch.set_levels["video.capture"] = "off";
+        patch.set_levels["chat.turn"] = "off";
+        patch.set_levels["tools.call"] = "off";
+        apply_mounts(patch);
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update capabilities" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else if (kind == "levels") {
         pm::lan::VfsGrant vfs = pm::lan::VfsGrant::Off;
         if (!pm::lan::parse_vfs_grant(edit.value("vfs", std::string{}), vfs)) {
@@ -3008,17 +3041,30 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         if (!level_of("audio", audio) || !level_of("video", video) || !level_of("chat", chat)
             || !level_of("tools", tools))
             return false;
-        ok = store.set_caps(id, vfs, audio, video, chat, tools, peer, err, expected, {}, {}, mounts_ptr);
-        if (ok && edit.contains("networks") && edit["networks"].is_array()) {
+        const auto paths = pm::node::ProfilePaths::for_profile(profile);
+        pm::node::PeerAccessStore access_store(paths);
+        pm::node::GrantPatch patch;
+        patch.expected_revision = expected;
+        patch.set_levels["vfs"] = pm::lan::vfs_grant_name(vfs);
+        patch.set_levels["audio.capture"] = audio;
+        patch.set_levels["video.capture"] = video;
+        patch.set_levels["chat.turn"] = chat;
+        patch.set_levels["tools.call"] = tools;
+        apply_mounts(patch);
+        if (edit.contains("networks") && edit["networks"].is_array()) {
             std::vector<std::string> networks;
             for (const auto& row : edit["networks"]) {
                 if (row.is_string())
                     networks.push_back(row.get<std::string>());
             }
-            ok = store.set_grant(id, vfs, networks, peer, err, peer.allow_peer.revision, {}, mounts_ptr);
-            if (ok)
-                ok = store.stamp_chat_networks(id, peer, err);
+            patch.replace_networks = std::move(networks);
         }
+        const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
+        if (!saved.ok) {
+            err = saved.error.empty() ? "could not update levels" : saved.error;
+            return false;
+        }
+        ok = store.find(id, peer, err);
     } else if (kind == "share") {
         if (edit.contains("preset") && !edit["preset"].is_string()) {
             err = "share preset is not valid";
@@ -3052,25 +3098,15 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
                     err = it.key() + " is not valid";
                     return false;
                 }
-                patch.replace_default_levels[it.key()] = it.value().get<std::string>();
+                patch.set_levels[it.key()] = it.value().get<std::string>();
             }
         }
         if (mounts_ptr) {
-            std::string vfs_level = "off";
-            if (auto it = patch.replace_default_levels.find("vfs"); it != patch.replace_default_levels.end())
-                vfs_level = it->second;
-            else
-                vfs_level = pm::lan::vfs_grant_name(peer.allow_peer.vfs);
-            patch.replace_default_levels["vfs"] = "off";
-            if (vfs_level != "off") {
-                for (const auto& mount : *mounts_ptr) {
-                    patch.resource_edits.push_back(pm::node::ResourceRuleEdit{
-                        .capability = "vfs",
-                        .resource = pm::node::ResourceRef{"mount", mount},
-                        .level = vfs_level,
-                    });
-                }
-            }
+            std::vector<pm::node::ResourceRef> refs;
+            refs.reserve(mounts_ptr->size());
+            for (const auto& mount : *mounts_ptr)
+                refs.push_back(pm::node::ResourceRef::parse(mount));
+            patch.replace_resources["vfs"] = std::move(refs);
         }
         if (edit.contains("networks") && edit["networks"].is_array()) {
             std::vector<std::string> networks;
@@ -3126,7 +3162,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         pm::node::PeerAccessStore access_store(paths);
         pm::node::GrantPatch patch;
         patch.expected_revision = expected;
-        patch.replace_default_levels["search"] = edit.value("search", std::string{});
+        patch.set_levels["search"] = edit.value("search", std::string{});
         const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
         if (!saved.ok) {
             err = saved.error.empty() ? "could not update library search" : saved.error;
@@ -3138,7 +3174,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         pm::node::PeerAccessStore access_store(paths);
         pm::node::GrantPatch patch;
         patch.expected_revision = expected;
-        patch.replace_default_levels["host.wake"] = edit.value("wake", std::string{});
+        patch.set_levels["host.wake"] = edit.value("wake", std::string{});
         const auto saved = access_store.save_peer_access({.peer_id = id, .patch = std::move(patch)});
         if (!saved.ok) {
             err = saved.error.empty() ? "could not update wake" : saved.error;

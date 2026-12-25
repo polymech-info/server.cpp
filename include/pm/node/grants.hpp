@@ -145,8 +145,15 @@ struct LifetimeEdit {
 struct GrantPatch {
     /// Expected document revision. When set, mismatch fails planning.
     std::optional<int> expected_revision;
+    /// Updates a capability's level while preserving existing resources, conditions, and unknown fields.
+    /// Multi-rule safe: updates active rules without flattening per-resource restrictions.
+    std::map<std::string, std::string> set_levels;
     /// Replaces a capability's rule set with one unrestricted rule at the given level.
+    /// Explicitly drops per-resource restrictions; prefer `set_levels` unless widening to all resources.
     std::map<std::string, std::string> replace_default_levels;
+    /// Replaces a capability's resource list on a single rule (empty vector = share nothing),
+    /// preserving level and conditions unless also modified by `set_levels` / `replace_networks`.
+    std::map<std::string, std::vector<ResourceRef>> replace_resources;
     /// Adds, updates, or clears individual per-resource rules without disturbing sibling resources.
     std::vector<ResourceRuleEdit> resource_edits;
     /// Replaces `conditions.networks` across all targeted capabilities (or all existing capabilities
@@ -162,6 +169,9 @@ struct GrantPlanResult {
     std::string error;
     GrantPolicy next;
     std::vector<std::string> affected_capabilities;
+    /// Capabilities whose effective access narrowed or changed conditions/resources such that
+    /// live sessions must be cancelled. Pure widening (e.g. off -> use, read -> write) does not cancel.
+    std::vector<std::string> cancel_capabilities;
     bool changed = false;
 };
 

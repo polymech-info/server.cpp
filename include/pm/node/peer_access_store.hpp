@@ -4,7 +4,6 @@
 #include "pm/node/profile_paths.hpp"
 
 #include <functional>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +26,7 @@ struct SavePeerAccessResult {
     std::string error;
     PeerRecord peer;
     std::vector<std::string> affected_capabilities;
+    std::vector<std::string> cancel_capabilities;
     bool changed = false;
 };
 
@@ -56,7 +56,6 @@ private:
     bool write_document_locked(const PeerDocument& doc, std::string& err, bool backup) const;
 
     ProfilePaths paths_;
-    mutable std::mutex mu_;
 };
 
 } // namespace pm::node

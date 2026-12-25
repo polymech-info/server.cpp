@@ -73,3 +73,118 @@ A developer should be able to follow “change this peer’s Chat preset” from
 | [Abseil 173](https://abseil.io/tips/173) and [94](https://abseil.io/tips/94) | Options, object lifetimes and readable calls |
 | [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines) | F.2, F.20, I.24 and NL.7 |
 | [clang-tidy naming](https://clang.llvm.org/extra/clang-tidy/checks/readability/identifier-naming.html) and [swappable parameters](https://clang.llvm.org/extra/clang-tidy/checks/bugprone/easily-swappable-parameters.html) | Start with warnings on changed C++ files. Review meaning and side effects manually. |
+
+# C++ policy — functions, values and classes
+
+**Default to plain values and pure free functions. Introduce a class when it has a specific invariant, resource lifetime or synchronization responsibility to protect.**
+
+## 1. Represent data with values
+
+Use a `struct` when callers can safely set its fields independently. Use `enum class` for distinct modes. Give each operation a focused input type.
+
+- `Options` supplies configuration with defaults.
+- `Patch` describes changes. Omitted fields preserve their current values.
+- `Snapshot` captures state at a point in time and owns the data it exposes.
+
+```cpp
+enum class CaptureMode { Off, Ask, On };
+
+struct CaptureAccess {
+    CaptureMode microphone = CaptureMode::Off;
+    CaptureMode camera = CaptureMode::Off;
+};
+
+struct CapturePatch {
+    std::optional<CaptureMode> microphone;
+    std::optional<CaptureMode> camera;
+};
+```
+
+## 2. Express decisions as pure functions
+
+Pass every input that affects the result. Return a value. Keep clocks, global state, file access, logging and callbacks outside the calculation. Local mutation of a private copy is fine.
+
+```cpp
+[[nodiscard]] CaptureAccess apply_patch(CaptureAccess current,
+                                        const CapturePatch& patch)
+{
+    current.microphone = patch.microphone.value_or(current.microphone);
+    current.camera = patch.camera.value_or(current.camera);
+    return current;
+}
+```
+
+Use named initialization at C++20 call sites. In C++17 adapters, assign fields by name.
+
+```cpp
+const auto updated = apply_patch(current, {.camera = CaptureMode::Off});
+```
+
+The microphone retains its previous mode. The original value remains unchanged.
+
+For time-dependent rules, pass the time explicitly.
+
+```cpp
+[[nodiscard]] bool is_expired(const ChatLifetime& lifetime, TimePoint now)
+{
+    return lifetime.until && now >= *lifetime.until;
+}
+```
+
+Keep this function in the optional Chat module. Shared LAN code must build without Chat.
+
+## 3. Make side effects visible
+
+Separate reading, deciding, committing and encoding. A free function can perform I/O. Give it a name that makes the effect clear.
+
+| Operation | Contract |
+| --- | --- |
+| `catalog.snapshot()` | Read held state without repairing or saving anything |
+| `load_peer(id)` | Read persisted state |
+| `plan_grant_change(current, patch)` | Calculate a proposed change |
+| `commit_grant_change(target, plan)` | Verify the expected revision and persist the change |
+| `encode_peer_reply(summary)` | Serialize the supplied value without consulting a live profile |
+
+For example, move mount repair out of `cached_roots()` into an explicit `refresh_published_folders()` operation. A status query must never rewrite grants.
+
+## 4. Give each class a reason to exist
+
+Use a class when construction establishes a valid state, destruction releases an owned resource, or private state must be accessed under a consistent locking rule. Use RAII for cleanup. Prefer existing standard types when they already provide the guarantee.
+
+```cpp
+class FolderCatalog {
+public:
+    [[nodiscard]] FolderSnapshot snapshot() const
+    {
+        std::lock_guard lock(mutex_);
+        return folders_;
+    }
+
+    void replace(FolderSnapshot next)
+    {
+        std::lock_guard lock(mutex_);
+        folders_ = std::move(next);
+    }
+
+private:
+    mutable std::mutex mutex_;
+    FolderSnapshot folders_;
+};
+```
+
+The catalog protects concurrent access. Build the next snapshot before calling `replace`. Perform disk I/O, callbacks and serialization outside the lock. Never return references to state that becomes unprotected when the method returns.
+
+## 5. Organize by responsibility
+
+Use `PascalCase` for types, `snake_case` for functions, fields and files, and a trailing underscore for private members. Group related free functions in a namespace. Avoid classes containing only static functions.
+
+| Prefer | Avoid |
+| --- | --- |
+| `grants::evaluate(grant, request)` | `GrantManager::getInstance().check(request)` |
+| `chat::resolve_preset(catalog, id)` | `ChatPresetService::processOptions(...)` |
+| `folders::plan_mount_changes(current, edit)` | `FolderUtils::handleUpdate(...)` |
+
+Keep a subject’s model, operations and tests close together. Introduce an interface for a concrete substitution need. Keep JNI, HTTP, Settings and platform dependencies at their respective boundaries.
+
+**Review rule.** For every new class, name the guarantee it provides. For every pure function, demonstrate the behavior with a test that supplies ordinary values and needs no running listener, filesystem or process setup.
+

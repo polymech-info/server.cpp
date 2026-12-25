@@ -75,8 +75,8 @@ ChangePresetResult ChatSharing::change_preset(const ChangePresetRequest& request
 
     GrantPatch patch;
     patch.expected_revision = request.expected_revision;
-    patch.replace_default_levels["chat.turn"] = target_chat;
-    patch.replace_default_levels["tools.call"] = target_tools;
+    patch.set_levels["chat.turn"] = target_chat;
+    patch.set_levels["tools.call"] = target_tools;
 
     if (enabling && is_guest && request.guest_networks.has_value() && !policy_has_networks(current.allow_peer)) {
         patch.replace_networks = *request.guest_networks;

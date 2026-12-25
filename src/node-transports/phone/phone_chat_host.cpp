@@ -239,8 +239,8 @@ bool phone_lan_set_chat(const std::string& profile_dir, const std::string& id, c
 
         GrantPatch patch;
         patch.expected_revision = peer.allow_peer.revision;
-        patch.replace_default_levels["chat.turn"] = chat.empty() ? "off" : chat;
-        patch.replace_default_levels["tools.call"] = tools.empty() ? "off" : tools;
+        patch.set_levels["chat.turn"] = chat.empty() ? "off" : chat;
+        patch.set_levels["tools.call"] = tools.empty() ? "off" : tools;
 
         // A new guest pair turns Chat on with Basic. Turning Chat on with no
         // network yet also grants the addresses this phone is sharing, so the

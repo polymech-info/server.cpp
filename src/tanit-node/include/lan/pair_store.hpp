@@ -281,8 +281,8 @@ public:
 
     [[nodiscard]] const std::filesystem::path& file() const noexcept { return file_; }
 
-    /// A missing file is an empty list. Version 3 is the only schema this reads
-    /// and writes. Version 1 and 2 files are refused with an error that says to
+    /// A missing file is an empty list. Version 4 is the only schema this reads
+    /// and writes. Older version 1–3 files are refused with an error that says to
     /// pair again. A desktop ticket file (`v` plus `scopes`) is refused here;
     /// the desktop imports it once.
     bool load(std::vector<Peer>& out, std::string& err) const;

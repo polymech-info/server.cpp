@@ -2,9 +2,12 @@
 
 #include "fs/atomic_write.hpp"
 #include "lan/pair_store.hpp"
+#include "pm/node/profile_paths.hpp"
+#include "pm/node/result.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <fstream>
@@ -69,13 +72,12 @@ nlohmann::json* row_of(nlohmann::json& rows, std::string_view id)
     return nullptr;
 }
 
-PeerBook g_default_book;
-
 } // namespace
 
 PeerBook& peer_book()
 {
-    return g_default_book;
+    static PeerBook book;
+    return book;
 }
 
 void set_peer_book_hooks(PeerBookHooks hooks)
@@ -116,21 +118,21 @@ std::filesystem::path PeerBook::peers_file() const
 {
     if (!hooks_.config_dir)
         return {};
-    return hooks_.config_dir() / "lan" / "peers.json";
+    return ProfilePaths::for_profile(hooks_.config_dir()).peers_file;
 }
 
 std::filesystem::path PeerBook::devices_file() const
 {
     if (!hooks_.config_dir)
         return {};
-    return pm::lan::devices_file(hooks_.config_dir());
+    return ProfilePaths::for_profile(hooks_.config_dir()).devices_file;
 }
 
 std::filesystem::path PeerBook::mounts_cache_file() const
 {
     if (!hooks_.config_dir)
         return {};
-    return hooks_.config_dir() / "lan" / "phone-mounts-cache.json";
+    return ProfilePaths::for_profile(hooks_.config_dir()).mounts_cache_file;
 }
 
 std::string PeerBook::clip_label(std::string_view name) const
@@ -196,32 +198,169 @@ std::string dial_book_version_error(const nlohmann::json& doc)
            + "; only version 1 is supported. Delete it and announce the phone again";
 }
 
-/// Absent file: @p err stays empty and the function returns false.
-/// Another version: @p err is set and the function returns false.
-bool read_dial_doc(const std::filesystem::path& file, nlohmann::json& doc, std::string& err)
+/// The dial book as it is on disk. `rows()` is always a list.
+struct DialBook {
+    nlohmann::json doc = {{"version", 1}, {"peers", nlohmann::json::array()}};
+
+    [[nodiscard]] nlohmann::json& rows() { return doc["peers"]; }
+};
+
+/// No book when the file is absent. An error when it is another version.
+Result<std::optional<DialBook>> open_dial_book(const std::filesystem::path& file)
 {
-    err.clear();
+    using Opened = std::optional<DialBook>;
     std::error_code ec;
     if (file.empty() || !std::filesystem::exists(file, ec))
-        return false;
-    doc = read_doc(file);
-    if (!dial_book_current(doc)) {
-        err = dial_book_version_error(doc);
-        return false;
+        return Opened{};
+    DialBook book;
+    book.doc = read_doc(file);
+    if (!dial_book_current(book.doc))
+        return fail(dial_book_version_error(book.doc));
+    if (!book.doc.contains("peers") || !book.doc["peers"].is_array())
+        book.doc["peers"] = nlohmann::json::array();
+    return Opened(std::move(book));
+}
+
+Result<void> write_dial_book(const std::filesystem::path& file, const DialBook& book)
+{
+    std::string err;
+    if (media::fs::atomic_write_json(file, book.doc, err))
+        return {};
+    return fail(err.empty() ? "could not store the phone" : std::move(err));
+}
+
+/// At most `k_max_urls` addresses. Refuses the list when any one is unusable.
+Result<nlohmann::json> dial_url_list(const std::vector<std::string>& urls, std::size_t limit)
+{
+    nlohmann::json clean = nlohmann::json::array();
+    for (const auto& url : urls) {
+        if (!url_ok(url))
+            return fail("a phone address is not usable");
+        if (clean.size() < limit)
+            clean.push_back(url);
     }
-    if (!doc.contains("peers") || !doc["peers"].is_array())
-        doc["peers"] = nlohmann::json::array();
+    return Result<nlohmann::json>(std::move(clean));
+}
+
+/// Device rows of a version 4 pair file. Empty when the file is absent,
+/// unreadable, or another version.
+nlohmann::json pair_rows(const std::filesystem::path& file)
+{
+    if (file.empty())
+        return nlohmann::json::array();
+    std::ifstream in(file);
+    const nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+    if (!doc.is_object() || doc_version(doc) != 4)
+        return nlohmann::json::array();
+    const char* list_key = doc.contains("devices") ? "devices" : "peers";
+    if (!doc.contains(list_key) || !doc[list_key].is_array())
+        return nlohmann::json::array();
+    return doc[list_key];
+}
+
+/// Rows of a current dial book. Empty for an absent file or another version.
+nlohmann::json book_rows(const std::filesystem::path& file)
+{
+    if (file.empty())
+        return nlohmann::json::array();
+    const nlohmann::json doc = read_doc(file);
+    if (!dial_book_current(doc) || !doc.contains("peers") || !doc["peers"].is_array())
+        return nlohmann::json::array();
+    return doc["peers"];
+}
+
+const nlohmann::json* find_row(const nlohmann::json& rows, std::string_view id)
+{
+    for (const auto& row : rows) {
+        if (row.is_object() && row.value("id", std::string{}) == id)
+            return &row;
+    }
+    return nullptr;
+}
+
+/// The `https://` addresses of one row, in stored order, at most @p limit.
+std::vector<std::string> usable_urls(const nlohmann::json& row, std::size_t limit)
+{
+    std::vector<std::string> out;
+    if (!row.contains("urls") || !row["urls"].is_array())
+        return out;
+    for (const auto& url : row["urls"]) {
+        if (out.size() >= limit)
+            break;
+        if (url.is_string() && url_ok(url.get<std::string>()))
+            out.push_back(url.get<std::string>());
+    }
+    return out;
+}
+
+/// A pair row keeps its outbound token under `dial_token`; older rows used `token`.
+std::string pair_row_token(const nlohmann::json& row)
+{
+    return row.value("dial_token", row.value("token", std::string{}));
+}
+
+/// Caller holds the book mutex. @p change returns true when it edited the row.
+/// An absent book, an absent row, or no change writes nothing.
+template <class Change>
+void edit_book_row(const std::filesystem::path& file, std::string_view authority, Change&& change)
+{
+    if (file.empty())
+        return;
+    auto book = open_dial_book(file);
+    if (!book || !*book)
+        return;
+    nlohmann::json* row = row_of((*book)->rows(), authority);
+    if (!row || !change(*row))
+        return;
+    (void)write_dial_book(file, **book);
+}
+
+bool forget_token(nlohmann::json& row)
+{
+    if (!row.contains("token"))
+        return false;
+    row.erase("token");
+    row.erase("inbound");
     return true;
 }
 
-bool write_doc(const std::filesystem::path& file, const nlohmann::json& doc, std::string& err)
+/// Removes every row @p gone selects and returns the ids it removed.
+template <class Gone>
+std::vector<std::string> drop_rows(nlohmann::json& rows, Gone&& gone)
 {
-    if (!media::fs::atomic_write_json(file, doc, err)) {
-        if (err.empty())
-            err = "could not store the phone";
-        return false;
+    std::vector<std::string> removed;
+    nlohmann::json kept = nlohmann::json::array();
+    for (auto& row : rows) {
+        if (row.is_object() && gone(row)) {
+            removed.push_back(row.value("id", std::string{}));
+            continue;
+        }
+        kept.push_back(std::move(row));
     }
-    return true;
+    rows = std::move(kept);
+    return removed;
+}
+
+/// Places keeps the last mount list of each phone. A forgotten phone must not
+/// come back from that cache.
+void drop_cached_mounts(const std::filesystem::path& cache, const std::vector<std::string>& ids)
+{
+    if (cache.empty())
+        return;
+    std::ifstream in(cache, std::ios::binary);
+    if (!in)
+        return;
+    nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+    in.close();
+    if (!doc.is_object() || !doc.contains("peers") || !doc["peers"].is_object())
+        return;
+    bool changed = false;
+    for (const auto& id : ids)
+        changed = doc["peers"].erase(id) > 0 || changed;
+    if (!changed)
+        return;
+    std::string err;
+    (void)media::fs::atomic_write(cache, doc.dump(), err);
 }
 
 } // namespace
@@ -229,73 +368,39 @@ bool write_doc(const std::filesystem::path& file, const nlohmann::json& doc, std
 std::vector<Peer> PeerBook::peers() const
 {
     std::vector<Peer> out;
-    auto already = [&](std::string_view id) {
-        for (const auto& peer : out) {
-            if (peer.id == id)
-                return true;
-        }
-        return false;
+    const auto listed = [&](std::string_view id) {
+        return std::ranges::any_of(out, [&](const Peer& peer) { return peer.id == id; });
     };
 
-    const auto unwrap = [this](const std::string& stored) { return open_dial_token(stored); };
-
-    auto take_urls = [](const nlohmann::json& row, Peer& peer) {
-        if (!row.contains("urls") || !row["urls"].is_array())
-            return;
-        for (const auto& url : row["urls"]) {
-            if (url.is_string() && url_ok(url.get<std::string>()) && peer.urls.size() < k_max_urls)
-                peer.urls.push_back(url.get<std::string>());
-        }
-    };
-
-    {
-        const auto path = devices_file();
-        if (!path.empty()) {
-            std::ifstream in(path);
-            nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
-            if (doc.is_object() && doc_version(doc) == 4) {
-                const char* list_key = doc.contains("devices") ? "devices" : "peers";
-                if (doc.contains(list_key) && doc[list_key].is_array()) {
-                    for (const auto& row : doc[list_key]) {
-                        if (!row.is_object())
-                            continue;
-                        if (row.value("trust", std::string{}) == "revoked")
-                            continue;
-                        Peer peer;
-                        peer.id = row.value("id", std::string{});
-                        if (!is_device_mount(peer.id) || already(peer.id))
-                            continue;
-                        take_urls(row, peer);
-                        peer.tls_fp = row.value("tls_fp", std::string{});
-                        peer.token = unwrap(row.value("dial_token", row.value("token", std::string{})));
-                        if (peer.urls.empty() || peer.tls_fp.empty() || peer.token.empty())
-                            continue;
-                        peer.name = row.value("name", std::string{});
-                        peer.last_seen = row.value("last_seen", std::string{});
-                        out.push_back(std::move(peer));
-                    }
-                }
-            }
-        }
+    // The pair row wins. It needs an address, a pin and a token to be dialled.
+    for (const auto& row : pair_rows(devices_file())) {
+        if (!row.is_object() || row.value("trust", std::string{}) == "revoked")
+            continue;
+        Peer peer;
+        peer.id = row.value("id", std::string{});
+        if (!is_device_mount(peer.id) || listed(peer.id))
+            continue;
+        peer.urls = usable_urls(row, k_max_urls);
+        peer.tls_fp = row.value("tls_fp", std::string{});
+        peer.token = open_dial_token(pair_row_token(row));
+        if (peer.urls.empty() || peer.tls_fp.empty() || peer.token.empty())
+            continue;
+        peer.name = row.value("name", std::string{});
+        peer.last_seen = row.value("last_seen", std::string{});
+        out.push_back(std::move(peer));
     }
 
-    const std::filesystem::path file = peers_file();
-    if (file.empty())
-        return out;
-    const nlohmann::json doc = read_doc(file);
-    if (!dial_book_current(doc) || !doc.contains("peers") || !doc["peers"].is_array())
-        return out;
-    for (const auto& row : doc["peers"]) {
+    for (const auto& row : book_rows(peers_file())) {
         if (!row.is_object())
             continue;
         Peer peer;
         peer.id = row.value("id", std::string{});
-        if (!is_device_mount(peer.id) || already(peer.id))
+        if (!is_device_mount(peer.id) || listed(peer.id))
             continue;
         peer.name = row.value("name", std::string{});
-        take_urls(row, peer);
+        peer.urls = usable_urls(row, k_max_urls);
         peer.tls_fp = row.value("tls_fp", std::string{});
-        peer.token = unwrap(row.value("token", std::string{}));
+        peer.token = open_dial_token(row.value("token", std::string{}));
         peer.pair = row.value("pair", std::string{});
         if (row.contains("inbound") && row["inbound"].is_object()) {
             peer.grant_revision = row["inbound"].value("revision", 0);
@@ -322,23 +427,13 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
                           std::string& err)
 {
     holds_token = false;
-    if (!is_device_mount(authority)) {
-        err = "the phone name is not valid";
-        return false;
-    }
-    if (!pin_ok(tls_fp)) {
-        err = "the phone certificate pin is not valid";
-        return false;
-    }
-    nlohmann::json clean = nlohmann::json::array();
-    for (const auto& url : urls) {
-        if (!url_ok(url)) {
-            err = "a phone address is not usable";
-            return false;
-        }
-        if (clean.size() < k_max_urls)
-            clean.push_back(url);
-    }
+    if (!is_device_mount(authority))
+        return settle(fail("the phone name is not valid"), err);
+    if (!pin_ok(tls_fp))
+        return settle(fail("the phone certificate pin is not valid"), err);
+    auto clean = dial_url_list(urls, k_max_urls);
+    if (!clean)
+        return settle(clean.error(), err);
     std::string stored_token;
     if (!token.empty()) {
         if (token.size() > 256 || token.rfind("tn1_", 0) != 0) {
@@ -358,13 +453,12 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
         return false;
     }
     std::lock_guard lock(mu_);
-    nlohmann::json doc;
-    if (!read_dial_doc(file, doc, err)) {
-        if (!err.empty())
-            return false;
-        doc = nlohmann::json{{"version", 1}, {"peers", nlohmann::json::array()}};
-    }
-    nlohmann::json& rows = doc["peers"];
+    auto opened = open_dial_book(file);
+    if (!opened)
+        return settle(opened.error(), err);
+    // An absent file starts a new, empty book.
+    DialBook book = *opened ? std::move(**opened) : DialBook{};
+    nlohmann::json& rows = book.rows();
     nlohmann::json* row = row_of(rows, authority);
     if (!row) {
         if (rows.size() >= k_max_peers) {
@@ -384,7 +478,7 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
         row->erase("inbound");
         (*row)["pair"] = owner;
     }
-    (*row)["urls"] = std::move(clean);
+    (*row)["urls"] = std::move(*clean);
     (*row)["tls_fp"] = tls_fp;
     if (!stored_token.empty()) {
         (*row)["token"] = stored_token;
@@ -392,7 +486,8 @@ bool PeerBook::store_peer(std::string_view authority, const std::string& name,
     }
     (*row)["last_seen"] = now_iso();
     holds_token = !open_dial_token(row->value("token", std::string{})).empty();
-    return write_doc(file, doc, err);
+    err.clear();
+    return settle(write_dial_book(file, book), err);
 }
 
 DialReport PeerBook::dial_report(std::string_view authority) const
@@ -400,68 +495,37 @@ DialReport PeerBook::dial_report(std::string_view authority) const
     DialReport report;
     if (!is_device_mount(authority))
         return report;
-    const auto unwrap = [this](const std::string& stored) { return open_dial_token(stored); };
-    auto count_urls = [](const nlohmann::json& row) {
-        int n = 0;
-        if (!row.contains("urls") || !row["urls"].is_array())
-            return n;
-        for (const auto& url : row["urls"]) {
-            if (url.is_string() && url_ok(url.get<std::string>()))
-                ++n;
-        }
-        return n;
-    };
-    auto fill = [&](DialSide& side, const nlohmann::json& row, const std::string& token_key) {
+    const auto fill = [this](DialSide& side, const nlohmann::json& row, const std::string& stored) {
         side.row = true;
         side.name = row.value("name", std::string{});
-        side.urls = count_urls(row);
-        const std::string pin = row.value("tls_fp", std::string{});
-        side.pin = pin.size() == 64;
-        const std::string stored = token_key == "dial_token"
-                                       ? row.value("dial_token", row.value("token", std::string{}))
-                                       : row.value(token_key, std::string{});
-        const std::string token = unwrap(stored);
+        side.urls = static_cast<int>(usable_urls(row, static_cast<std::size_t>(-1)).size());
+        side.pin = row.value("tls_fp", std::string{}).size() == 64;
+        const std::string token = open_dial_token(stored);
         side.token = !token.empty();
         side.fp = pm::lan::token_fingerprint(token);
     };
 
-    const auto path = devices_file();
-    if (!path.empty()) {
-        std::ifstream in(path);
-        nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
-        if (doc.is_object() && doc_version(doc) == 4) {
-            const char* list_key = doc.contains("devices") ? "devices" : "peers";
-            if (doc.contains(list_key) && doc[list_key].is_array()) {
-                for (const auto& row : doc[list_key]) {
-                    if (!row.is_object() || row.value("id", std::string{}) != authority)
-                        continue;
-                    report.pair.revoked = row.value("trust", std::string{}) == "revoked";
-                    fill(report.pair, row, "dial_token");
-                    break;
-                }
-            }
-        }
+    const std::filesystem::path devices = devices_file();
+    const nlohmann::json paired = pair_rows(devices);
+    if (const nlohmann::json* row = find_row(paired, authority)) {
+        report.pair.revoked = row->value("trust", std::string{}) == "revoked";
+        fill(report.pair, *row, pair_row_token(*row));
     }
     pm::lan::Peer stored;
     std::string err;
-    if (!path.empty() && pm::lan::PairStore(path, 64).find(authority, stored, err)) {
+    if (!devices.empty() && pm::lan::PairStore(devices, 64).find(authority, stored, err)) {
         report.pair.vfs = pm::lan::vfs_grant_name(stored.allow_peer.vfs);
         report.pair.revision = stored.allow_peer.vfs_revision;
         if (report.pair.name.empty())
             report.pair.name = stored.name;
     }
 
-    const nlohmann::json book = read_doc(peers_file());
-    if (dial_book_current(book) && book.contains("peers") && book["peers"].is_array()) {
-        for (const auto& row : book["peers"]) {
-            if (!row.is_object() || row.value("id", std::string{}) != authority)
-                continue;
-            fill(report.book, row, "token");
-            if (row.contains("inbound") && row["inbound"].is_object()) {
-                report.book.vfs = row["inbound"].value("vfs", std::string{});
-                report.book.revision = row["inbound"].value("revision", 0);
-            }
-            break;
+    const nlohmann::json book = book_rows(peers_file());
+    if (const nlohmann::json* row = find_row(book, authority)) {
+        fill(report.book, *row, row->value("token", std::string{}));
+        if (row->contains("inbound") && (*row)["inbound"].is_object()) {
+            report.book.vfs = (*row)["inbound"].value("vfs", std::string{});
+            report.book.revision = (*row)["inbound"].value("revision", 0);
         }
     }
 
@@ -477,20 +541,8 @@ DialReport PeerBook::dial_report(std::string_view authority) const
 
 void PeerBook::drop_token(std::string_view authority)
 {
-    const std::filesystem::path file = peers_file();
-    if (file.empty())
-        return;
     std::lock_guard lock(mu_);
-    nlohmann::json doc;
-    std::string err;
-    if (!read_dial_doc(file, doc, err))
-        return;
-    nlohmann::json* row = row_of(doc["peers"], authority);
-    if (!row || !row->contains("token"))
-        return;
-    row->erase("token");
-    row->erase("inbound");
-    (void)write_doc(file, doc, err);
+    edit_book_row(peers_file(), authority, forget_token);
 }
 
 void PeerBook::drop_token_if_matches(std::string_view authority, std::string_view expected)
@@ -498,21 +550,10 @@ void PeerBook::drop_token_if_matches(std::string_view authority, std::string_vie
     if (expected.empty())
         return;
     {
-        const std::filesystem::path file = peers_file();
-        if (!file.empty()) {
-            std::lock_guard lock(mu_);
-            nlohmann::json doc;
-            std::string err;
-            if (read_dial_doc(file, doc, err)) {
-                nlohmann::json* row = row_of(doc["peers"], authority);
-                if (row && row->contains("token")
-                    && open_dial_token(row->value("token", std::string{})) == expected) {
-                    row->erase("token");
-                    row->erase("inbound");
-                    (void)write_doc(file, doc, err);
-                }
-            }
-        }
+        std::lock_guard lock(mu_);
+        edit_book_row(peers_file(), authority, [&](nlohmann::json& row) {
+            return open_dial_token(row.value("token", std::string{})) == expected && forget_token(row);
+        });
     }
     // Places prefers the pair row. A 401 only forgets the dial book, so the
     // same rejected token is sent again. Drop it here when it is the one that
@@ -534,24 +575,15 @@ void PeerBook::note_grant(std::string_view authority, int revision, const std::s
 {
     if (revision <= 0)
         return;
-    const std::filesystem::path file = peers_file();
-    if (file.empty())
-        return;
     std::lock_guard lock(mu_);
-    nlohmann::json doc;
-    std::string err;
-    if (!read_dial_doc(file, doc, err))
-        return;
-    nlohmann::json* row = row_of(doc["peers"], authority);
-    if (!row)
-        return;
-    const bool have = row->contains("inbound") && (*row)["inbound"].is_object();
-    const int known = have ? (*row)["inbound"].value("revision", 0) : 0;
-    const std::string known_vfs = have ? (*row)["inbound"].value("vfs", std::string{}) : std::string{};
-    if (have && revision == known && vfs == known_vfs)
-        return;
-    (*row)["inbound"] = {{"revision", revision}, {"vfs", vfs}};
-    (void)write_doc(file, doc, err);
+    edit_book_row(peers_file(), authority, [&](nlohmann::json& row) {
+        const bool have = row.contains("inbound") && row["inbound"].is_object();
+        if (have && row["inbound"].value("revision", 0) == revision
+            && row["inbound"].value("vfs", std::string{}) == vfs)
+            return false;
+        row["inbound"] = {{"revision", revision}, {"vfs", vfs}};
+        return true;
+    });
 }
 
 void PeerBook::forget_revoked_device(std::string_view id)
@@ -559,74 +591,39 @@ void PeerBook::forget_revoked_device(std::string_view id)
     if (id.empty())
         return;
     std::vector<std::string> gone;
-  {
-        const std::filesystem::path file = peers_file();
-        if (!file.empty()) {
-            std::lock_guard lock(mu_);
-            nlohmann::json doc;
-            std::string err;
-            if (read_dial_doc(file, doc, err)) {
-                nlohmann::json kept = nlohmann::json::array();
-                for (auto& row : doc["peers"]) {
-                    if (!row.is_object())
-                        continue;
-                    const std::string row_id = row.value("id", std::string{});
-                    if (row_id == id || row.value("pair", std::string{}) == id) {
-                        if (!row_id.empty())
-                            gone.push_back(row_id);
-                        continue;
-                    }
-                    kept.push_back(std::move(row));
-                }
-                if (kept.size() != doc["peers"].size()) {
-                    doc["peers"] = std::move(kept);
-                    (void)write_doc(file, doc, err);
-                }
-            }
+    if (const std::filesystem::path file = peers_file(); !file.empty()) {
+        std::lock_guard lock(mu_);
+        if (auto book = open_dial_book(file); book && *book) {
+            // The phone itself, and every phone this device announced.
+            gone = drop_rows((*book)->rows(), [&](const nlohmann::json& row) {
+                return row.value("id", std::string{}) == id || row.value("pair", std::string{}) == id;
+            });
+            if (!gone.empty())
+                (void)write_dial_book(file, **book);
         }
     }
+    std::erase_if(gone, [](const std::string& row_id) { return row_id.empty(); });
     gone.push_back(std::string(id));
-    const std::filesystem::path cache = mounts_cache_file();
-    if (cache.empty())
-        return;
-    std::ifstream in(cache, std::ios::binary);
-    if (!in)
-        return;
-    nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
-    in.close();
-    if (!doc.is_object() || !doc.contains("peers") || !doc["peers"].is_object())
-        return;
-    bool changed = false;
-    for (const auto& key : gone) {
-        if (doc["peers"].contains(key)) {
-            doc["peers"].erase(key);
-            changed = true;
-        }
-    }
-    if (!changed)
-        return;
-    std::string write_err;
-    (void)media::fs::atomic_write(cache, doc.dump(), write_err);
+    drop_cached_mounts(mounts_cache_file(), gone);
 }
 
 bool PeerBook::forget_peer(std::string_view authority, std::string& err)
 {
     const std::filesystem::path file = peers_file();
-    if (file.empty()) {
-        err = "the peer book is not configured";
-        return false;
-    }
+    if (file.empty())
+        return settle(fail("the peer book is not configured"), err);
+    err.clear();
     std::lock_guard lock(mu_);
-    nlohmann::json doc;
-    if (!read_dial_doc(file, doc, err))
-        return err.empty();
-    nlohmann::json kept = nlohmann::json::array();
-    for (auto& row : doc["peers"]) {
-        if (!row.is_object() || row.value("id", std::string{}) != authority)
-            kept.push_back(std::move(row));
-    }
-    doc["peers"] = std::move(kept);
-    return write_doc(file, doc, err);
+    auto book = open_dial_book(file);
+    if (!book)
+        return settle(book.error(), err);
+    // No book: there is nothing to forget.
+    if (!*book)
+        return true;
+    (void)drop_rows((*book)->rows(), [&](const nlohmann::json& row) {
+        return row.value("id", std::string{}) == authority;
+    });
+    return settle(write_dial_book(file, **book), err);
 }
 
 } // namespace pm::node

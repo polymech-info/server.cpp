@@ -363,18 +363,26 @@ void test_save_peer_access_and_session_cancel()
     }
     CHECK(writes == 0);
 
-    // Seed one paired peer.
+    // Seed one paired peer with vfs=write and audio.capture=use.
     PeerDocument seed;
     seed.identity = "host-a";
     PeerRecord peer;
     peer.id = "peer-cancel";
     peer.name = "Phone";
     peer.trust = PeerTrust::Paired;
+    peer.allow_peer.capabilities["vfs"] = CapabilityPolicy{
+        .revision = 1,
+        .rules = {CapabilityRule{.level = "write"}},
+    };
+    peer.allow_peer.capabilities["audio.capture"] = CapabilityPolicy{
+        .revision = 1,
+        .rules = {CapabilityRule{.level = "use"}},
+    };
     seed.peers.push_back(peer);
     std::string err;
     CHECK(store.save_document(seed, err));
 
-    // T11: LiveSession on vfs and audio.capture. Editing vfs cancels ONLY vfs.
+    // T11: LiveSession on vfs and audio.capture. Narrowing vfs cancels ONLY vfs.
     LiveSession vfs_session("peer-cancel", "vfs", 1);
     LiveSession audio_session("peer-cancel", "audio.capture", 1);
     CHECK(!vfs_session.cancelled());
@@ -384,7 +392,7 @@ void test_save_peer_access_and_session_cancel()
         .peer_id = "peer-cancel",
         .patch = {
             .expected_revision = 1,
-            .resource_edits = {{"vfs", {"mount", "photos"}, "read", std::nullopt}},
+            .set_levels = {{"vfs", "read"}},
         },
     });
     CHECK(saved.ok);
@@ -643,6 +651,331 @@ void test_lan_only_full_profile_roundtrip_and_identity_store()
     std::filesystem::remove_all(dir, ec);
 }
 
+void test_v4_backport_preserve_resources_noop_and_single_rule()
+{
+    using namespace pm::node;
+    using namespace pm::node::chat;
+
+    const auto dir = make_temp_dir("v4-backport");
+    const auto paths = ProfilePaths::for_profile(dir);
+    PeerAccessStore store(paths);
+    std::string err;
+
+    // Seed a peer with restricted vfs (2 folders + network), restricted tools.call, and active audio.
+    PeerDocument doc;
+    doc.identity = "host-v4";
+    PeerRecord peer;
+    peer.id = "phone-restricted";
+    peer.name = "RMX3840";
+    peer.trust = PeerTrust::Paired;
+    peer.token_sha256 = std::string(64, 'd');
+    peer.allow_peer.revision = 10;
+    peer.allow_peer.capabilities["vfs"] = CapabilityPolicy{
+        .revision = 3,
+        .rules = {CapabilityRule{
+            .level = "write",
+            .resources = std::vector<ResourceRef>{{"mount", "photos"}, {"mount", "docs"}},
+            .conditions = RuleConditions{.networks = std::vector<std::string>{"192.168.1.0/24"}},
+        }},
+    };
+    peer.allow_peer.capabilities["tools.call"] = CapabilityPolicy{
+        .revision = 2,
+        .rules = {CapabilityRule{
+            .level = "use",
+            .resources = std::vector<ResourceRef>{{"tool", "read_file"}},
+        }},
+    };
+    peer.allow_peer.capabilities["audio.capture"] = CapabilityPolicy{
+        .revision = 2,
+        .rules = {CapabilityRule{.level = "use"}},
+    };
+    doc.peers.push_back(peer);
+    CHECK(store.save_document(doc, err, false));
+
+    // V1 (D1): level edit via set_levels keeps resource list and networks; never widens to other folders.
+    const auto v1 = store.save_peer_access({
+        .peer_id = "phone-restricted",
+        .patch = {
+            .expected_revision = 10,
+            .set_levels = {{"vfs", "read"}},
+        },
+    });
+    CHECK(v1.ok);
+    CHECK(v1.changed);
+    CHECK(v1.peer.allow_peer.revision == 11);
+    CHECK(evaluate_grant(v1.peer.allow_peer, {"vfs", "read", "mount:photos"}, {"192.168.1.5"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(v1.peer.allow_peer, {"vfs", "read", "mount:docs"}, {"192.168.1.5"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(v1.peer.allow_peer, {"vfs", "read", "mount:secret"}, {"192.168.1.5"}).verdict == Verdict::Deny);
+    CHECK(evaluate_grant(v1.peer.allow_peer, {"vfs", "write", "mount:photos"}, {"192.168.1.5"}).verdict == Verdict::Deny);
+    CHECK(evaluate_grant(v1.peer.allow_peer, {"vfs", "read", "mount:photos"}, {"10.0.0.5"}).verdict == Verdict::Deny);
+
+    // V2 (D1): replacing networks keeps the folder list and the level.
+    const auto v2 = store.save_peer_access({
+        .peer_id = "phone-restricted",
+        .patch = {
+            .expected_revision = 11,
+            .replace_networks = std::vector<std::string>{"192.168.1.0/24", "10.0.0.0/24"},
+            .networks_capability = "vfs",
+        },
+    });
+    CHECK(v2.ok);
+    CHECK(v2.changed);
+    CHECK(evaluate_grant(v2.peer.allow_peer, {"vfs", "read", "mount:photos"}, {"10.0.0.5"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(v2.peer.allow_peer, {"vfs", "read", "mount:secret"}, {"10.0.0.5"}).verdict == Verdict::Deny);
+
+    // V4 (D2): saving identical values writes 0 files, bumps no revision, and cancels no live session.
+    LiveSession vfs_sess("phone-restricted", "vfs", 5);
+    LiveSession audio_sess("phone-restricted", "audio.capture", 2);
+    int writes = 0;
+    int notifier_calls = 0;
+    {
+        media::fs::ScopedAtomicWriteProbe probe({.on_committed = [&](const auto&) { ++writes; }});
+        const auto noop = store.save_peer_access({
+            .peer_id = "phone-restricted",
+            .patch = {
+                .expected_revision = v2.peer.allow_peer.revision,
+                .set_levels = {{"vfs", "read"}, {"audio.capture", "use"}},
+            },
+        }, [&](std::string_view, const std::vector<std::string>&) { ++notifier_calls; });
+        CHECK(noop.ok);
+        CHECK(!noop.changed);
+        CHECK(noop.peer.allow_peer.revision == v2.peer.allow_peer.revision);
+    }
+    CHECK(writes == 0);
+    CHECK(notifier_calls == 0);
+    CHECK(!vfs_sess.cancelled());
+    CHECK(!audio_sess.cancelled());
+
+    // V5 (D2/R9): widening vfs read -> write does NOT cancel vfs_sess or audio_sess.
+    const auto widen = store.save_peer_access({
+        .peer_id = "phone-restricted",
+        .patch = {
+            .expected_revision = v2.peer.allow_peer.revision,
+            .set_levels = {{"vfs", "write"}, {"audio.capture", "use"}},
+        },
+    });
+    CHECK(widen.ok);
+    CHECK(widen.changed);
+    CHECK(widen.cancel_capabilities.empty());
+    CHECK(!vfs_sess.cancelled());
+    CHECK(!audio_sess.cancelled());
+
+    // V3 (D1): ChatSharing::change_preset preserves tools.call resource restriction.
+    PresetStore presets(paths);
+    ChatSharing sharing(store, presets);
+    const auto preset_res = sharing.change_preset({
+        .peer_id = "phone-restricted",
+        .expected_revision = widen.peer.allow_peer.revision,
+        .preset_id = "full",
+    });
+    CHECK(preset_res.ok);
+    CHECK(evaluate_grant(preset_res.peer.allow_peer, {"tools.call", "call", "tool:read_file"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(preset_res.peer.allow_peer, {"tools.call", "call", "tool:exec_shell"}).verdict == Verdict::Deny);
+
+    // V8 (D4): Re-applying the same preset is a no-op (no revision bump, no cancel).
+    const auto preset_again = sharing.change_preset({
+        .peer_id = "phone-restricted",
+        .expected_revision = preset_res.peer.allow_peer.revision,
+        .preset_id = "full",
+    });
+    CHECK(preset_again.ok);
+    CHECK(preset_again.peer.allow_peer.revision == preset_res.peer.allow_peer.revision);
+
+    // V7 (D3): replace_resources writes ONE single rule so legacy PairStore can still read & edit it.
+    const auto rep = store.save_peer_access({
+        .peer_id = "phone-restricted",
+        .patch = {
+            .expected_revision = preset_again.peer.allow_peer.revision,
+            .set_levels = {{"vfs", "read"}},
+            .replace_resources = {{"vfs", {{"mount", "photos"}, {"mount", "music"}}}},
+        },
+    });
+    CHECK(rep.ok);
+    CHECK(rep.peer.allow_peer.capabilities.at("vfs").rules.size() == 1);
+    pm::lan::PairStore legacy(paths.devices_file);
+    pm::lan::Peer legacy_peer;
+    CHECK(legacy.find("phone-restricted", legacy_peer, err));
+    CHECK(pm::lan::grant_resource_allowed(legacy_peer.allow_peer, pm::lan::k_cap_vfs, "mount:photos"));
+    CHECK(pm::lan::grant_resource_allowed(legacy_peer.allow_peer, pm::lan::k_cap_vfs, "mount:music"));
+    CHECK(!pm::lan::grant_resource_allowed(legacy_peer.allow_peer, pm::lan::k_cap_vfs, "mount:docs"));
+    // Legacy set_grant succeeds because it is a single rule (not refused by rules_editable).
+    CHECK(legacy.set_grant("phone-restricted", pm::lan::VfsGrant::Write, {"192.168.1.0/24"}, legacy_peer, err));
+    CHECK(pm::lan::grant_resource_allowed(legacy_peer.allow_peer, pm::lan::k_cap_vfs, "mount:photos"));
+    CHECK(!pm::lan::grant_resource_allowed(legacy_peer.allow_peer, pm::lan::k_cap_vfs, "mount:docs"));
+
+    // V6 (R1): multi-rule vfs preserves both rules when set_levels changes level.
+    GrantPolicy multi;
+    multi.revision = 1;
+    multi.capabilities["vfs"] = CapabilityPolicy{
+        .revision = 1,
+        .rules = {
+            CapabilityRule{.level = "read", .resources = std::vector<ResourceRef>{{"mount", "a"}}},
+            CapabilityRule{.level = "write", .resources = std::vector<ResourceRef>{{"mount", "b"}}},
+        },
+    };
+    const auto multi_plan = plan_grant_change(multi, {.expected_revision = 1, .set_levels = {{"vfs", "read"}}});
+    CHECK(multi_plan.ok);
+    CHECK(multi_plan.changed);
+    CHECK(multi_plan.next.capabilities.at("vfs").rules.size() == 2);
+    CHECK(evaluate_grant(multi_plan.next, {"vfs", "read", "mount:a"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(multi_plan.next, {"vfs", "read", "mount:b"}).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(multi_plan.next, {"vfs", "write", "mount:b"}).verdict == Verdict::Deny);
+    CHECK(evaluate_grant(multi_plan.next, {"vfs", "read", "mount:c"}).verdict == Verdict::Deny);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void test_v3_contract_pair_store_and_dial_book()
+{
+    using namespace pm::node;
+    using namespace pm::node::chat;
+
+    const auto dir = make_temp_dir("v3-contract");
+    const auto paths = ProfilePaths::for_profile(dir);
+    std::string err;
+
+    // T1: Pair file version — v3, outbound, and legacy ticket scopes are refused; v4 loads.
+    {
+        std::filesystem::create_directories(paths.lan_dir);
+        auto write_raw = [&](const std::string& body) {
+            std::ofstream out(paths.devices_file, std::ios::binary | std::ios::trunc);
+            out << body;
+        };
+        std::vector<pm::lan::Peer> rows;
+        pm::lan::PairStore store(paths.devices_file);
+
+        write_raw(R"({"version":3,"identity":"h","devices":[]})");
+        CHECK(!store.load(rows, err));
+
+        write_raw(R"({"version":4,"identity":"h","devices":[{"id":"peer-1","outbound":{}}]})");
+        CHECK(!store.load(rows, err));
+
+        write_raw(R"({"v":1,"scopes":["files"]})");
+        CHECK(!store.load(rows, err));
+
+        write_raw(R"({"version":4,"identity":"h","devices":[]})");
+        CHECK(store.load(rows, err));
+        CHECK(rows.empty());
+    }
+
+    // T2, T3, T19: confirm_pair grants nothing, matching token -> Paired, wrong -> Unknown,
+    // Revoked -> Revoked, and mutual dial + inbound token hash keep grants off.
+    {
+        pm::lan::PairStore store(paths.devices_file);
+        std::string token;
+        pm::lan::Peer row;
+        CHECK(store.confirm_pair("peer-native", "Desk B", std::string(64, 'a'),
+                                 {"https://192.168.1.20:8093"}, "w1:sealed-dial-1",
+                                 token, row, err, /*guest=*/false));
+        CHECK(!token.empty());
+        CHECK(row.trust == pm::lan::Trust::Paired);
+        CHECK(row.allow_peer.vfs == pm::lan::VfsGrant::Off);
+        CHECK(row.allow_peer.audio == "off");
+        CHECK(row.allow_peer.video == "off");
+        CHECK(row.allow_peer.chat == "off");
+        CHECK(row.allow_peer.tools == "off");
+        CHECK(row.allow_peer.search == "off");
+        CHECK(row.allow_peer.wake == "off");
+        CHECK(row.allow_peer.networks.empty());
+        CHECK(row.dial_token == "w1:sealed-dial-1");
+        CHECK(row.urls.size() == 1);
+
+        const auto ok_acc = store.authorize(token);
+        CHECK(ok_acc.verdict == pm::lan::Verdict::Paired);
+        CHECK(ok_acc.peer.id == "peer-native");
+
+        const auto bad_acc = store.authorize("tn1_wrong_token_value");
+        CHECK(bad_acc.verdict == pm::lan::Verdict::Unknown);
+
+        CHECK(store.revoke("peer-native", err));
+        const auto rev_acc = store.authorize(token);
+        CHECK(rev_acc.verdict == pm::lan::Verdict::Revoked);
+    }
+
+    // T4 & T13: Guest confirm + defaults (chat on, Basic preset, until ≈ +3600, networks set)
+    // and expired guest token_until in the past -> Unknown.
+    {
+        pm::lan::PairStore store(paths.devices_file);
+        std::string guest_token;
+        pm::lan::Peer guest_row;
+        const std::string gid = std::string(default_guest_policy().id_prefix) + "guest1234";
+        CHECK(store.confirm_pair(gid, "Browser Guest", "", {}, "", guest_token, guest_row, err, /*guest=*/true));
+        CHECK(guest_row.guest);
+        CHECK(guest_row.token_until > 0);
+        CHECK(store.authorize(guest_token).verdict == pm::lan::Verdict::Paired);
+
+        PeerAccessStore access_store(paths);
+        PresetStore preset_store(paths);
+        ChatSharing sharing(access_store, preset_store);
+        const std::int64_t now = 1766660000;
+        const auto applied = sharing.change_preset({
+            .peer_id = gid,
+            .expected_revision = guest_row.allow_peer.revision,
+            .preset_id = default_guest_policy().default_preset_id,
+            .guest_networks = std::vector<std::string>{"127.0.0.0/8", "192.168.1.0/24"},
+            .now_unix = now,
+        });
+        CHECK(applied.ok);
+        CHECK(applied.assigned_preset == "basic");
+        CHECK(evaluate_grant(applied.peer.allow_peer, {"chat.turn", "turn", ""}, {"192.168.1.10"}, now + 60).verdict
+              == Verdict::Allow);
+        CHECK(evaluate_grant(applied.peer.allow_peer, {"chat.turn", "turn", ""}, {"192.168.1.10"},
+                             now + default_guest_policy().default_lifetime_sec + 10).verdict
+              == Verdict::Deny);
+
+        // Force token_until into the past -> PairStore::authorize returns Unknown (T4).
+        PeerDocument doc;
+        CHECK(access_store.load_document(doc, err));
+        for (auto& p : doc.peers) {
+            if (p.id == gid)
+                p.token_until = 1000;
+        }
+        CHECK(access_store.save_document(doc, err, false));
+        CHECK(store.authorize(guest_token).verdict == pm::lan::Verdict::Unknown);
+    }
+
+    // T15 & T16: PeerBook dial vs PairStore row (disagreeing tokens stay isolated in their respective stores).
+    {
+        pm::lan::PairStore store(paths.devices_file);
+        pm::lan::Peer row;
+        CHECK(store.set_dial("phone-dial-1", "Phone", {"https://192.168.1.50:8093"},
+                             std::string(64, 'b'), "w1:sealed-pair-token", row, err));
+        PeerBook book;
+        book.set_hooks({
+            .config_dir = [dir] { return dir; },
+            .seal_token = [](const std::string& plain, std::string& stored, std::string&) {
+                stored = "wrapped:" + plain;
+                return true;
+            },
+            .open_token = [](const std::string& stored) {
+                constexpr std::string_view prefix = "wrapped:";
+                if (stored.rfind(prefix, 0) == 0)
+                    return stored.substr(prefix.size());
+                return std::string{};
+            },
+        });
+        bool holds_token = false;
+        CHECK(book.store_peer("phone-dial-1", "Phone", {"https://192.168.1.99:8093"},
+                              "tn1_different_book_token", std::string(64, 'b'), "host-1",
+                              holds_token, err));
+        CHECK(holds_token);
+
+        pm::lan::Peer loaded_pair;
+        CHECK(store.find("phone-dial-1", loaded_pair, err));
+        const auto book_rows = book.peers();
+        CHECK(book_rows.size() == 1);
+        CHECK(loaded_pair.dial_token == "w1:sealed-pair-token");
+        CHECK(!loaded_pair.urls.empty() && loaded_pair.urls.front() == "https://192.168.1.50:8093");
+        CHECK(!book_rows.empty() && book_rows.front().token == "tn1_different_book_token");
+        CHECK(!book_rows.empty() && !book_rows.front().urls.empty()
+              && book_rows.front().urls.front() == "https://192.168.1.99:8093");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main()
@@ -656,6 +989,8 @@ int main()
     test_save_peer_access_and_session_cancel();
     test_two_profiles_and_preset_two_file_recovery();
     test_lan_only_full_profile_roundtrip_and_identity_store();
+    test_v4_backport_preserve_resources_noop_and_single_rule();
+    test_v3_contract_pair_store_and_dial_book();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
