@@ -149,6 +149,9 @@ bool ui_file_path_ok(const std::string& path)
 {
     if (path.empty() || path.size() > 1024)
         return false;
+    // Reject UNC/network paths (`\\host\share`, `//host/share`) to avoid outbound SMB/NTLM.
+    if (path.size() >= 2 && ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/')))
+        return false;
     for (unsigned char c : path) {
         if (c < 0x20 || c == '"' || c == ';')
             return false;
@@ -412,6 +415,12 @@ void register_host_routes(httplib::Server& svr, const AuthFn& require_v1_auth)
     svr.Post("/v1/ui/open-file", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
         if (!require_v1_auth(req, res))
             return;
+        if (!machine_local_request(req)) {
+            res.status = 403;
+            res.set_content(openai_error("ui open-file is loopback-only").dump(),
+                            "application/json");
+            return;
+        }
         std::string path;
         nlohmann::json paths = nlohmann::json::array();
         bool fullscreen = false;

@@ -19,6 +19,7 @@
 #include "pm/node/identity_store.hpp"
 #include "pm/node/preset_sharing.hpp"
 #include "pm/node/profile_paths.hpp"
+#include "../../node-features/wake/wake_start.hpp"
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wincrypt.h>
@@ -743,6 +744,9 @@ public:
                 }
                 if (sz > (8u << 20))
                     return false;
+                if (chunk_cap_ > 0 && (sz > chunk_cap_ || chunk_total_ > chunk_cap_ - sz))
+                    return false;
+                chunk_total_ += sz;
                 upstream.append(buf_, 0, end + 2);
                 buf_.erase(0, end + 2);
                 chunk_left_ = sz;
@@ -808,9 +812,14 @@ private:
                 continue;
             }
             const auto colon = line.find(':');
-            if (colon == std::string::npos)
+            if (colon == std::string::npos || colon == 0)
                 return false;
             const std::string name = line.substr(0, colon);
+            // RFC 9112 §5.1 forbids whitespace in/around header field names.
+            for (unsigned char c : name) {
+                if (c <= 0x20 || c >= 0x7f)
+                    return false;
+            }
             if (ieq(name, k_hop_header) || ieq(name, k_peer_header) || ieq(name, "X-Tanit-Arrived"))
                 continue;
             out += line;
@@ -865,6 +874,9 @@ private:
         }
         if (has_len && chunked)
             return false;
+        chunk_total_ = 0;
+        const bool vfs_write = ieq(method, "PUT") && req.find(" /v1/vfs/write") != std::string::npos;
+        chunk_cap_ = vfs_write ? 0u : (8u << 20);
         if (chunked) {
             phase_ = 2;
             return true;
@@ -887,6 +899,8 @@ private:
     int phase_ = 0;
     size_t remain_ = 0;
     size_t chunk_left_ = 0;
+    size_t chunk_total_ = 0;
+    size_t chunk_cap_ = 8u << 20;
 };
 
 struct TlsServer {
@@ -2939,6 +2953,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
         }
         if (!store.forget(id, err))
             return false;
+        pm::node::wake::clear_peer_install(path.parent_path(), id);
         reply["ok"] = true;
         reply["id"] = id;
         return true;
@@ -2971,6 +2986,7 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
     if (action == "pair.revoke") {
         if (!store.revoke(id, err, expected) || !store.find(id, peer, err))
             return false;
+        pm::node::wake::clear_peer_install(path.parent_path(), id);
         reply["ok"] = true;
         reply["id"] = id;
         reply["revision"] = peer.allow_peer.revision;
@@ -3058,6 +3074,23 @@ bool apply_pair_edit(const fs::path& path, const nlohmann::json& edit, nlohmann:
             return false;
         }
         ok = store.find(id, peer, err);
+        if (ok && (kind == "wake" || kind == "save" || kind == "levels")) {
+            bool commands_on = false;
+            if (edit.contains("capabilities") && edit["capabilities"].is_object()
+                && edit["capabilities"].contains("host.commands")
+                && edit["capabilities"]["host.commands"].is_string()) {
+                const std::string lvl = edit["capabilities"]["host.commands"].get<std::string>();
+                commands_on = (lvl == "on" || lvl == "use" || lvl == "ask");
+            }
+            const bool wake_on = (peer.allow_peer.wake == "on" || peer.allow_peer.wake == "ask");
+            if (wake_on || commands_on) {
+                const std::string install_dir = pm::node::wake::resolve_current_install_dir();
+                if (!install_dir.empty())
+                    pm::node::wake::bind_peer_install(path.parent_path(), id, install_dir);
+            } else if (kind == "wake") {
+                pm::node::wake::clear_peer_install(path.parent_path(), id);
+            }
+        }
     }
     if (!ok)
         return false;

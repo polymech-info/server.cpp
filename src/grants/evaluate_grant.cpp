@@ -42,7 +42,8 @@ Verdict level_verdict(const CapabilitySpec& spec, std::string_view raw_level, st
             || (spec.id == "input.control" && (operation == "use" || operation == "send"))
             || (spec.id == "chat.turn" && operation == "turn")
             || (spec.id == "tools.call" && operation == "call")
-            || (spec.id == "host.wake" && (operation == "send" || operation == "start"));
+            || (spec.id == "host.wake" && (operation == "send" || operation == "start"))
+            || (spec.id == "host.commands" && (operation == "list" || operation == "run"));
         if (!known_op)
             return Verdict::Deny;
         if (level == "use")

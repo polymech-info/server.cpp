@@ -59,7 +59,9 @@ function(pm_server_add_desktop_node target)
         "${_root}/src/node-features/audio/node_audio.cpp"
         "${_root}/src/node-features/video/node_video.cpp"
         "${_root}/src/node-features/wake/wake_lan.cpp"
-        "${_root}/src/node-features/wake/node_wake.cpp")
+        "${_root}/src/node-features/wake/wake_start.cpp"
+        "${_root}/src/node-features/wake/node_wake.cpp"
+        "${_root}/src/node-features/commands/node_commands.cpp")
     endif()
   endif()
 endfunction()

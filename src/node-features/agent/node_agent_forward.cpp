@@ -336,13 +336,19 @@ bool agent_loopback_up()
 void forward_agent_request(const pm::server::ListenOptions& options, const httplib::Request& req,
                            httplib::Response& res, bool gate)
 {
-    if (gate) {
-        if (!media_cli::node_detail::desktop_authorize(options, req, res))
-            return;
-    } else if (media_cli::node_detail::lan_hop_present(req)
-               && !media_cli::node_detail::lan_hop_ok(req)) {
+    const bool from_lan = media_cli::node_detail::lan_hop_present(req);
+    if (from_lan && !media_cli::node_detail::lan_hop_ok(req)) {
         write_error(res, 400, "invalid LAN hop", "server_error", "agent_error");
         return;
+    }
+    if (gate || from_lan) {
+        pm::server::ListenOptions forward_options = options;
+        if (from_lan && !gate) {
+            forward_options.features.llm = true;
+            forward_options.features.tools = true;
+        }
+        if (!media_cli::node_detail::desktop_authorize(forward_options, req, res))
+            return;
     }
     if (req.method != "GET" && req.method != "POST" && req.method != "DELETE") {
         write_error(res, 405, "method not allowed", "invalid_request_error", "method_not_allowed");

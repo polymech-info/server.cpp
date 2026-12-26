@@ -407,6 +407,12 @@ Result<PeerAccessSaveInput> decode_pair_edit_grant_set(const nlohmann::json& edi
                 return ic.error();
             out.edit.capabilities.push_back({.capability = "input.control", .level = *ic});
         }
+        if (edit.contains("commands")) {
+            auto cmd = level_of("commands");
+            if (!cmd)
+                return cmd.error();
+            out.edit.capabilities.push_back({.capability = "host.commands", .level = *cmd});
+        }
         apply_mounts(out.edit);
         read_networks(out.edit);
         return out;

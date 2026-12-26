@@ -24,8 +24,7 @@ namespace node_detail {
 
 bool guest_shell_ready(const std::filesystem::path& dir, std::error_code& ec)
 {
-    return std::filesystem::is_regular_file(dir / "index.html", ec)
-           && std::filesystem::is_regular_file(dir / "pair.html", ec);
+    return std::filesystem::is_regular_file(dir / "index.html", ec);
 }
 
 void add_guest_roots(std::vector<std::filesystem::path>& sources, std::filesystem::path root)

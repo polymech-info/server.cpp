@@ -1,5 +1,7 @@
 #include "pm/node/admission.hpp"
+#include "pm/node/command_catalog.hpp"
 #include "pm/node/grants.hpp"
+#include "pm/server/options.hpp"
 #include "pm/node/guest_policy.hpp"
 #include "pm/node/identity_store.hpp"
 #include "pm/node/json_file_storage.hpp"
@@ -2594,6 +2596,101 @@ void test_m6_methods_and_input_control()
     }
 }
 
+void test_host_commands_capability_and_catalog()
+{
+    using namespace pm::node;
+    // 1. Registry + route mapping (independent of FEATURE_LLM).
+    const auto* spec = find_capability("host.commands");
+    CHECK(spec != nullptr);
+    CHECK(spec->status == CapabilityStatus::Active);
+    CHECK(spec->levels == LevelFamily::BinaryAsk);
+    CHECK(spec->resource_kind == "command");
+
+    CHECK(pm::server::route_grant("/v1/commands") == pm::server::RouteGrant::Commands);
+    CHECK(pm::server::route_grant("/v1/commands/run") == pm::server::RouteGrant::Commands);
+    CHECK(!pm::server::route_grant_allows(pm::server::RouteGrant::Commands, {"wake"}));
+    CHECK(pm::server::route_grant_allows(pm::server::RouteGrant::Commands, {"host.commands"}));
+    CHECK(!pm::server::route_enabled(pm::server::phone_features(), "/v1/commands"));
+    CHECK(pm::server::route_enabled(pm::server::node_features(), "/v1/commands"));
+
+    // 2. Per-command resource rules (`command:<id>`) + R1 default deny on empty list.
+    GrantPolicy pol;
+    pol.capabilities["host.commands"].rules.push_back(CapabilityRule{
+        .level = "use",
+        .resources = std::vector<ResourceRef>{{"command", "tanit.doctor"}},
+    });
+    const ArrivalContext arrival{.local_ipv4 = "192.168.1.10"};
+    CHECK(evaluate_grant(pol, {"host.commands", "run", "command:tanit.doctor"}, arrival).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(pol, {"host.commands", "run", "tanit.doctor"}, arrival).verdict == Verdict::Allow);
+    CHECK(evaluate_grant(pol, {"host.commands", "run", "command:tanit.ui.open"}, arrival).verdict == Verdict::Deny);
+
+    // Empty allowlist matches nothing (R1).
+    pol.capabilities["host.commands"].rules[0].resources = std::vector<ResourceRef>{};
+    CHECK(evaluate_grant(pol, {"host.commands", "run", "command:tanit.doctor"}, arrival).verdict == Verdict::Deny);
+
+    // Everything allows any command.
+    pol.capabilities["host.commands"].rules[0].resources = std::nullopt;
+    CHECK(evaluate_grant(pol, {"host.commands", "run", "command:tanit.ui.open"}, arrival).verdict == Verdict::Allow);
+
+    // 3. Built-in catalog + pure argv validator + binary safety.
+    namespace cmds = pm::node::commands;
+    CHECK(cmds::find_command("tanit.start") != nullptr);
+    CHECK(cmds::find_command("tanit.doctor") != nullptr);
+    CHECK(cmds::find_command("nonexistent.cmd") == nullptr);
+    CHECK(cmds::is_safe_binary_name("tanit-cli.exe"));
+    CHECK(!cmds::is_safe_binary_name("../evil.exe"));
+    CHECK(!cmds::is_safe_binary_name("sub/tanit-cli.exe"));
+    CHECK(!cmds::is_safe_binary_name("sub\\tanit-cli.exe"));
+
+    cmds::CommandSpec custom{
+        .id = "custom.scan",
+        .title = "Scan",
+        .group = "library",
+        .kind = cmds::CommandKind::Cli,
+        .binary = "tanit-cli.exe",
+        .fixed_argv = {"--no-gui", "scan"},
+        .args = {
+            {.name = "mount", .label = "Mount", .type = cmds::ArgType::VfsMount, .required = true, .flag = "--mount"},
+            {.name = "depth", .label = "Depth", .type = cmds::ArgType::Int, .required = false, .min_val = 1, .max_val = 5, .flag = "--depth"},
+            {.name = "mode", .label = "Mode", .type = cmds::ArgType::Enum, .required = false, .choices = {"fast", "full"}, .flag = "--mode"},
+            {.name = "dry", .label = "Dry", .type = cmds::ArgType::Bool, .required = false, .flag = "--dry-run"},
+        },
+    };
+    // Valid args build explicit argv.
+    const auto ok_res = cmds::validate_and_build_argv(
+        custom, {{"mount", "photos"}, {"depth", "3"}, {"mode", "fast"}, {"dry", "true"}});
+    CHECK(ok_res.ok);
+    CHECK(ok_res.argv.size() == 9);
+    CHECK(ok_res.argv[2] == "--mount");
+    CHECK(ok_res.argv[3] == "photos");
+    CHECK(ok_res.argv[8] == "--dry-run");
+
+    // Rejects unknown arg, missing required, traversal in mount, out-of-range int, bad enum, control chars.
+    CHECK(!cmds::validate_and_build_argv(custom, {{"mount", "photos"}, {"extra", "x"}}).ok);
+    CHECK(!cmds::validate_and_build_argv(custom, {}).ok);
+    CHECK(!cmds::validate_and_build_argv(custom, {{"mount", "../etc"}}).ok);
+    CHECK(!cmds::validate_and_build_argv(custom, {{"mount", "photos"}, {"depth", "99"}}).ok);
+    CHECK(!cmds::validate_and_build_argv(custom, {{"mount", "photos"}, {"mode", "shell;rm"}}).ok);
+    CHECK(!cmds::validate_and_build_argv(custom, {{"mount", "pho\ntos"}}).ok);
+
+    // 4. Owner IPC save decoder accepts host.commands.
+    const nlohmann::json save_ipc = {
+        {"action", "grant.set"},
+        {"kind", "save"},
+        {"id", "p-cmd"},
+        {"expected", 1},
+        {"capabilities", {{"host.commands", "on"}}},
+    };
+    const auto decoded = decode_pair_edit_grant_set(save_ipc);
+    CHECK(decoded);
+    bool found_cmd = false;
+    for (const auto& c : decoded->edit.capabilities) {
+        if (c.capability == "host.commands" && c.level == "on")
+            found_cmd = true;
+    }
+    CHECK(found_cmd);
+}
+
 } // namespace
 
 int main()
@@ -2616,6 +2713,7 @@ int main()
     test_m5_pairing_node_folders_and_reach();
     test_m1_to_m5_audit_regressions();
     test_m6_methods_and_input_control();
+    test_host_commands_capability_and_catalog();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";

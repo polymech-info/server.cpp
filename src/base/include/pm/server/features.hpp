@@ -24,6 +24,8 @@ struct ServerFeatures {
     bool search = true;
     /// Local Wake-on-LAN. The phone listener leaves this off.
     bool wake = true;
+    /// Node-level curated command catalog & runner. Independent of llm.
+    bool commands = true;
 };
 
 inline ServerFeatures phone_features()
@@ -39,6 +41,7 @@ inline ServerFeatures phone_features()
     features.tools = false;
     features.host = false;
     features.wake = false;
+    features.commands = false;
     return features;
 }
 
@@ -61,6 +64,8 @@ inline bool route_enabled(const ServerFeatures& features, std::string_view path)
         return features.audio;
     if (path.rfind("/v1/wake", 0) == 0)
         return features.wake;
+    if (path == "/v1/commands" || path.rfind("/v1/commands/", 0) == 0)
+        return features.commands;
     if (path == "/v1/host-tool-providers" || path == "/v1/browser/page-model/rank"
         || path == "/v1/ui/open-file" || path == "/v1/sysprobe")
         return features.host;
@@ -92,6 +97,7 @@ enum class RouteGrant {
     Video,
     InputControl,
     Wake,
+    Commands,
     Chat,
     Tools,
     FilesOrTools,
@@ -133,6 +139,8 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Audio;
     if (route_path_is(path, "/v1/wake"))
         return RouteGrant::Wake;
+    if (route_path_is(path, "/v1/commands"))
+        return RouteGrant::Commands;
     if (path.rfind("/v1/vfs", 0) == 0 || path == "/v1/lan/phone-vfs")
         return RouteGrant::Files;
     if (path.rfind("/v1/search/artifacts/", 0) == 0)
@@ -192,6 +200,9 @@ inline bool route_grant_allows(RouteGrant grant, const std::vector<std::string>&
         return capability_named(capabilities, "input.control");
     case RouteGrant::Wake:
         return capability_named(capabilities, "wake");
+    case RouteGrant::Commands:
+        return capability_named(capabilities, "host.commands")
+            || capability_named(capabilities, "commands");
     case RouteGrant::Chat:
         return capability_named(capabilities, "chat");
     case RouteGrant::Tools:
@@ -230,6 +241,8 @@ inline bool scope_enabled(const ServerFeatures& features, std::string_view scope
         return features.search;
     if (scope == "wake")
         return features.wake;
+    if (scope == "host.commands" || scope == "commands")
+        return features.commands;
     return false;
 }
 

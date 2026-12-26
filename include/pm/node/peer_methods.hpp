@@ -50,6 +50,10 @@ struct HostWakeInput {
     std::string mac;
 };
 
+struct HostCommandsInput {
+    std::string command_id;
+};
+
 struct ChatTurnInput {
     std::string preset;
 };
@@ -77,6 +81,14 @@ struct ChatTurnInput {
     return {"search", in.content ? "read" : "query", {}};
 }
 [[nodiscard]] inline GrantRequest needs_host_wake(const HostWakeInput&) { return {"host.wake", "send", {}}; }
+[[nodiscard]] inline GrantRequest needs_host_commands_list(const HostCommandsInput&)
+{
+    return {"host.commands", "list", {}};
+}
+[[nodiscard]] inline GrantRequest needs_host_commands_run(const HostCommandsInput& in)
+{
+    return {"host.commands", "run", in.command_id.empty() ? std::string{} : ("command:" + in.command_id)};
+}
 [[nodiscard]] inline GrantRequest needs_chat_turn(const ChatTurnInput&) { return {"chat.turn", "turn", {}}; }
 
 /// Helper to construct a peer `Method<In, Out>` row with a host-supplied typed handler.

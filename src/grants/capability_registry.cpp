@@ -36,6 +36,7 @@ const std::vector<CapabilitySpec>& capability_registry() noexcept
         {"tools.call", LevelFamily::BinaryAsk, "tool", "tools", CapabilityStatus::Active},
         {"search", LevelFamily::SearchAsk, "", "search", CapabilityStatus::Active},
         {"host.wake", LevelFamily::BinaryAsk, "", "wake", CapabilityStatus::Active},
+        {"host.commands", LevelFamily::BinaryAsk, "command", "commands", CapabilityStatus::Active},
         // Reserved capabilities round-trip intact and are never authorized.
         {"audio.playback", LevelFamily::BinaryAsk, "audio_out", "audio", CapabilityStatus::Reserved},
         {"video.control", LevelFamily::BinaryAsk, "video_in", "video", CapabilityStatus::Reserved},

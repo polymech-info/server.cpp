@@ -66,6 +66,7 @@ struct ListenOptions {
     features.tools = true;
     features.host = false;
     features.wake = true;
+    features.commands = true;
     return features;
 }
 

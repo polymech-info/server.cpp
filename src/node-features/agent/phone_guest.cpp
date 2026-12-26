@@ -98,7 +98,7 @@ std::string request_rel(const httplib::Request& req)
     if (path.empty() || path == "/")
         return "index.html";
     if (path == "/pair" || path == "/pair/")
-        return "pair.html";
+        return "index.html";
     if (!path.empty() && path.front() == '/')
         path.erase(path.begin());
     return path;

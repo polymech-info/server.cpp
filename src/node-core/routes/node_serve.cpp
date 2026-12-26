@@ -1,6 +1,7 @@
 #include "pm/node/node_serve.hpp"
 
 #include "pm/node/agent_forward.hpp"
+#include "pm/node/command_routes.hpp"
 #include "pm/node/desktop_gate.hpp"
 #include "pm/node/desktop_run.hpp"
 #include "pm/node/lan_routes.hpp"
@@ -91,7 +92,7 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
             forward_agent_request(options, req, res, gate);
             return;
         }
-        if (gate && !media_cli::node_detail::desktop_authorize(options, req, res))
+        if ((gate || options.lan) && !media_cli::node_detail::desktop_authorize(options, req, res))
             return;
         res.status = 200;
         res.set_content(preset_models_json().dump(), "application/json");
@@ -104,6 +105,8 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
     if (options.features.wake)
         media_cli::node_detail::register_wake_routes(server, require_v1_auth, options.port,
                                                      options.lan ? (options.lan_port > 0 ? options.lan_port : 8093) : 0);
+    if (options.features.commands)
+        media_cli::node_detail::register_command_routes(server, require_v1_auth);
     mount_agent_forward(server, options);
 }
 
@@ -147,6 +150,7 @@ int run_node_serve(const pm::server::ListenOptions& incoming)
     grant("video", options.features.video);
     grant("input.control", options.features.video_control);
     grant("wake", options.features.wake);
+    grant("host.commands", options.features.commands);
     grant("chat", options.features.llm);
     grant("tools", options.features.tools);
     if (options.serve_api_key.empty()) {

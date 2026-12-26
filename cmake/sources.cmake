@@ -22,6 +22,7 @@ function(pm_node_core_sources out_var)
     "${_root}/src/folders/plan_folders.cpp"
     "${_root}/src/runtime/runtime_node.cpp"
     "${_root}/src/methods/methods.cpp"
+    "${_root}/src/node-features/commands/command_catalog.cpp"
     PARENT_SCOPE)
 endfunction()
 
@@ -104,7 +105,9 @@ function(pm_server_agent_sources out_var)
     "${_root}/src/node-features/audio/node_audio.cpp"
     "${_root}/src/node-features/video/node_video.cpp"
     "${_root}/src/node-features/wake/wake_lan.cpp"
+    "${_root}/src/node-features/wake/wake_start.cpp"
     "${_root}/src/node-features/wake/node_wake.cpp"
+    "${_root}/src/node-features/commands/node_commands.cpp"
     "${_agent}/node_host.cpp"
     "${_agent}/node_logs.cpp"
     PARENT_SCOPE)

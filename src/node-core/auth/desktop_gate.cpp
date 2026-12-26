@@ -37,6 +37,8 @@ const char* grant_name(pm::server::RouteGrant grant)
         return "input.control";
     case pm::server::RouteGrant::Wake:
         return "wake";
+    case pm::server::RouteGrant::Commands:
+        return "host.commands";
     case pm::server::RouteGrant::Chat:
         return "chat";
     case pm::server::RouteGrant::Tools:
@@ -107,6 +109,11 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
     }
 
     if (serve_key_matches(options, secrets)) {
+        if (!machine_local_request(req)) {
+            deny(res, 403, "the serve key is local-only", "invalid_request_error",
+                 "insufficient_scope");
+            return false;
+        }
         if (pm::server::route_grant_allows(grant, options.serve_capabilities))
             return true;
         deny(res, 403, "the serve key was not granted that route", "invalid_request_error",
@@ -176,6 +183,28 @@ bool desktop_authorize(const pm::server::ListenOptions& options, const httplib::
             case pm::server::RouteGrant::Wake:
                 ok = holds("wake", RouteResource::Wake);
                 break;
+            case pm::server::RouteGrant::Commands: {
+                lan::DeviceAuth dev;
+                if (!g_lan->authorize(secret, dev))
+                    break;
+                known = true;
+                if (peer_id.empty())
+                    peer_id = dev.id;
+                if (auto* node = pm::node::active_node()) {
+                    if (auto found = node->peers().find(dev.id); found && found->has_value()) {
+                        const auto& pol = (*found)->allow_peer;
+                        const auto cmd_dec = pm::node::describe_grant(pol, "host.commands", "list", arrived);
+                        const auto wake_dec = pm::node::describe_grant(pol, "host.wake", "start", arrived);
+                        ok = cmd_dec.verdict == pm::node::Verdict::Allow
+                             || cmd_dec.verdict == pm::node::Verdict::Ask
+                             || wake_dec.verdict == pm::node::Verdict::Allow
+                             || wake_dec.verdict == pm::node::Verdict::Ask;
+                    }
+                }
+                if (!ok)
+                    ok = holds("wake", RouteResource::Wake);
+                break;
+            }
             case pm::server::RouteGrant::Chat:
                 ok = holds("chat", RouteResource::Chat);
                 break;
