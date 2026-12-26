@@ -15,6 +15,7 @@
 #include "pm/node/peer_record.hpp"
 #include "pm/server/features.hpp"
 #include "pm/node/folders.hpp"
+#include "pm/server/shared_folder.hpp"
 #include "pm/node/pairing.hpp"
 #include "pm/node/preset_sharing.hpp"
 #include "pm/node/profile_paths.hpp"
@@ -2058,6 +2059,25 @@ void test_m5_pairing_node_folders_and_reach()
         CHECK(published->changed);
         CHECK(published->next.folders.size() == 1);
         CHECK(published->next.folders.front().mount == "photos");
+        FolderCatalog unlabeled;
+        unlabeled.folders.push_back({
+            .path = "C:\\Users\\zx\\Desktop\\notes",
+            .share = true,
+        });
+        const auto roots = pm::server::vfs_roots_from_folders(unlabeled);
+        CHECK(roots.size() == 1);
+        CHECK(roots.front().name == "notes");
+        CHECK(roots.front().label == "notes");
+        FolderCatalog path_label;
+        path_label.folders.push_back({
+            .path = "C:\\Users\\zx\\Desktop\\notes",
+            .label = "C:\\Users\\zx\\Desktop\\notes",
+            .share = true,
+        });
+        const auto labeled = pm::server::vfs_roots_from_folders(path_label);
+        CHECK(labeled.size() == 1);
+        CHECK(labeled.front().name == "notes");
+        CHECK(labeled.front().label == "notes");
         const auto again = plan_publish(published->next, {.path = "/sdcard/Photos", .label = "Photos", .share = true});
         CHECK(again);
         CHECK(!again->changed);

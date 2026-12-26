@@ -112,7 +112,10 @@ void mount_node(httplib::Server& server, const pm::server::ListenOptions& option
 int run_node_serve(const pm::server::ListenOptions& incoming)
 {
     pm::server::ListenOptions options = incoming;
+    const bool want_video_control = incoming.features.video_control;
     options.features = pm::server::node_features();
+    if (want_video_control && options.features.video)
+        options.features.video_control = true;
     if (options.service.empty())
         options.service = "tanit-node";
     if (const std::string err = pm::server::validate(options); !err.empty()) {
@@ -170,6 +173,8 @@ int run_node_serve(const pm::server::ListenOptions& incoming)
             out << "; lan=on";
         if (options.features.audio)
             out << "; audio=" << options.audio_sample_rate << "/" << options.audio_bits;
+        if (options.features.video_control)
+            out << "; control=on";
         out << ")\n  stop: Ctrl+C\n" << std::flush;
         logger::info(std::string("node serve listening on ") + base);
     };
