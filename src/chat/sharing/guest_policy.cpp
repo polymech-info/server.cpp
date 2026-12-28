@@ -21,6 +21,7 @@ bool GuestPolicy::is_allowed_v1_route(std::string_view method, std::string_view 
     }
     if (method == "POST") {
         return path == "/v1/chat/completions"
+            || path == "/v1/responses"
             || path == "/v1/chat/ask"
             || path == "/v1/chat/consent"
             || path == "/v1/chat/sessions"

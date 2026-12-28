@@ -79,7 +79,8 @@ inline bool route_enabled(const ServerFeatures& features, std::string_view path)
     if (path == "/v1/credit" || path.rfind("/v1/chat/", 0) == 0
         || path.rfind("/v1/speak", 0) == 0 || path.rfind("/v1/realtime/", 0) == 0
         || path.rfind("/v1/live/", 0) == 0
-        || path == "/v1/chat/completions")
+        || path == "/v1/chat/completions"
+        || path == "/v1/responses")
         return features.llm;
     if (path.rfind("/v1/", 0) == 0)
         return false;
@@ -157,7 +158,8 @@ inline RouteGrant route_grant(std::string_view path)
         return RouteGrant::Tools;
     if (path == "/v1/credit" || path == "/v1/speak" || path == "/v1/speak/stop"
         || path == "/v1/speak/pause" || path == "/v1/speak/resume"
-        || path == "/v1/chat/completions" || path == "/v1/chat/commands"
+        || path == "/v1/chat/completions" || path == "/v1/responses"
+        || path == "/v1/chat/commands"
         || path == "/v1/chat/events" || path == "/v1/chat/consent"
         || path == "/v1/chat/ask" || path == "/v1/chat/skills"
         || path == "/v1/chat/recent-paths" || path == "/v1/chat/xblox-artifacts"

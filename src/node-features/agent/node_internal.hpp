@@ -269,6 +269,16 @@ std::wstring wide_from_utf8(const std::string& text);
 void register_host_routes(httplib::Server& svr, const AuthFn& require_v1_auth);
 void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, InflightGate& gate,
                          const AuthFn& require_v1_auth);
+void register_responses_routes(httplib::Server& svr, const AgentServerOptions& opt, InflightGate& gate,
+                               const AuthFn& require_v1_auth);
+bool looks_like_preset(const std::string& model_or_preset);
+void apply_request_provider_overrides(const httplib::Request& req,
+                                      const nlohmann::json& body,
+                                      std::string& api_key,
+                                      std::string& base_url);
+int serve_budget_ms(const AgentServerOptions& opt);
+void respond_queue_full(httplib::Response& res, bool expired);
+bool lan_completion_without_tools(const httplib::Request& req, const std::string& serve_api_key);
 void register_chat_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                           const std::function<std::vector<media_cli::VfsRoot>()>& shared_roots);
 void register_realtime_routes(httplib::Server& svr, const AgentServerOptions& opt,

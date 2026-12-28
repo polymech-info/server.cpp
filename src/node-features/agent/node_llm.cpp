@@ -1255,6 +1255,8 @@ void register_llm_routes(httplib::Server& svr, const AgentServerOptions& opt, In
                  res.status = 200;
                  res.set_content(completion_success_json(outcome).dump(), "application/json");
              });
+
+    register_responses_routes(svr, opt, gate, require_v1_auth);
 }
 } // namespace node_detail
 } // namespace media_cli

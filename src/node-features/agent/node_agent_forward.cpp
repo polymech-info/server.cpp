@@ -64,6 +64,7 @@ bool agent_route(std::string_view path)
     static constexpr std::string_view k_paths[] = {
         "/v1/models",
         "/v1/chat/completions",
+        "/v1/responses",
         "/v1/chat/consent",
         "/v1/chat/events",
         "/v1/chat/ask",
@@ -430,6 +431,7 @@ void mount_agent_forward(httplib::Server& server, const pm::server::ListenOption
     };
     static constexpr std::string_view k_paths[] = {
         "/v1/chat/completions",
+        "/v1/responses",
         "/v1/chat/consent",
         "/v1/chat/events",
         "/v1/chat/ask",

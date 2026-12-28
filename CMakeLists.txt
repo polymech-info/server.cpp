@@ -78,6 +78,9 @@ add_library(pm-node-core STATIC ${_pm_node_core_sources})
 target_include_directories(pm-node-core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../commons.cpp/src")
+if(TARGET pm-commons-lib)
+  target_link_libraries(pm-node-core PUBLIC pm-commons-lib)
+endif()
 target_compile_features(pm-node-core PUBLIC cxx_std_20)
 if(MSVC)
   target_compile_definitions(pm-node-core PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

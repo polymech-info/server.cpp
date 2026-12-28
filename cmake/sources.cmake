@@ -16,6 +16,8 @@ function(pm_node_core_sources out_var)
     "${_root}/src/grants/plan_grant_edit.cpp"
     "${_root}/src/grants/peer_consent.cpp"
     "${_root}/src/chat/sharing/guest_policy.cpp"
+    "${_root}/src/chat/responses_policy.cpp"
+    "${_root}/src/chat/tool_registry.cpp"
     "${_root}/src/admission/admit.cpp"
     "${_root}/src/leases/leases.cpp"
     "${_root}/src/pairing/pairing.cpp"
@@ -99,6 +101,7 @@ function(pm_server_agent_sources out_var)
   set(${out_var}
     "${_agent}/node.cpp"
     "${_agent}/node_llm.cpp"
+    "${_agent}/node_responses.cpp"
     "${_agent}/node_chat.cpp"
     "${_agent}/node_realtime.cpp"
     "${_agent}/node_live.cpp"

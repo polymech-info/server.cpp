@@ -3,6 +3,8 @@
 #include "pm/node/grants.hpp"
 #include "pm/server/options.hpp"
 #include "pm/node/guest_policy.hpp"
+#include "pm/node/responses_policy.hpp"
+#include "pm/node/tool_registry.hpp"
 #include "pm/node/identity_store.hpp"
 #include "pm/node/json_file_storage.hpp"
 #include "pm/node/leases.hpp"
@@ -129,10 +131,98 @@ void test_guest_policy()
 
     // T12: guest allowlist
     CHECK(policy.is_allowed_v1_route("POST", "/v1/chat/completions"));
+    CHECK(policy.is_allowed_v1_route("POST", "/v1/responses"));
     CHECK(policy.is_allowed_v1_route("GET", "/v1/models"));
     CHECK(policy.is_allowed_v1_route("DELETE", "/v1/chat/session"));
     CHECK(!policy.is_allowed_v1_route("GET", "/v1/vfs/mounts"));
     CHECK(!policy.is_allowed_v1_route("POST", "/v1/audio/capture"));
+}
+
+void test_responses_tool_intersection()
+{
+    using pm::node::chat::PeerToolAuthority;
+    using pm::node::chat::RequestedResponseTool;
+    using pm::node::chat::ResponsesToolKind;
+    using pm::node::chat::plan_responses_tools;
+
+    RequestedResponseTool files;
+    files.kind = ResponsesToolKind::TanitBuiltin;
+    files.tanit_pack = "files";
+    files.name = "tanit:files";
+
+    PeerToolAuthority owner;
+    owner.is_owner_loopback = true;
+    owner.expanded_tanit_candidates = {"write_file", "file_read"};
+    const auto owner_plan = plan_responses_tools({files}, owner);
+    CHECK(owner_plan.tanit_allowed.size() == 2);
+    CHECK(owner_plan.tanit_ask.empty());
+
+    RequestedResponseTool empty_allow = files;
+    empty_allow.allowed_tools_set = true;
+    const auto empty_plan = plan_responses_tools({empty_allow}, owner);
+    CHECK(empty_plan.tanit_allowed.empty());
+
+    RequestedResponseTool unknown = files;
+    unknown.allowed_tools_set = true;
+    unknown.allowed_tools = {"run"};
+    const auto unknown_plan = plan_responses_tools({unknown}, owner);
+    CHECK(unknown_plan.tanit_allowed.empty());
+    CHECK(!unknown_plan.denied.empty());
+    CHECK(unknown_plan.denied.front().reason == "tool_not_in_pack");
+
+    PeerToolAuthority peer;
+    peer.is_owner_loopback = false;
+    peer.has_peer_policy = true;
+    peer.expanded_tanit_candidates = {"write_file"};
+    peer.peer_policy.capabilities["tools.call"] = pm::node::CapabilityPolicy{
+        .rules = {pm::node::CapabilityRule{.level = "off"}},
+    };
+    const auto denied_plan = plan_responses_tools({files}, peer);
+    CHECK(denied_plan.tanit_allowed.empty());
+    CHECK(denied_plan.tanit_ask.empty());
+
+    peer.peer_policy.capabilities["tools.call"] = pm::node::CapabilityPolicy{
+        .rules = {pm::node::CapabilityRule{.level = "ask"}},
+    };
+    const auto ask_plan = plan_responses_tools({files}, peer);
+    CHECK(ask_plan.tanit_allowed.empty());
+    CHECK(ask_plan.tanit_ask.size() == 1);
+
+    RequestedResponseTool mcp;
+    mcp.kind = ResponsesToolKind::Mcp;
+    mcp.server_label = "demo";
+    mcp.server_url = "http://127.0.0.1:9/mcp";
+    const auto mcp_plan = plan_responses_tools({mcp}, peer);
+    CHECK(mcp_plan.mcp_servers.empty());
+    CHECK(!mcp_plan.denied.empty());
+    CHECK(mcp_plan.denied.front().reason == "remote_mcp_url_forbidden");
+
+    peer.daemon_no_tools = true;
+    const auto mcp_no_tools = plan_responses_tools({mcp}, peer);
+    CHECK(mcp_no_tools.mcp_servers.empty());
+    CHECK(!mcp_no_tools.denied.empty());
+    CHECK(mcp_no_tools.denied.front().reason == "remote_mcp_url_forbidden");
+
+    RequestedResponseTool weather;
+    weather.kind = ResponsesToolKind::Function;
+    weather.name = "Write_File";
+    PeerToolAuthority owner_tools;
+    owner_tools.is_owner_loopback = true;
+    owner_tools.expanded_tanit_candidates = {"write_file"};
+    const auto collide_plan = plan_responses_tools({files, weather}, owner_tools);
+    const auto collide_registry = pm::node::chat::build_tool_registry(collide_plan);
+    CHECK(!collide_registry.ok);
+
+    RequestedResponseTool lookup;
+    lookup.kind = ResponsesToolKind::Function;
+    lookup.name = "get_weather";
+    const auto mixed_plan = plan_responses_tools({files, lookup}, owner_tools);
+    const auto mixed_registry = pm::node::chat::build_tool_registry(mixed_plan);
+    CHECK(mixed_registry.ok);
+    CHECK(pm::node::chat::find_tool_executor(mixed_registry.registry, "GET_WEATHER")
+          == pm::node::chat::ToolExecutor::Client);
+    CHECK(pm::node::chat::find_tool_executor(mixed_registry.registry, "write_file")
+          == pm::node::chat::ToolExecutor::Tanit);
 }
 
 void test_grant_evaluate_and_per_device_rules()
@@ -2698,6 +2788,7 @@ int main()
     test_atomic_write_probe();
     test_profile_paths();
     test_guest_policy();
+    test_responses_tool_intersection();
     test_grant_evaluate_and_per_device_rules();
     test_peer_book_uses_atomic_write();
     test_peer_codec_v4_roundtrip();

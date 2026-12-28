@@ -239,7 +239,7 @@ int run_llm_agent_openai_server(const AgentServerOptions& opt)
         const std::string base = "http://" + listen_options.host + ":"
             + std::to_string(listen_options.port);
         out << "llm agent --serve: " << base
-            << "  (GET /health, GET /v1/models, POST /v1/chat/completions,"
+            << "  (GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/responses,"
             << " POST /v1/llm/each, POST /v1/llm/decide, GET /v1/video/status,"
             << " GET /v1/audio/sources, GET /v1/audio/outputs; concurrency="
             << options.concurrency << "; max_waiting=" << max_waiting
