@@ -3,6 +3,7 @@
 
 #include "constants.hpp"
 #include "llm/gpt_live_session.hpp"
+#include "llm/agent_runner_log.hpp"
 #if defined(FEATURE_VIDEO) && FEATURE_VIDEO
 #include "pm/video/capture.hpp"
 #include "pm/video/screen.hpp"
@@ -411,6 +412,68 @@ void register_live_routes(httplib::Server& svr, const AgentServerOptions& opt,
         logger::debug(std::string("live start model=") + request.model
                       + " video=" + (request.video_on ? "on" : "off")
                       + " source=" + (request.video_input.empty() ? "(none)" : request.video_input));
+
+        request.on_transcript = [epoch](media::llm::gpt_live::TranscriptEvent kind, const std::string& text) {
+            using Event = media::llm::gpt_live::TranscriptEvent;
+            if (kind == Event::UserDelta || kind == Event::UserDone) {
+                live_emit(epoch, "liveUserTranscript", nlohmann::json::array({text, kind == Event::UserDone}));
+                return;
+            }
+            if (kind == Event::AssistantDelta) {
+                live_emit(epoch, "liveTranscriptDelta", nlohmann::json::array({text}));
+                return;
+            }
+            live_emit(epoch, "liveResponseDone", nlohmann::json::array());
+        };
+        request.on_agent_started = [epoch](const std::string& call_id, const std::string& goal) {
+            std::string name = goal;
+            const auto cut = name.find('\n');
+            if (cut != std::string::npos)
+                name.resize(cut);
+            if (name.size() > 64)
+                name.resize(64);
+            if (name.empty())
+                name = "live task";
+            live_emit(epoch, "agentStarted", nlohmann::json::array({
+                {{"id", call_id}, {"name", name}, {"display_name", name}, {"instruction", goal}},
+            }));
+            live_emit(epoch, "appendText", nlohmann::json::array({
+                {{"role", "tool"}, {"text", std::string("[agent] handover → ") + name}},
+            }));
+        };
+        request.on_agent_event = [epoch](const media::llm::agent::Event& e) {
+            using K = media::llm::agent::Event::Kind;
+            if (e.kind == K::ToolCall) {
+                live_emit(epoch, "appendText", nlohmann::json::array({
+                    {{"role", "tool"},
+                     {"text", std::string("[agent] ⚡ ") + e.tool_name},
+                     {"toolRunning", true}},
+                }));
+                return;
+            }
+            if (e.kind == K::ToolResult) {
+                live_emit(epoch, "appendText", nlohmann::json::array({
+                    {{"role", "tool"},
+                     {"text", std::string("[agent] ⚡ ") + e.tool_name
+                          + media::llm::agent::format_agent_tool_result_status(e.payload)}},
+                }));
+                return;
+            }
+            if (e.kind == K::Thinking && !e.text.empty()) {
+                live_emit(epoch, "appendText", nlohmann::json::array({
+                    {{"role", "tool"}, {"text", std::string("[agent] 💭 ") + e.text}},
+                }));
+                return;
+            }
+            if (e.kind == K::AssistantText && !e.text.empty()) {
+                live_emit(epoch, "appendText", nlohmann::json::array({
+                    {{"role", "assistant"}, {"text", std::string("[agent] ") + e.text}},
+                }));
+            }
+        };
+        request.on_agent_done = [epoch](const std::string& call_id, bool ok, const std::string& error) {
+            live_emit(epoch, "agentDone", nlohmann::json::array({call_id, ok, error}));
+        };
 
         try {
             std::thread([epoch, started_call, request = std::move(request), consent_ui = opt.consent_ui,

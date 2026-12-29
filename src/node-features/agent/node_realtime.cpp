@@ -214,7 +214,8 @@ PmChatRtCallbacks rt_callbacks(RtLive* live)
         if (!live)
             return;
         const std::string name = rt_text(goal);
-        nlohmann::json agent{{"id", rt_text(call_id)}, {"name", name}, {"display_name", name}};
+        nlohmann::json agent{{"id", rt_text(call_id)}, {"name", name}, {"display_name", name},
+                             {"instruction", name}};
         rt_emit_for(live->epoch, audio_method_name(AudioMethod::AgentStarted), nlohmann::json::array({std::move(agent)}));
     };
     cb.on_agent_result = [](const char* call_id, const char* output_json, void* ud) {
