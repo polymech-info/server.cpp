@@ -13,8 +13,13 @@
 #include "json/json_utils.hpp"
 #include "launcher_commands.hpp"
 #include "commands/command_control.hpp"
+#include "logging/logger.h"
 #include "process/process_runner.hpp"
 #include "../wake/wake_start.hpp"
+
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+#include "ipc/cmd_ipc.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -481,7 +486,8 @@ std::string launcher_entry_kind(const media::launcher::LauncherEntry& e)
         return "variable";
     if (e.toggle)
         return "toggle";
-    if (e.executable.empty() && e.shellLine.empty() && !e.appCommand.empty())
+    if (e.executable.empty() && e.shellLine.empty()
+        && (!e.appCommand.empty() || !e.openUrl.empty() || !e.openPath.empty()))
         return "app";
     return "command";
 }
@@ -514,11 +520,123 @@ nlohmann::json launcher_entry_to_json(const media::launcher::LauncherEntry& e, C
     };
 }
 
-CommandExecResult execute_launcher_entry(const media::launcher::LauncherEntry& raw_entry, int wait_ms)
+#if defined(_WIN32)
+struct UiAppCommandRequest {
+    std::string command;
+    nlohmann::json args = nlohmann::json::object();
+};
+
+[[nodiscard]] std::optional<UiAppCommandRequest> plan_ui_app_command(
+    const media::launcher::LauncherEntry& e,
+    const nlohmann::json& supplied_args)
+{
+    UiAppCommandRequest req;
+    if (!e.userDataJson.empty()) {
+        const nlohmann::json parsed = media::json::try_parse(e.userDataJson);
+        if (parsed.is_object())
+            req.args = parsed;
+    }
+    if (supplied_args.is_object()) {
+        for (auto it = supplied_args.begin(); it != supplied_args.end(); ++it)
+            req.args[it.key()] = it.value();
+    }
+    if (!e.id.empty())
+        req.args["sourceId"] = e.id;
+
+    if (!e.appCommand.empty()) {
+        const std::size_t pipe = e.appCommand.find('|');
+        if (pipe != std::string::npos) {
+            req.command = e.appCommand.substr(0, pipe);
+            const std::string inline_extra = e.appCommand.substr(pipe + 1);
+            if (!inline_extra.empty() && !req.args.contains("extra"))
+                req.args["extra"] = inline_extra;
+        } else {
+            req.command = e.appCommand;
+        }
+        return req;
+    }
+    if (!e.openUrl.empty()) {
+        req.command = "openurl";
+        req.args["url"] = media::process::narrow_utf8(e.openUrl);
+        return req;
+    }
+    if (!e.openPath.empty()) {
+        req.command = "open";
+        req.args["path"] = media::process::narrow_utf8(e.openPath);
+        return req;
+    }
+    return std::nullopt;
+}
+
+CommandExecResult forward_ui_app_command(const UiAppCommandRequest& req, int wait_ms)
+{
+    CommandExecResult out;
+#if defined(FEATURE_COMMAND_IPC_NEXT) && FEATURE_COMMAND_IPC_NEXT
+    const auto started = std::chrono::steady_clock::now();
+    const int timeout_ms = std::clamp(wait_ms > 0 ? wait_ms : 8000, 500, 15000);
+    bool saw_ui = false;
+    std::string last_error;
+
+    for (const auto& inst : media::cmd_ipc::list_instances()) {
+        if (inst.kind != media::cmd_ipc::ProcessKind::Ui)
+            continue;
+        saw_ui = true;
+        nlohmann::json reply;
+        std::string err;
+        const bool sent = media::cmd_ipc::send_action(
+            inst,
+            "app_cmd",
+            {
+                {"command", req.command},
+                {"args", req.args},
+            },
+            reply,
+            err,
+            timeout_ms);
+        if (sent && reply.value("type", std::string{}) == "app_cmd_ack") {
+            out.ok = true;
+            out.state = "started";
+            out.output = "Sent " + req.command + " to Tanit (" + inst.id + ")";
+            out.waited_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - started)
+                                                 .count());
+            logger::info("[node.commands] app_cmd '" + req.command + "' -> " + inst.id);
+            return out;
+        }
+        const std::string reply_err = reply.is_object() ? reply.value("error", std::string{}) : std::string{};
+        last_error = !reply_err.empty() ? reply_err : (!err.empty() ? err : req.command + " was not accepted");
+        logger::warn("[node.commands] app_cmd '" + req.command + "' -> " + inst.id + " failed: " + last_error);
+    }
+
+    out.waited_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - started)
+                                         .count());
+    if (!saw_ui) {
+        out.state = "needs_ui";
+        out.error = "No open Tanit window was found for " + req.command + ".";
+        return out;
+    }
+    out.state = "failed";
+    out.error = last_error.empty() ? (req.command + " was not accepted by the Tanit window.") : last_error;
+    return out;
+#else
+    (void)wait_ms;
+    out.state = "needs_ui";
+    out.error = "This command runs inside the Tanit desktop window (" + req.command + "), and command IPC is disabled.";
+    return out;
+#endif
+}
+#endif
+
+CommandExecResult execute_launcher_entry(
+    const media::launcher::LauncherEntry& raw_entry,
+    const nlohmann::json& supplied_args,
+    int wait_ms)
 {
     CommandExecResult out;
 #if !defined(_WIN32)
     (void)raw_entry;
+    (void)supplied_args;
     (void)wait_ms;
     out.state = "failed";
     out.error = "command execution is only supported on Windows";
@@ -539,7 +657,9 @@ CommandExecResult execute_launcher_entry(const media::launcher::LauncherEntry& r
         return out;
     }
 
-    if (raw_entry.toggle && media::command_control::is_command_running(raw_entry.id)) {
+    if (raw_entry.toggle
+        && (!raw_entry.executable.empty() || !raw_entry.shellLine.empty())
+        && media::command_control::is_command_running(raw_entry.id)) {
         media::command_control::stop_command_by_id(raw_entry.id, "node.commands");
         out.ok = true;
         out.state = "stopped";
@@ -551,14 +671,10 @@ CommandExecResult execute_launcher_entry(const media::launcher::LauncherEntry& r
     media::launcher::resolve_entry_variables(e);
 
     if (e.executable.empty() && e.shellLine.empty()) {
+        if (const auto ui_req = plan_ui_app_command(e, supplied_args))
+            return forward_ui_app_command(*ui_req, wait_ms);
         out.state = "needs_ui";
-        if (!e.appCommand.empty()) {
-            out.error = "This command runs inside the Tanit desktop window (" + e.appCommand + ").";
-        } else if (!e.openUrl.empty() || !e.openPath.empty()) {
-            out.error = "This command opens a desktop window or link.";
-        } else {
-            out.error = "This command has no executable action.";
-        }
+        out.error = "This command has no executable action.";
         return out;
     }
 
@@ -694,8 +810,16 @@ void register_command_routes(httplib::Server& svr, const CommandAuthFn& require_
                 write_json(res, route_error("too many commands already running"), 429);
                 return;
             }
+            nlohmann::json supplied_args = nlohmann::json::object();
+            if (body.contains("args") && !body["args"].is_null()) {
+                if (!body["args"].is_object()) {
+                    write_json(res, route_error("args must be an object"), 400);
+                    return;
+                }
+                supplied_args = body["args"];
+            }
             const int wait_ms = body.value("waitMs", body.value("wait_ms", 30000));
-            const CommandExecResult exec = execute_launcher_entry(*entry, wait_ms);
+            const CommandExecResult exec = execute_launcher_entry(*entry, supplied_args, wait_ms);
             nlohmann::json out{
                 {"ok", exec.ok},
                 {"id", entry->id},

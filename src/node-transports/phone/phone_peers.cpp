@@ -148,6 +148,65 @@ Result<pm::lan::Peer> set_access(const PhoneProfile& profile, const std::string&
     return saved;
 }
 
+Result<pm::lan::Peer> save_access_payload(const PhoneProfile& profile, const std::string& id,
+                                          const std::string& payload_json)
+{
+    std::lock_guard<std::mutex> hold(folder_mu);
+    const auto current = find_peer(profile, id);
+    if (!current)
+        return current.error();
+
+    const nlohmann::json doc = nlohmann::json::parse(payload_json.empty() ? "{}" : payload_json, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object())
+        return fail("access payload is not valid");
+
+    GrantEdit edit;
+    if (doc.contains("expected_revision")) {
+        if (!doc["expected_revision"].is_number_integer())
+            return fail("expected_revision is not valid");
+        edit.expected_revision = doc["expected_revision"].get<int>();
+    } else {
+        edit.expected_revision = current->allow_peer.revision;
+    }
+
+    if (doc.contains("capabilities")) {
+        if (!doc["capabilities"].is_object())
+            return fail("capabilities must be an object");
+        for (auto it = doc["capabilities"].begin(); it != doc["capabilities"].end(); ++it) {
+            if (!it.value().is_string())
+                return fail(it.key() + " is not valid");
+            const std::string& cap = it.key();
+            const std::string level = it.value().get<std::string>();
+            if (cap != "chat.turn" && cap != "tools.call" && level != "off") {
+                if (const auto refused = refuse_guest_files(*current); !refused)
+                    return refused.error();
+            }
+            edit.capabilities.push_back(CapabilityEdit{.capability = cap, .level = level});
+        }
+    }
+
+    if (doc.contains("networks")) {
+        if (!doc["networks"].is_array())
+            return fail("networks must be a list");
+        std::vector<std::string> networks;
+        networks.reserve(doc["networks"].size());
+        for (const auto& item : doc["networks"]) {
+            if (!item.is_string())
+                return fail("network is not valid");
+            networks.push_back(item.get<std::string>());
+        }
+        edit.peer_networks = std::move(networks);
+    }
+
+    auto saved = save_edit(profile, id, std::move(edit), "could not update access");
+    if (!saved)
+        return saved;
+    note(false, "[phone-vfs] save_access peer=" + saved->id
+                    + " caps=" + std::to_string(doc.contains("capabilities") ? doc["capabilities"].size() : 0)
+                    + " revision=" + std::to_string(saved->allow_peer.revision));
+    return saved;
+}
+
 Result<pm::lan::Peer> set_mounts(const PhoneProfile& profile, const std::string& id,
                                  const std::vector<std::string>& mounts)
 {
@@ -413,6 +472,15 @@ PeerUpdateResult phone_lan_set_access(const std::string& profile_dir, const std:
         .search = search,
     };
     return update_reply(set_access(*profile, id, options), profile_dir);
+}
+
+PeerUpdateResult phone_lan_save_access(const std::string& profile_dir, const std::string& id,
+                                       const std::string& payload_json)
+{
+    const auto profile = open_profile(profile_dir);
+    if (!profile)
+        return update_refused(profile.error());
+    return update_reply(save_access_payload(*profile, id, payload_json), profile_dir);
 }
 
 bool phone_lan_set_mounts(const std::string& profile_dir, const std::string& id,

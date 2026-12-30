@@ -98,6 +98,11 @@ bool phone_lan_ensure_peer(const std::string& profile_dir, const std::string& ke
                                                     const std::string& audio, const std::string& video,
                                                     const std::string& search);
 
+/// Capability-generic owner edit matching desktop's `save_paired_device_access`.
+/// @p payload_json accepts `{"capabilities": {"<id>": "<level>", ...}, "networks": [...], "expected_revision": N}`.
+[[nodiscard]] PeerUpdateResult phone_lan_save_access(const std::string& profile_dir, const std::string& id,
+                                                     const std::string& payload_json);
+
 /// True when @p path is a real directory that may be published. The Tanit
 /// profile and folders inside it may. A parent of the profile may not.
 /// The check uses the canonical directory.

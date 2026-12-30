@@ -83,6 +83,10 @@ bool fill_video_update(const nlohmann::json& body, VideoStreamCaptureUpdate& upd
     };
     if (!take_bool("includeCursor", "include_cursor", upd.include_cursor))
         return false;
+    if (!take_bool("adaptiveScale", "adaptive_scale", upd.adaptive_scale))
+        return false;
+    if (!take_int("scaleRung", "scale_rung", upd.scale_rung))
+        return false;
     if (body.contains("encoder")) {
         if (!body["encoder"].is_string())
             return fail("encoder must be a string");
