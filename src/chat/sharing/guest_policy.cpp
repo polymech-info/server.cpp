@@ -16,6 +16,7 @@ bool GuestPolicy::is_allowed_v1_route(std::string_view method, std::string_view 
             || path == "/v1/credit"
             || path == "/v1/chat/credit"
             || path == "/v1/chat/sessions"
+            || path == "/v1/chat/sessions/search"
             || path == "/v1/chat/session"
             || path == "/v1/chat/events";
     }

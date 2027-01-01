@@ -648,6 +648,46 @@ void register_chat_routes(httplib::Server& svr, const AuthFn& require_v1_auth,
                             "application/json");
     });
 
+    svr.Get("/v1/chat/sessions/search", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
+        if (!require_v1_auth(req, res))
+            return;
+        const std::string query = req.get_param_value("q");
+        int limit = 40;
+        if (req.has_param("limit")) {
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) { limit = 40; }
+        }
+        std::string err;
+        const auto hits = media::llm::chat_sessions::search_sessions(query, limit, err);
+        res.status = 200;
+        if (!err.empty())
+            res.set_content(nlohmann::json{{"ok", false}, {"error", err}}.dump(), "application/json");
+        else
+            res.set_content(nlohmann::json{{"ok", true},
+                                           {"data", {{"hits", media::llm::chat_sessions::encode_search_hits(hits)}}}}
+                                .dump(),
+                            "application/json");
+    });
+
+    svr.Get("/v1/chat/artifacts/search", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
+        if (!require_v1_auth(req, res))
+            return;
+        const std::string query = req.get_param_value("q");
+        int limit = 40;
+        if (req.has_param("limit")) {
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) { limit = 40; }
+        }
+        std::string err;
+        const auto hits = media::llm::chat_sessions::search_artifacts(query, limit, err);
+        res.status = 200;
+        if (!err.empty())
+            res.set_content(nlohmann::json{{"ok", false}, {"error", err}}.dump(), "application/json");
+        else
+            res.set_content(nlohmann::json{{"ok", true},
+                                           {"data", {{"hits", media::llm::chat_sessions::encode_artifact_hits(hits)}}}}
+                                .dump(),
+                            "application/json");
+    });
+
     svr.Post("/v1/chat/sessions", [require_v1_auth](const httplib::Request& req, httplib::Response& res) {
         if (!require_v1_auth(req, res))
             return;

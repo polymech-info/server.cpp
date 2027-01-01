@@ -869,6 +869,50 @@ void register_phone_agent_routes(httplib::Server& server, PhoneAdmitFn admit,
         send_json(res, 200, {{"ok", true}, {"data", {{"sessions", std::move(sessions)}}}});
     });
 
+    server.Get("/v1/chat/sessions/search", [admit](const httplib::Request& req, httplib::Response& res) {
+        pm::lan::Peer peer;
+        if (!admit(req, res, peer))
+            return;
+        if (!chat_allowed(peer, arrived_on(req), res))
+            return;
+        pin_profile();
+        const std::string query = req.get_param_value("q");
+        int limit = 40;
+        if (req.has_param("limit")) {
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) { limit = 40; }
+        }
+        std::string err;
+        const auto hits = media::llm::chat_sessions::search_sessions(query, limit, err);
+        if (!err.empty()) {
+            send_json(res, 200, {{"ok", false}, {"error", err}});
+            return;
+        }
+        send_json(res, 200, {{"ok", true},
+                             {"data", {{"hits", media::llm::chat_sessions::encode_search_hits(hits)}}}});
+    });
+
+    server.Get("/v1/chat/artifacts/search", [admit](const httplib::Request& req, httplib::Response& res) {
+        pm::lan::Peer peer;
+        if (!admit(req, res, peer))
+            return;
+        if (!chat_allowed(peer, arrived_on(req), res))
+            return;
+        pin_profile();
+        const std::string query = req.get_param_value("q");
+        int limit = 40;
+        if (req.has_param("limit")) {
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) { limit = 40; }
+        }
+        std::string err;
+        const auto hits = media::llm::chat_sessions::search_artifacts(query, limit, err);
+        if (!err.empty()) {
+            send_json(res, 200, {{"ok", false}, {"error", err}});
+            return;
+        }
+        send_json(res, 200, {{"ok", true},
+                             {"data", {{"hits", media::llm::chat_sessions::encode_artifact_hits(hits)}}}});
+    });
+
     server.Post("/v1/chat/sessions", [admit](const httplib::Request& req, httplib::Response& res) {
         pm::lan::Peer peer;
         if (!admit(req, res, peer))
